@@ -469,7 +469,7 @@ struct NamedAssert, layout=c
 end
 assert NamedAssert.SIZE == 16
 
-// Incremental push/pop scope watermark (24 bytes)
+// Incremental push/pop scope watermark (32 bytes)
 struct ScopeFrame, layout=c
 	sort_decls_len:      u32
 	fun_decls_len:       u32
@@ -477,10 +477,12 @@ struct ScopeFrame, layout=c
 	asserts_len:         u32
 	named_len:           u32
 	non_bool_cnt:        u32
+	encoded_trail_len:   u32
+	_pad:                u32
 end
-assert ScopeFrame.SIZE == 24
+assert ScopeFrame.SIZE == 32
 
-// Freestanding incremental SMT-LIB 2.6 session (216 bytes)
+// Freestanding incremental SMT-LIB 2.6 session (232 bytes)
 struct SmtSession, layout=c
 	alloc:               u64
 	ast:                 u64
@@ -506,8 +508,8 @@ struct SmtSession, layout=c
 	asserts:             u64
 	asserts_len:         u32
 	asserts_cap:         u32
-	assert_encoded:      u32
 	non_bool_cnt:        u32
+	_pad_nb:             u32
 	named:               u64
 	named_len:           u32
 	named_cap:           u32
@@ -517,10 +519,13 @@ struct SmtSession, layout=c
 	term_to_lit:         u64
 	term_to_lit_cap:     u32
 	_pad_ttl:            u32
+	encoded_trail:       u64
+	encoded_trail_len:   u32
+	encoded_trail_cap:   u32
 	last_assumps:        u64
 	last_assumps_len:    u32
 	last_assumps_cap:    u32
 	check_drat:          u32
 	_pad_end:            u32
 end
-assert SmtSession.SIZE == 216
+assert SmtSession.SIZE == 232
