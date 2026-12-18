@@ -212,13 +212,28 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	if sess.*.oom ~= 0 then
 		return false
 	end
-	// Pop declarations added at scope > 0 back to scope 0 watermark
+	// Pop declarations added at scope > 0 back to scope 0 watermark, and remove :named aliases (is_defined == 2)
 	if sess.*.scopes_len > 0 then
 		local sc = sess.*.scopes as *const abi.ScopeFrame
 		sess.*.sort_decls_len = sc[0].sort_decls_len
 		sess.*.fun_decls_len = sc[0].fun_decls_len
 		sess.*.fun_param_sorts_len = sc[0].fun_param_sorts_len
 		sess.*.scopes_len = 0
+	end
+	if sess.*.fun_decls_len > 0 then
+		local fds = sess.*.fun_decls as *abi.FunDecl
+		local w: u32 = 0
+		local fi: u32 = 0
+		while fi < sess.*.fun_decls_len do
+			if fds[fi].is_defined ~= 2 then
+				if w ~= fi then
+					fds[w] = fds[fi]
+				end
+				w = w + 1
+			end
+			fi = fi + 1
+		end
+		sess.*.fun_decls_len = w
 	end
 	sess.*.asserts_len = 0
 	sess.*.named_len = 0
@@ -526,6 +541,15 @@ export function define_fun(sess: *abi.SmtSession, sym: u32, param_sorts: *const 
 	arr[idx].scope_lvl = sess.*.scopes_len
 	sess.*.fun_decls_len = idx + 1
 	sess.*.last_status = abi.STATUS_UNKNOWN
+	return true
+end
+
+export function define_named_alias(sess: *abi.SmtSession, sym: u32, ret_sort: u32, body_term: u32): bool
+	if not define_fun(sess, sym, 0 as *const u32, 0, ret_sort, body_term) then
+		return false
+	end
+	local arr = sess.*.fun_decls as *abi.FunDecl
+	arr[sess.*.fun_decls_len - 1].is_defined = 2
 	return true
 end
 
@@ -1046,6 +1070,42 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		end
 		i = i + 1
 	end
+	// If check_drat is enabled and we returned to scope 0 with no named assertions, rebuild fresh SAT + DRAT
+	// from the remaining scope-0 assertions so DRAT verification is never silently skipped after push/pop!
+	if (sess.*.check_drat ~= 0) and (sess.*.scopes_len == 0) and (sess.*.named_len == 0) and (sess.*.non_bool_cnt == 0) then
+		local a = sess.*.alloc as *seg.SegAlloc
+		_free_drat(sess)
+		sat.destroy(sctx)
+		sat.init(sctx, a)
+		if sess.*.term_to_lit ~= 0 then
+			local ttl2 = sess.*.term_to_lit as *u32
+			local ti: u32 = 0
+			while ti < sess.*.term_to_lit_cap do
+				ttl2[ti] = abi.LIT_NONE
+				ti = ti + 1
+			end
+		end
+		sess.*.encoded_trail_len = 0
+		if (not _init_drat(sess)) or (not _init_sat_const(sess)) then
+			sess.*.oom = 1
+			return false
+		end
+		local asrt = sess.*.asserts as *const u32
+		local ai: u32 = 0
+		while ai < sess.*.asserts_len do
+			local rlit = _tseitin_encode(sess, asrt[ai])
+			if rlit == abi.LIT_NONE then
+				sess.*.oom = 1
+				return false
+			end
+			local ru: [1]u32
+			ru[0] = rlit
+			if not _sat_add(sess, &ru[0], 1) then
+				return false
+			end
+			ai = ai + 1
+		end
+	end
 	sess.*.last_status = abi.STATUS_UNKNOWN
 	return true
 end
@@ -1275,6 +1335,9 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 	local s_close = ")\n"
 
 	if not hsh.out_cstr(out, &s_open[0]) then
+		sess.*.oom = 1
+		local eo = "out of memory formatting model"
+		emit_error(sess, &eo[0])
 		return false
 	end
 	local fds = sess.*.fun_decls as *const abi.FunDecl
@@ -1297,18 +1360,30 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					end
 				end
 			end
-			local _ = hsh.out_cstr(out, &s_df[0])
-			local _2 = hsh.out_smt_sym(out, sptr, slen)
-			local _3 = hsh.out_cstr(out, &s_mid[0])
-			if is_t then
-				local _4 = hsh.out_cstr(out, &s_true[0])
-			else
-				local _5 = hsh.out_cstr(out, &s_false[0])
+			local ok_o = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_mid[0])
+			if ok_o then
+				if is_t then
+					ok_o = hsh.out_cstr(out, &s_true[0])
+				else
+					ok_o = hsh.out_cstr(out, &s_false[0])
+				end
+			end
+			if not ok_o then
+				sess.*.oom = 1
+				local eo2 = "out of memory formatting model"
+				emit_error(sess, &eo2[0])
+				return false
 			end
 		end
 		i = i + 1
 	end
-	return hsh.out_cstr(out, &s_close[0])
+	if not hsh.out_cstr(out, &s_close[0]) then
+		sess.*.oom = 1
+		local eo3 = "out of memory formatting model"
+		emit_error(sess, &eo3[0])
+		return false
+	end
+	return true
 end
 
 export function eval_model_bool(sess: *const abi.SmtSession, tid: u32): (u8, bool)
@@ -1345,6 +1420,9 @@ export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
 	local narr = sess.*.named as *const abi.NamedAssert
 
 	if not hsh.out_byte(out, 40) then
+		sess.*.oom = 1
+		local eo = "out of memory formatting unsat core"
+		emit_error(sess, &eo[0])
 		return false
 	end
 	local printed: u32 = 0
@@ -1355,10 +1433,20 @@ export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
 		while j < sess.*.named_len do
 			if narr[j].act_lit == alit then
 				if printed > 0 then
-					local _ = hsh.out_byte(out, 32)
+					if not hsh.out_byte(out, 32) then
+						sess.*.oom = 1
+						local eo2 = "out of memory formatting unsat core"
+						emit_error(sess, &eo2[0])
+						return false
+					end
 				end
 				local sptr, slen = ast.sym_bytes(actx, narr[j].sym)
-				local _2 = hsh.out_smt_sym(out, sptr, slen)
+				if not hsh.out_smt_sym(out, sptr, slen) then
+					sess.*.oom = 1
+					local eo3 = "out of memory formatting unsat core"
+					emit_error(sess, &eo3[0])
+					return false
+				end
 				printed = printed + 1
 				break
 			end
@@ -1367,7 +1455,13 @@ export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
 		i = i + 1
 	end
 	local close_nl = ")\n"
-	return hsh.out_cstr(out, &close_nl[0])
+	if not hsh.out_cstr(out, &close_nl[0]) then
+		sess.*.oom = 1
+		local eo4 = "out of memory formatting unsat core"
+		emit_error(sess, &eo4[0])
+		return false
+	end
+	return true
 end
 
 end

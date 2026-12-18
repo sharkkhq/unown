@@ -92,7 +92,7 @@ L3 (Standalone CLI & portfolio)
   - DIMACS `.cnf` CLI mode (`--dimacs`) for direct SAT benchmarking.
 - **VAPOR Gate:** 10,000+ randomized 3-SAT / k-SAT / pigeonhole / Tseitin-circuit instances verified 100% against Z3 + DRAT checker (`0` disagreements, `0` failed DRAT proofs).
 
-### M2 — Complete SMT-LIB 2.6 Frontend, Hash-Consed DAG & Propositional SMT (`QF_BOOL`)
+### M2 — Complete SMT-LIB 2.6 Frontend, Hash-Consed DAG & Propositional SMT (`QF_BOOL`) *(Complete)*
 - **Modules:** `unown/core/hash.hydro`, `unown/core/ast.hydro`, `unown/smt2/parser.hydro`, `unown/smt2/session.hydro`, `unown/proof/model_check.hydro`.
 - **Features:**
   - Hash-consed `Sort` & `Term` DAG with structural equality in $O(1)$ (`TermId: u32`).

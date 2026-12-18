@@ -31,12 +31,14 @@ export function init(ctx: *abi.AstContext, alloc: *seg.SegAlloc): bool
 	ctx.*.false_term = abi.ID_NONE
 	local bs = mk_sort_prim(ctx, abi.SORT_BOOL, 0, 0)
 	if bs == abi.ID_NONE then
+		destroy(ctx)
 		return false
 	end
 	ctx.*.bool_sort = bs
 	local tt = mk_term(ctx, abi.EXPR_TRUE, bs, abi.ID_NONE, 0 as *const u32, 0)
 	local ft = mk_term(ctx, abi.EXPR_FALSE, bs, abi.ID_NONE, 0 as *const u32, 0)
 	if (tt == abi.ID_NONE) or (ft == abi.ID_NONE) then
+		destroy(ctx)
 		return false
 	end
 	ctx.*.true_term = tt

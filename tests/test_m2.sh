@@ -77,10 +77,14 @@ OUT3="$("$UNOWN" -smt2 -in <<'EOF'
 (check-sat)
 (get-unsat-core)
 (reset-assertions)
-(assert (=> a b))
+; Verify :named symbol h1 can be cleanly re-used after reset-assertions!
+(assert (! (=> a b) :named h1))
 (check-sat-assuming (a (not b)))
 (check-sat-assuming (a b))
+; Verify push/pop + --check-drat re-enables DRAT verification at scope 0!
 (reset)
+(push 1)
+(pop 1)
 (declare-const z Bool)
 (assert z)
 (check-sat)
@@ -98,7 +102,8 @@ if printf '%s\n' "$CORE_LINE" | grep -q 'irrelevant'; then
 fi
 test "$(printf '%s\n' "$OUT3" | grep -c '^unsat$')" -eq 2
 test "$(printf '%s\n' "$OUT3" | grep -c '^sat$')" -eq 2
-echo "  PASS: minimal get-unsat-core, check-sat-assuming, reset-assertions & reset"
+printf '(push 1)\n(pop 1)\n(assert false)\n(check-sat)\n' | "$UNOWN" -smt2 --check-drat -in | grep -q '^unsat$'
+echo "  PASS: minimal get-unsat-core, check-sat-assuming, reset-assertions, push/pop DRAT restore & reset"
 
 echo "=== 4. Strict Sort Checking & Syntax Error Rejection ==="
 for bad in \
@@ -110,7 +115,14 @@ for bad in \
 	'(declare-const p Bool) (assert (let ((x p) (x (not p))) x))' \
 	'(declare-const p Bool) (assert (p))' \
 	'(declare-const p Bool) (assert (! p))' \
-	'(set-option :produce-models false) (declare-const p Bool) (assert p) (check-sat) (get-model)'
+	'(set-option :produce-models false) (declare-const p Bool) (assert p) (check-sat) (get-model)' \
+	'(declare-const |false| Bool)' \
+	'(assert (= ((_ extract 99 0) #b01) #b01))' \
+	'(assert (= (bvcomp true false) #b1))' \
+	'(assert (< true false))' \
+	'(set-logic BOGUS_LOGIC)' \
+	'(set-logic QF_BOOL) (set-logic QF_BOOL)' \
+	'(echo "hi" extra)'
 do
 	if printf '%s\n' "$bad" | "$UNOWN" -smt2 -in > "$TMP/err.out" 2>&1; then
 		echo "FAIL: expected error on: $bad"
