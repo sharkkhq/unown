@@ -1,0 +1,1869 @@
+// unown/sat/cdcl.hydro — Layer 1: Freestanding High-Performance 2-WL CDCL SAT Core
+// Features:
+//   - Flat 32-bit clause arena with inline {len, meta/LBD, activity} headers & level-0 compaction
+//   - 2-Watched Literals with blocking literal cache optimization
+//   - 1-UIP conflict analysis + iterative recursive clause minimization + exact LBD
+//   - Integer-exact EVSIDS binary max-heap + phase saving (100% deterministic across x64/A64)
+//   - Glucose fast/slow LBD EMA restarts with trail-growth blocking + Luby backup
+//   - Tiered learned-clause DB reduction (preserves glue LBD <= 2 & binary clauses)
+//   - Incremental solve_with_assumptions, unsat core extraction, and scope_push/scope_pop
+//   - Direct DRAT proof step recording (RUP/RAT)
+// Zero OS syscalls, zero global mutable state, zero artificial limits or caps.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+
+region text
+
+// ============================================================================
+// Literal & Assignment Helpers
+// ============================================================================
+
+function _zero_mem(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _is_true(s: *const abi.SatSolver, lit: u32): bool
+	local vals = s.*.val as *const u8
+	local want = (1 + (lit & 1)) as u8
+	return vals[lit >> 1] == want
+end
+
+function _is_false(s: *const abi.SatSolver, lit: u32): bool
+	local vals = s.*.val as *const u8
+	local want = (2 - (lit & 1)) as u8
+	return vals[lit >> 1] == want
+end
+
+function _is_undef(s: *const abi.SatSolver, lit: u32): bool
+	local vals = s.*.val as *const u8
+	return vals[lit >> 1] == 0
+end
+
+// ============================================================================
+// Direct DRAT Proof Step Recording (decoupled via L0 DratProof struct)
+// ============================================================================
+
+function _drat_emit(s: *abi.SatSolver, is_del: bool, lits: *const u32, len: u32)
+	if s.*.proof == 0 then
+		return
+	end
+	local prf = s.*.proof as *abi.DratProof
+	if (prf.*.enabled == 0) or (prf.*.oom ~= 0) then
+		return
+	end
+	if len > abi.DRAT_LEN_MASK then
+		prf.*.oom = 1
+		return
+	end
+	local need_words: u64 = 1 + (len as u64)
+	local cur_len = prf.*.steps_len
+	local max_words: u64 = 0x1fffffffffffffff
+	if need_words > (max_words - cur_len) then
+		prf.*.oom = 1
+		return
+	end
+	local req = cur_len + need_words
+	if req > prf.*.steps_cap then
+		local ncap = prf.*.steps_cap
+		if ncap < 4096 then
+			ncap = 4096
+		end
+		while ncap < req do
+			if ncap > (max_words >> 1) then
+				ncap = req
+				break
+			end
+			ncap = ncap * 2
+		end
+		local pa = prf.*.alloc as *seg.SegAlloc
+		local nptr = seg.seg_realloc(pa, prf.*.steps as *u8, (ncap * 4) as usize)
+		if (nptr as u64) == 0 then
+			prf.*.oom = 1
+			return
+		end
+		prf.*.steps = nptr as u64
+		prf.*.steps_cap = ncap
+	end
+	local dst = prf.*.steps as *u32
+	local hdr = len
+	if is_del then
+		hdr = hdr | abi.DRAT_DEL_BIT
+	end
+	dst[cur_len] = hdr
+	local i: u32 = 0
+	while i < len do
+		dst[cur_len + 1 + (i as u64)] = lits[i]
+		i = i + 1
+	end
+	prf.*.steps_len = req
+end
+
+// ============================================================================
+// Dynamic Buffer Growth Helpers (2x geometric, overflow-checked, zero caps)
+// ============================================================================
+
+function _push_u32(s: *abi.SatSolver, buf_ptr: *u64, len_ptr: *u32, cap_ptr: *u32, val: u32): bool
+	local cur_len = len_ptr.*
+	if cur_len >= 0x3fffffff then
+		s.*.oom = 1
+		return false
+	end
+	local need = cur_len + 1
+	if need > cap_ptr.* then
+		local a = s.*.alloc as *seg.SegAlloc
+		local ncap = cap_ptr.*
+		if ncap < 64 then
+			ncap = 64
+		end
+		while ncap < need do
+			if ncap > 0x1fffffff then
+				ncap = need
+				break
+			end
+			ncap = ncap * 2
+		end
+		local nptr = seg.seg_realloc(a, buf_ptr.* as *u8, (ncap as usize) * 4)
+		if (nptr as u64) == 0 then
+			s.*.oom = 1
+			return false
+		end
+		buf_ptr.* = nptr as u64
+		cap_ptr.* = ncap
+	end
+	local arr = buf_ptr.* as *u32
+	arr[cur_len] = val
+	len_ptr.* = need
+	return true
+end
+
+function _watch_push(s: *abi.SatSolver, lit: u32, blocker: u32, cref: u32): bool
+	local ws_arr = s.*.watches as *abi.SatWatchList
+	local wl = &ws_arr[lit]
+	local cur_len = wl.*.len
+	if cur_len >= 0x1fffffff then
+		s.*.oom = 1
+		return false
+	end
+	if cur_len >= wl.*.cap then
+		local ncap = wl.*.cap
+		if ncap < 4 then
+			ncap = 4
+		else
+			if ncap > 0x0fffffff then
+				ncap = cur_len + 1
+			else
+				ncap = ncap * 2
+			end
+		end
+		local a = s.*.alloc as *seg.SegAlloc
+		local nptr = seg.seg_realloc(a, wl.*.data as *u8, (ncap as usize) * 8)
+		if (nptr as u64) == 0 then
+			s.*.oom = 1
+			return false
+		end
+		wl.*.data = nptr as u64
+		wl.*.cap = ncap
+	end
+	local wdata = wl.*.data as *abi.SatWatch
+	wdata[cur_len].blocker = blocker
+	wdata[cur_len].cref = cref
+	wl.*.len = cur_len + 1
+	return true
+end
+
+// ============================================================================
+// EVSIDS Binary Max-Heap (integer-exact deterministic activities)
+// ============================================================================
+
+function _heap_better(act: *const u64, va: u32, vb: u32): bool
+	local aa = act[va]
+	local ab = act[vb]
+	if aa ~= ab then
+		return aa > ab
+	end
+	return va < vb
+end
+
+function _heap_sift_up(s: *abi.SatSolver, idx_in: u32)
+	local hp = s.*.heap as *u32
+	local pos = s.*.heap_pos as *u32
+	local act = s.*.activity as *const u64
+	local idx = idx_in
+	local v = hp[idx]
+	while idx > 0 do
+		local par = (idx - 1) >> 1
+		local pv = hp[par]
+		if not _heap_better(act, v, pv) then
+			break
+		end
+		hp[idx] = pv
+		pos[pv] = idx
+		idx = par
+	end
+	hp[idx] = v
+	pos[v] = idx
+end
+
+function _heap_sift_down(s: *abi.SatSolver, idx_in: u32)
+	local hp = s.*.heap as *u32
+	local pos = s.*.heap_pos as *u32
+	local act = s.*.activity as *const u64
+	local hlen = s.*.heap_len
+	local idx = idx_in
+	local v = hp[idx]
+	while true do
+		local left = (idx << 1) + 1
+		if left >= hlen then
+			break
+		end
+		local best = left
+		local right = left + 1
+		if (right < hlen) and _heap_better(act, hp[right], hp[left]) then
+			best = right
+		end
+		local bv = hp[best]
+		if not _heap_better(act, bv, v) then
+			break
+		end
+		hp[idx] = bv
+		pos[bv] = idx
+		idx = best
+	end
+	hp[idx] = v
+	pos[v] = idx
+end
+
+function _heap_insert(s: *abi.SatSolver, v: u32)
+	local pos = s.*.heap_pos as *u32
+	if pos[v] ~= abi.HEAP_NONE then
+		return
+	end
+	local hp = s.*.heap as *u32
+	local idx = s.*.heap_len
+	hp[idx] = v
+	pos[v] = idx
+	s.*.heap_len = idx + 1
+	_heap_sift_up(s, idx)
+end
+
+function _heap_pop(s: *abi.SatSolver): u32
+	local hp = s.*.heap as *u32
+	local pos = s.*.heap_pos as *u32
+	local top_v = hp[0]
+	pos[top_v] = abi.HEAP_NONE
+	local nlen = s.*.heap_len - 1
+	s.*.heap_len = nlen
+	if nlen > 0 then
+		hp[0] = hp[nlen]
+		pos[hp[0]] = 0
+		_heap_sift_down(s, 0)
+	end
+	return top_v
+end
+
+function _rescale_var_activities(s: *abi.SatSolver)
+	local act = s.*.activity as *u64
+	local nv = s.*.num_vars
+	local i: u32 = 0
+	while i < nv do
+		act[i] = act[i] >> 30
+		i = i + 1
+	end
+	local ninc = s.*.var_inc >> 30
+	if ninc < 1024 then
+		ninc = 1024
+	end
+	s.*.var_inc = ninc
+end
+
+function _var_bump(s: *abi.SatSolver, v: u32)
+	local act = s.*.activity as *u64
+	local nv = act[v] + s.*.var_inc
+	act[v] = nv
+	if nv >= 0x1000000000000000 then
+		_rescale_var_activities(s)
+	end
+	local pos = s.*.heap_pos as *u32
+	local p = pos[v]
+	if p ~= abi.HEAP_NONE then
+		_heap_sift_up(s, p)
+	end
+end
+
+function _var_decay(s: *abi.SatSolver)
+	local inc = s.*.var_inc
+	local delta = inc / 19
+	if delta == 0 then
+		delta = 1
+	end
+	inc = inc + delta
+	if inc >= 0x0100000000000000 then
+		s.*.var_inc = inc
+		_rescale_var_activities(s)
+	else
+		s.*.var_inc = inc
+	end
+end
+
+function _rescale_cla_activities(s: *abi.SatSolver)
+	local cl = s.*.clauses as *u32
+	local lrefs = s.*.learned_data as *const u32
+	local llen = s.*.learned_len
+	local i: u32 = 0
+	while i < llen do
+		local cref = lrefs[i]
+		cl[cref + 2] = cl[cref + 2] >> 16
+		i = i + 1
+	end
+	local ninc = s.*.cla_inc >> 16
+	if ninc < 64 then
+		ninc = 64
+	end
+	s.*.cla_inc = ninc
+end
+
+function _cla_bump(s: *abi.SatSolver, cref: u32)
+	local cl = s.*.clauses as *u32
+	local nact = cl[cref + 2] + s.*.cla_inc
+	cl[cref + 2] = nact
+	if nact >= 0x40000000 then
+		_rescale_cla_activities(s)
+	end
+end
+
+function _cla_decay(s: *abi.SatSolver)
+	local inc = s.*.cla_inc
+	local delta = inc / 999
+	if delta == 0 then
+		delta = 1
+	end
+	inc = inc + delta
+	if inc >= 0x10000000 then
+		s.*.cla_inc = inc
+		_rescale_cla_activities(s)
+	else
+		s.*.cla_inc = inc
+	end
+end
+
+// ============================================================================
+// Lifecycle & Variable Allocation
+// ============================================================================
+
+export function init(s: *abi.SatSolver, alloc: *seg.SegAlloc)
+	_zero_mem(s as *u8, sizeof(abi.SatSolver))
+	s.*.alloc = alloc as u64
+	s.*.var_inc = 1048576
+	s.*.cla_inc = 4096
+	s.*.next_reduce = 2000
+	s.*.reduce_interval = 300
+	s.*.luby_index = 1
+end
+
+export function destroy(s: *abi.SatSolver)
+	local a = s.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	if s.*.watches ~= 0 then
+		local ws = s.*.watches as *abi.SatWatchList
+		local nwl: u64 = (s.*.var_cap as u64) * 2
+		local i: u64 = 0
+		while i < nwl do
+			if ws[i].data ~= 0 then
+				seg.seg_free(a, ws[i].data as *u8)
+			end
+			i = i + 1
+		end
+		seg.seg_free(a, s.*.watches as *u8)
+	end
+	seg.seg_free(a, s.*.val as *u8)
+	seg.seg_free(a, s.*.saved_phase as *u8)
+	seg.seg_free(a, s.*.seen as *u8)
+	seg.seg_free(a, s.*.level as *u8)
+	seg.seg_free(a, s.*.reason as *u8)
+	seg.seg_free(a, s.*.activity as *u8)
+	seg.seg_free(a, s.*.heap as *u8)
+	seg.seg_free(a, s.*.heap_pos as *u8)
+	seg.seg_free(a, s.*.clauses as *u8)
+	seg.seg_free(a, s.*.learned_data as *u8)
+	seg.seg_free(a, s.*.trail as *u8)
+	seg.seg_free(a, s.*.trail_lim as *u8)
+	seg.seg_free(a, s.*.learnt as *u8)
+	seg.seg_free(a, s.*.analyze_stack as *u8)
+	seg.seg_free(a, s.*.toclear as *u8)
+	seg.seg_free(a, s.*.lbd_stamp as *u8)
+	seg.seg_free(a, s.*.min_stamp as *u8)
+	seg.seg_free(a, s.*.scopes as *u8)
+	seg.seg_free(a, s.*.assumps as *u8)
+	seg.seg_free(a, s.*.unsat_core as *u8)
+	seg.seg_free(a, s.*.tmp_clause as *u8)
+	_zero_mem(s as *u8, sizeof(abi.SatSolver))
+end
+
+export function set_proof(s: *abi.SatSolver, proof: *abi.DratProof)
+	s.*.proof = proof as u64
+end
+
+export function set_conflict_budget(s: *abi.SatSolver, budget: u64)
+	s.*.conflict_budget = budget
+end
+
+function _grow_var_arrays(s: *abi.SatSolver, ncap: u32): bool
+	local a = s.*.alloc as *seg.SegAlloc
+	local old_cap = s.*.var_cap
+	local n_u8: usize = ncap as usize
+	local n_u32: usize = (ncap as usize) * 4
+	local n_u64: usize = (ncap as usize) * 8
+	local n_wl: usize = (ncap as usize) * 32
+
+	local p_val = seg.seg_realloc(a, s.*.val as *u8, n_u8)
+	if (p_val as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.val = p_val as u64
+
+	local p_ph = seg.seg_realloc(a, s.*.saved_phase as *u8, n_u8)
+	if (p_ph as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.saved_phase = p_ph as u64
+
+	local p_seen = seg.seg_realloc(a, s.*.seen as *u8, n_u8)
+	if (p_seen as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.seen = p_seen as u64
+
+	local p_lvl = seg.seg_realloc(a, s.*.level as *u8, n_u32)
+	if (p_lvl as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.level = p_lvl as u64
+
+	local p_rsn = seg.seg_realloc(a, s.*.reason as *u8, n_u32)
+	if (p_rsn as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.reason = p_rsn as u64
+
+	local p_act = seg.seg_realloc(a, s.*.activity as *u8, n_u64)
+	if (p_act as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.activity = p_act as u64
+
+	local p_hp = seg.seg_realloc(a, s.*.heap as *u8, n_u32)
+	if (p_hp as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.heap = p_hp as u64
+
+	local p_hpos = seg.seg_realloc(a, s.*.heap_pos as *u8, n_u32)
+	if (p_hpos as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.heap_pos = p_hpos as u64
+
+	local p_tr = seg.seg_realloc(a, s.*.trail as *u8, n_u32)
+	if (p_tr as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.trail = p_tr as u64
+	s.*.trail_cap = ncap
+
+	local p_tl = seg.seg_realloc(a, s.*.trail_lim as *u8, n_u32)
+	if (p_tl as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.trail_lim = p_tl as u64
+	s.*.trail_lim_cap = ncap
+
+	local p_lbd = seg.seg_realloc(a, s.*.lbd_stamp as *u8, n_u32 + 4)
+	if (p_lbd as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.lbd_stamp = p_lbd as u64
+	local old_lbd_cap = s.*.lbd_stamp_cap
+	if (ncap + 1) > old_lbd_cap then
+		local zbytes: usize = ((ncap + 1 - old_lbd_cap) as usize) * 4
+		_zero_mem(&p_lbd[(old_lbd_cap as usize) * 4], zbytes)
+	end
+	s.*.lbd_stamp_cap = ncap + 1
+
+	local p_min = seg.seg_realloc(a, s.*.min_stamp as *u8, n_u32 + 4)
+	if (p_min as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.min_stamp = p_min as u64
+	local old_min_cap = s.*.min_stamp_cap
+	if (ncap + 1) > old_min_cap then
+		local zbytes: usize = ((ncap + 1 - old_min_cap) as usize) * 4
+		_zero_mem(&p_min[(old_min_cap as usize) * 4], zbytes)
+	end
+	s.*.min_stamp_cap = ncap + 1
+
+	local p_ws = seg.seg_realloc(a, s.*.watches as *u8, n_wl)
+	if (p_ws as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.watches = p_ws as u64
+
+	// Zero newly allocated tail slots
+	local add_vars: usize = (ncap - old_cap) as usize
+	_zero_mem(&p_val[old_cap as usize], add_vars)
+	_zero_mem(&p_seen[old_cap as usize], add_vars)
+	_zero_mem(&p_act[(old_cap as usize) * 8], add_vars * 8)
+	_zero_mem(&p_ws[(old_cap as usize) * 32], add_vars * 32)
+	s.*.var_cap = ncap
+	return true
+end
+
+export function ensure_vars(s: *abi.SatSolver, n: u32): bool
+	if s.*.oom ~= 0 then
+		return false
+	end
+	if n <= s.*.num_vars then
+		return true
+	end
+	if n > 0x3fffffff then
+		s.*.oom = 1
+		return false
+	end
+	if n > s.*.var_cap then
+		local ncap = s.*.var_cap
+		if ncap < 64 then
+			ncap = 64
+		end
+		while ncap < n do
+			if ncap > 0x1fffffff then
+				ncap = n
+				break
+			end
+			ncap = ncap * 2
+		end
+		if not _grow_var_arrays(s, ncap) then
+			return false
+		end
+	end
+	local old_n = s.*.num_vars
+	local vals = s.*.val as *u8
+	local ph = s.*.saved_phase as *u8
+	local seen = s.*.seen as *u8
+	local lvl = s.*.level as *u32
+	local rsn = s.*.reason as *u32
+	local act = s.*.activity as *u64
+	local pos = s.*.heap_pos as *u32
+	local v = old_n
+	while v < n do
+		vals[v] = abi.VAL_UNDEF
+		ph[v] = abi.VAL_FALSE
+		seen[v] = 0
+		lvl[v] = 0
+		rsn[v] = abi.CREF_NONE
+		act[v] = 0
+		pos[v] = abi.HEAP_NONE
+		_heap_insert(s, v)
+		v = v + 1
+	end
+	s.*.num_vars = n
+	return true
+end
+
+export function new_var(s: *abi.SatSolver): u32
+	local v = s.*.num_vars
+	if not ensure_vars(s, v + 1) then
+		return abi.LIT_NONE
+	end
+	return v
+end
+
+// ============================================================================
+// Trail, Enqueue, Backtracking & 2-WL Propagation
+// ============================================================================
+
+function _enqueue(s: *abi.SatSolver, lit: u32, from_cref: u32)
+	local v = lit >> 1
+	local vals = s.*.val as *u8
+	local lvl = s.*.level as *u32
+	local rsn = s.*.reason as *u32
+	local tr = s.*.trail as *u32
+	vals[v] = (1 + (lit & 1)) as u8
+	lvl[v] = s.*.decision_level
+	rsn[v] = from_cref
+	local tlen = s.*.trail_len
+	tr[tlen] = lit
+	s.*.trail_len = tlen + 1
+end
+
+function _cancel_until(s: *abi.SatSolver, target_lvl: u32)
+	if s.*.decision_level <= target_lvl then
+		return
+	end
+	local tl = s.*.trail_lim as *u32
+	local tr = s.*.trail as *u32
+	local vals = s.*.val as *u8
+	local ph = s.*.saved_phase as *u8
+	local rsn = s.*.reason as *u32
+	local stop = tl[target_lvl]
+	local i = s.*.trail_len
+	while i > stop do
+		i = i - 1
+		local lit = tr[i]
+		local v = lit >> 1
+		ph[v] = vals[v]
+		vals[v] = abi.VAL_UNDEF
+		rsn[v] = abi.CREF_NONE
+		_heap_insert(s, v)
+	end
+	s.*.trail_len = stop
+	s.*.qhead = stop
+	s.*.decision_level = target_lvl
+end
+
+function _new_decision_level(s: *abi.SatSolver)
+	local tl = s.*.trail_lim as *u32
+	local dl = s.*.decision_level
+	tl[dl] = s.*.trail_len
+	s.*.decision_level = dl + 1
+end
+
+function _propagate(s: *abi.SatSolver): u32
+	local tr = s.*.trail as *const u32
+	local ws_arr = s.*.watches as *abi.SatWatchList
+	local cl = s.*.clauses as *u32
+
+	while s.*.qhead < s.*.trail_len do
+		local p = tr[s.*.qhead]
+		s.*.qhead = s.*.qhead + 1
+		s.*.propagations = s.*.propagations + 1
+
+		local false_lit = p ^ 1
+		local wl = &ws_arr[false_lit]
+		local wdata = wl.*.data as *abi.SatWatch
+		local wlen = wl.*.len
+		local i: u32 = 0
+		local j: u32 = 0
+		local confl: u32 = abi.CREF_NONE
+
+		while i < wlen do
+			local blk = wdata[i].blocker
+			local cref = wdata[i].cref
+			i = i + 1
+
+			if _is_true(s, blk) then
+				wdata[j].blocker = blk
+				wdata[j].cref = cref
+				j = j + 1
+			else
+				local clen = cl[cref]
+				local cmeta = cl[cref + 1]
+				if (cmeta & abi.CLAUSE_DELETED) == 0 then
+					local cbase = cref + 3
+					if cl[cbase] == false_lit then
+						cl[cbase] = cl[cbase + 1]
+						cl[cbase + 1] = false_lit
+					end
+					local first = cl[cbase]
+					if _is_true(s, first) then
+						wdata[j].blocker = first
+						wdata[j].cref = cref
+						j = j + 1
+					else
+						local found = false
+						local k: u32 = 2
+						while k < clen do
+							local lk = cl[cbase + k]
+							if not _is_false(s, lk) then
+								cl[cbase + 1] = lk
+								cl[cbase + k] = false_lit
+								if not _watch_push(s, lk, first, cref) then
+									// OOM: restore literal positions & preserve watches
+									cl[cbase + k] = lk
+									cl[cbase + 1] = false_lit
+									wdata[j].blocker = first
+									wdata[j].cref = cref
+									j = j + 1
+									while i < wlen do
+										wdata[j].blocker = wdata[i].blocker
+										wdata[j].cref = wdata[i].cref
+										j = j + 1
+										i = i + 1
+									end
+									wl.*.len = j
+									s.*.qhead = s.*.trail_len
+									return abi.CREF_NONE
+								end
+								found = true
+								break
+							end
+							k = k + 1
+						end
+						if not found then
+							wdata[j].blocker = first
+							wdata[j].cref = cref
+							j = j + 1
+							if _is_false(s, first) then
+								confl = cref
+								s.*.qhead = s.*.trail_len
+								while i < wlen do
+									wdata[j].blocker = wdata[i].blocker
+									wdata[j].cref = wdata[i].cref
+									j = j + 1
+									i = i + 1
+								end
+								break
+							else
+								_enqueue(s, first, cref)
+							end
+						end
+					end
+				end
+			end
+		end
+
+		wl.*.len = j
+		if confl ~= abi.CREF_NONE then
+			return confl
+		end
+	end
+	return abi.CREF_NONE
+end
+
+// ============================================================================
+// Clause Arena Allocation, Attachment & Compaction
+// ============================================================================
+
+function _alloc_clause(s: *abi.SatSolver, lits: *const u32, len: u32, lbd: u32, learned: bool): u32
+	local need = 3 + len
+	if need < len then
+		s.*.oom = 1
+		return abi.CREF_NONE
+	end
+	local cur_len = s.*.clause_len
+	if cur_len > (0x3fffffff - need) then
+		s.*.oom = 1
+		return abi.CREF_NONE
+	end
+	local req = cur_len + need
+	if req > s.*.clause_cap then
+		local ncap = s.*.clause_cap
+		if ncap < 4096 then
+			ncap = 4096
+		end
+		while ncap < req do
+			if ncap > 0x1fffffff then
+				ncap = req
+				break
+			end
+			ncap = ncap * 2
+		end
+		local a = s.*.alloc as *seg.SegAlloc
+		local nptr = seg.seg_realloc(a, s.*.clauses as *u8, (ncap as usize) * 4)
+		if (nptr as u64) == 0 then
+			s.*.oom = 1
+			return abi.CREF_NONE
+		end
+		s.*.clauses = nptr as u64
+		s.*.clause_cap = ncap
+	end
+	local cl = s.*.clauses as *u32
+	local cref = cur_len
+	local stored_lbd = lbd
+	if stored_lbd > abi.CLAUSE_LBD_MASK then
+		stored_lbd = abi.CLAUSE_LBD_MASK
+	end
+	local meta = stored_lbd
+	if learned then
+		meta = meta | abi.CLAUSE_LEARNED | abi.CLAUSE_USED
+	end
+	cl[cref] = len
+	cl[cref + 1] = meta
+	if learned then
+		cl[cref + 2] = s.*.cla_inc
+	else
+		cl[cref + 2] = 0
+	end
+	local i: u32 = 0
+	while i < len do
+		cl[cref + 3 + i] = lits[i]
+		i = i + 1
+	end
+	s.*.clause_len = req
+	return cref
+end
+
+function _attach_clause(s: *abi.SatSolver, cref: u32): bool
+	local cl = s.*.clauses as *const u32
+	local c0 = cl[cref + 3]
+	local c1 = cl[cref + 4]
+	if not _watch_push(s, c0, c1, cref) then
+		return false
+	end
+	if not _watch_push(s, c1, c0, cref) then
+		// Roll back first watch push on OOM
+		local ws = s.*.watches as *abi.SatWatchList
+		ws[c0].len = ws[c0].len - 1
+		return false
+	end
+	return true
+end
+
+// Level-0 in-place clause arena compaction (eliminates dead clauses & rebuilds watches).
+// Precondition: s.*.decision_level == 0.
+function _compact_clauses(s: *abi.SatSolver)
+	if s.*.decision_level ~= 0 then
+		return
+	end
+	// At level 0, all assigned vars are permanent units and never need reason clauses.
+	local tr = s.*.trail as *const u32
+	local rsn = s.*.reason as *u32
+	local ti: u32 = 0
+	local tlen = s.*.trail_len
+	while ti < tlen do
+		rsn[tr[ti] >> 1] = abi.CREF_NONE
+		ti = ti + 1
+	end
+	// Clear all watch list lengths (capacities stay intact so re-attach cannot OOM).
+	local ws = s.*.watches as *abi.SatWatchList
+	local nlits: u64 = (s.*.num_vars as u64) * 2
+	local li: u64 = 0
+	while li < nlits do
+		ws[li].len = 0
+		li = li + 1
+	end
+	s.*.learned_len = 0
+
+	local cl = s.*.clauses as *u32
+	local total = s.*.clause_len
+	local r: u32 = 0
+	local w: u32 = 0
+	while r < total do
+		local clen = cl[r]
+		local cmeta = cl[r + 1]
+		local words = 3 + clen
+		if (cmeta & abi.CLAUSE_DELETED) == 0 then
+			if w ~= r then
+				local k: u32 = 0
+				while k < words do
+					cl[w + k] = cl[r + k]
+					k = k + 1
+				end
+			end
+			local _ = _attach_clause(s, w)
+			if (cmeta & abi.CLAUSE_LEARNED) ~= 0 then
+				local _ = _push_u32(s, &s.*.learned_data, &s.*.learned_len, &s.*.learned_cap, w)
+			end
+			w = w + words
+		end
+		r = r + words
+	end
+	s.*.clause_len = w
+	s.*.deleted_words = 0
+end
+
+// ============================================================================
+// Clause Addition & Incremental Scopes (push / pop)
+// ============================================================================
+
+export function scope_push(s: *abi.SatSolver): bool
+	if s.*.oom ~= 0 then
+		return false
+	end
+	if s.*.decision_level > 0 then
+		_cancel_until(s, 0)
+	end
+	local act_var = new_var(s)
+	if act_var == abi.LIT_NONE then
+		return false
+	end
+	return _push_u32(s, &s.*.scopes, &s.*.scopes_len, &s.*.scopes_cap, act_var)
+end
+
+export function scope_pop(s: *abi.SatSolver): bool
+	if s.*.scopes_len == 0 then
+		return false
+	end
+	if s.*.decision_level > 0 then
+		_cancel_until(s, 0)
+	end
+	local nlen = s.*.scopes_len - 1
+	local sc = s.*.scopes as *const u32
+	local act_var = sc[nlen]
+	s.*.scopes_len = nlen
+	// Permanently falsify popped scope activation var at level 0 to deactivate scoped clauses.
+	local unit_lit: u32 = (act_var << 1) | 1
+	if s.*.unsat_permanent ~= 0 then
+		return true
+	end
+	if _is_true(s, unit_lit) then
+		return true
+	end
+	if _is_false(s, unit_lit) then
+		s.*.unsat_permanent = 1
+		_drat_emit(s, false, 0 as *const u32, 0)
+		return true
+	end
+	_drat_emit(s, false, &unit_lit, 1)
+	_enqueue(s, unit_lit, abi.CREF_NONE)
+	if _propagate(s) ~= abi.CREF_NONE then
+		s.*.unsat_permanent = 1
+		_drat_emit(s, false, 0 as *const u32, 0)
+	end
+	return true
+end
+
+export function add_clause(s: *abi.SatSolver, lits: *const u32, len: u32): bool
+	if s.*.oom ~= 0 then
+		return false
+	end
+	if s.*.decision_level > 0 then
+		_cancel_until(s, 0)
+	end
+	if s.*.unsat_permanent ~= 0 then
+		return false
+	end
+
+	// Ensure all referenced variables exist
+	local max_v: u32 = 0
+	local has_var = false
+	local i: u32 = 0
+	while i < len do
+		local v = lits[i] >> 1
+		if (not has_var) or (v > max_v) then
+			max_v = v
+			has_var = true
+		end
+		i = i + 1
+	end
+	if has_var then
+		if max_v >= 0x3fffffff then
+			s.*.oom = 1
+			return false
+		end
+		if not ensure_vars(s, max_v + 1) then
+			return false
+		end
+	end
+
+	// Reserve scratch buffer (len + 1 for optional scope activation literal)
+	local extra: u32 = 0
+	if s.*.scopes_len > 0 then
+		extra = 1
+	end
+	if len > (0x3fffffff - extra) then
+		s.*.oom = 1
+		return false
+	end
+	local raw_len = len + extra
+	if raw_len > s.*.tmp_clause_cap then
+		local a = s.*.alloc as *seg.SegAlloc
+		local ncap = s.*.tmp_clause_cap
+		if ncap < 64 then
+			ncap = 64
+		end
+		while ncap < raw_len do
+			if ncap > 0x1fffffff then
+				ncap = raw_len
+				break
+			end
+			ncap = ncap * 2
+		end
+		local nptr = seg.seg_realloc(a, s.*.tmp_clause as *u8, (ncap as usize) * 4)
+		if (nptr as u64) == 0 then
+			s.*.oom = 1
+			return false
+		end
+		s.*.tmp_clause = nptr as u64
+		s.*.tmp_clause_cap = ncap
+	end
+
+	// O(k) normalization: deduplicate, detect tautology, simplify level-0 units
+	local tmp = s.*.tmp_clause as *u32
+	local seen = s.*.seen as *u8
+	s.*.toclear_len = 0
+	local w: u32 = 0
+	local satisfied = false
+
+	i = 0
+	while i < raw_len do
+		local lit: u32 = 0
+		if i < len then
+			lit = lits[i]
+		else
+			local sc = s.*.scopes as *const u32
+			lit = (sc[s.*.scopes_len - 1] << 1) | 1
+		end
+		if _is_true(s, lit) then
+			satisfied = true
+			break
+		end
+		if not _is_false(s, lit) then
+			local v = lit >> 1
+			local tag = (1 + (lit & 1)) as u8
+			local prev = seen[v]
+			if prev == (3 - tag) then
+				// Tautology (both lit and ~lit present)
+				satisfied = true
+				break
+			end
+			if prev == 0 then
+				seen[v] = tag
+				if not _push_u32(s, &s.*.toclear, &s.*.toclear_len, &s.*.toclear_cap, v) then
+					// Clean seen marks before failing
+					local tc_err = s.*.toclear as *const u32
+					local ce: u32 = 0
+					while ce < s.*.toclear_len do
+						seen[tc_err[ce]] = 0
+						ce = ce + 1
+					end
+					seen[v] = 0
+					s.*.toclear_len = 0
+					return false
+				end
+				tmp[w] = lit
+				w = w + 1
+			end
+		end
+		i = i + 1
+	end
+
+	// Clear seen marks
+	local tc = s.*.toclear as *const u32
+	local ci: u32 = 0
+	while ci < s.*.toclear_len do
+		seen[tc[ci]] = 0
+		ci = ci + 1
+	end
+	s.*.toclear_len = 0
+
+	if satisfied then
+		return true
+	end
+
+	if w == 0 then
+		s.*.unsat_permanent = 1
+		_drat_emit(s, false, 0 as *const u32, 0)
+		return false
+	end
+
+	if w == 1 then
+		_enqueue(s, tmp[0], abi.CREF_NONE)
+		if _propagate(s) ~= abi.CREF_NONE then
+			s.*.unsat_permanent = 1
+			_drat_emit(s, false, 0 as *const u32, 0)
+			return false
+		end
+		return s.*.oom == 0
+	end
+
+	local cref = _alloc_clause(s, tmp, w, 0, false)
+	if cref == abi.CREF_NONE then
+		return false
+	end
+	if not _attach_clause(s, cref) then
+		return false
+	end
+	s.*.num_orig = s.*.num_orig + 1
+	return true
+end
+
+// ============================================================================
+// 1-UIP Conflict Analysis, Iterative Clause Minimization & LBD
+// ============================================================================
+
+function _next_lbd_mark(s: *abi.SatSolver): u32
+	if s.*.lbd_mark >= 0xfffffffe then
+		_zero_mem(s.*.lbd_stamp as *u8, (s.*.lbd_stamp_cap as usize) * 4)
+		s.*.lbd_mark = 0
+	end
+	s.*.lbd_mark = s.*.lbd_mark + 1
+	return s.*.lbd_mark
+end
+
+function _next_min_mark(s: *abi.SatSolver): u32
+	if s.*.min_mark >= 0xfffffffe then
+		_zero_mem(s.*.min_stamp as *u8, (s.*.min_stamp_cap as usize) * 4)
+		s.*.min_mark = 0
+	end
+	s.*.min_mark = s.*.min_mark + 1
+	return s.*.min_mark
+end
+
+function _compute_lbd(s: *abi.SatSolver, lits: *const u32, len: u32): u32
+	local mark = _next_lbd_mark(s)
+	local stamp = s.*.lbd_stamp as *u32
+	local lvl = s.*.level as *const u32
+	local lbd: u32 = 0
+	local i: u32 = 0
+	while i < len do
+		local lv = lvl[lits[i] >> 1]
+		if (lv > 0) and (stamp[lv] ~= mark) then
+			stamp[lv] = mark
+			lbd = lbd + 1
+		end
+		i = i + 1
+	end
+	if lbd == 0 then
+		return 1
+	end
+	return lbd
+end
+
+// Iterative DFS check whether literal variable `v` is self-subsumed by other literals in `learnt`.
+function _lit_redundant(s: *abi.SatSolver, v: u32, min_mark: u32): bool
+	local rsn = s.*.reason as *const u32
+	if rsn[v] == abi.CREF_NONE then
+		return false
+	end
+	local seen = s.*.seen as *u8
+	local lvl = s.*.level as *const u32
+	local mstamp = s.*.min_stamp as *const u32
+	local cl = s.*.clauses as *const u32
+
+	local top_clear = s.*.toclear_len
+	local stack_len: u32 = 0
+	if not _push_u32(s, &s.*.analyze_stack, &stack_len, &s.*.analyze_stack_cap, v) then
+		return false
+	end
+
+	while stack_len > 0 do
+		stack_len = stack_len - 1
+		local stk = s.*.analyze_stack as *const u32
+		local u = stk[stack_len]
+		local rc = rsn[u]
+		local rlen = cl[rc]
+		local rbase = rc + 3
+		local k: u32 = 1
+		while k < rlen do
+			local rv = cl[rbase + k] >> 1
+			local rlvl = lvl[rv]
+			if rlvl > 0 then
+				local sv = seen[rv]
+				if (sv ~= 1) and (sv ~= 2) then
+					if (sv == 3) or (rsn[rv] == abi.CREF_NONE) or (mstamp[rlvl] ~= min_mark) then
+						// Poison newly visited nodes so we never re-traverse them
+						local tc = s.*.toclear as *const u32
+						local ci = top_clear
+						while ci < s.*.toclear_len do
+							seen[tc[ci]] = 3
+							ci = ci + 1
+						end
+						return false
+					end
+					seen[rv] = 2
+					if not _push_u32(s, &s.*.toclear, &s.*.toclear_len, &s.*.toclear_cap, rv) then
+						seen[rv] = 0
+						return false
+					end
+					if not _push_u32(s, &s.*.analyze_stack, &stack_len, &s.*.analyze_stack_cap, rv) then
+						return false
+					end
+				end
+			end
+			k = k + 1
+		end
+	end
+	return true
+end
+
+// Returns (bt_level, lbd) and populates s.*.learnt[0 ..< s.*.learnt_len].
+function _analyze(s: *abi.SatSolver, confl_in: u32): (u32, u32)
+	s.*.learnt_len = 0
+	s.*.toclear_len = 0
+	// Reserve learnt[0] for the 1-UIP asserting literal
+	if not _push_u32(s, &s.*.learnt, &s.*.learnt_len, &s.*.learnt_cap, 0) then
+		return 0, 1
+	end
+
+	local seen = s.*.seen as *u8
+	local lvl = s.*.level as *const u32
+	local rsn = s.*.reason as *const u32
+	local tr = s.*.trail as *const u32
+	local cl = s.*.clauses as *u32
+	local dl = s.*.decision_level
+
+	local path_c: u32 = 0
+	local p: u32 = abi.LIT_NONE
+	local idx = s.*.trail_len
+	local confl = confl_in
+
+	while true do
+		local clen = cl[confl]
+		local cmeta = cl[confl + 1]
+		if (cmeta & abi.CLAUSE_LEARNED) ~= 0 then
+			_cla_bump(s, confl)
+			// Glucose dynamic LBD update on clause use
+			local old_lbd = cmeta & abi.CLAUSE_LBD_MASK
+			if old_lbd > 2 then
+				local new_lbd = _compute_lbd(s, &cl[confl + 3], clen)
+				if new_lbd < old_lbd then
+					cl[confl + 1] = (cmeta & (~abi.CLAUSE_LBD_MASK)) | new_lbd | abi.CLAUSE_USED
+				else
+					cl[confl + 1] = cmeta | abi.CLAUSE_USED
+				end
+			else
+				cl[confl + 1] = cmeta | abi.CLAUSE_USED
+			end
+		end
+
+		local k: u32 = 0
+		if p ~= abi.LIT_NONE then
+			k = 1
+		end
+		local cbase = confl + 3
+		while k < clen do
+			local q = cl[cbase + k]
+			local v = q >> 1
+			local qlvl = lvl[v]
+			if (seen[v] == 0) and (qlvl > 0) then
+				_var_bump(s, v)
+				seen[v] = 1
+				if not _push_u32(s, &s.*.toclear, &s.*.toclear_len, &s.*.toclear_cap, v) then
+					seen[v] = 0
+					break
+				end
+				if qlvl >= dl then
+					path_c = path_c + 1
+				else
+					if not _push_u32(s, &s.*.learnt, &s.*.learnt_len, &s.*.learnt_cap, q) then
+						break
+					end
+				end
+			end
+			k = k + 1
+		end
+
+		if s.*.oom ~= 0 then
+			local tc_err = s.*.toclear as *const u32
+			local ce: u32 = 0
+			while ce < s.*.toclear_len do
+				seen[tc_err[ce]] = 0
+				ce = ce + 1
+			end
+			s.*.toclear_len = 0
+			return 0, 1
+		end
+
+		// Select next seen literal on trail
+		while idx > 0 do
+			idx = idx - 1
+			if seen[tr[idx] >> 1] ~= 0 then
+				break
+			end
+		end
+		p = tr[idx]
+		local pv = p >> 1
+		confl = rsn[pv]
+		seen[pv] = 0
+		path_c = path_c - 1
+		if path_c == 0 then
+			break
+		end
+	end
+
+	local lr = s.*.learnt as *u32
+	lr[0] = p ^ 1
+
+	// Mark decision levels present in learnt[1..] for fast exact minimization pruning
+	local min_mark = _next_min_mark(s)
+	local mstamp = s.*.min_stamp as *u32
+	local li: u32 = 1
+	while li < s.*.learnt_len do
+		mstamp[lvl[lr[li] >> 1]] = min_mark
+		li = li + 1
+	end
+
+	// Recursive self-subsuming clause minimization (iterative DFS)
+	local w: u32 = 1
+	li = 1
+	while li < s.*.learnt_len do
+		local q = lr[li]
+		if not _lit_redundant(s, q >> 1, min_mark) then
+			lr[w] = q
+			w = w + 1
+		end
+		li = li + 1
+	end
+	s.*.learnt_len = w
+
+	// Clear all seen marks
+	local tc = s.*.toclear as *const u32
+	local ci: u32 = 0
+	while ci < s.*.toclear_len do
+		seen[tc[ci]] = 0
+		ci = ci + 1
+	end
+	s.*.toclear_len = 0
+
+	// Compute backtrack level & swap highest-level literal into learnt[1]
+	local bt_level: u32 = 0
+	local lbd: u32 = 1
+	if w > 1 then
+		local max_idx: u32 = 1
+		local max_lvl = lvl[lr[1] >> 1]
+		local j: u32 = 2
+		while j < w do
+			local jlvl = lvl[lr[j] >> 1]
+			if jlvl > max_lvl then
+				max_lvl = jlvl
+				max_idx = j
+			end
+			j = j + 1
+		end
+		local tmp_lit = lr[1]
+		lr[1] = lr[max_idx]
+		lr[max_idx] = tmp_lit
+		bt_level = max_lvl
+		lbd = _compute_lbd(s, lr, w)
+	end
+
+	_var_decay(s)
+	_cla_decay(s)
+	return bt_level, lbd
+end
+
+// ============================================================================
+// Assumption Conflict Analysis (Minimal Unsat Core Extraction)
+// ============================================================================
+
+function _is_scope_var(s: *const abi.SatSolver, v: u32): bool
+	local sc = s.*.scopes as *const u32
+	local slen = s.*.scopes_len
+	local i: u32 = 0
+	while i < slen do
+		if sc[i] == v then
+			return true
+		end
+		i = i + 1
+	end
+	return false
+end
+
+// Extract subset of user assumptions that falsified assumption `assump_lit`.
+function _analyze_final(s: *abi.SatSolver, assump_lit: u32)
+	s.*.unsat_core_len = 0
+	s.*.toclear_len = 0
+	local av = assump_lit >> 1
+	if not _is_scope_var(s, av) then
+		local _ = _push_u32(s, &s.*.unsat_core, &s.*.unsat_core_len, &s.*.unsat_core_cap, assump_lit)
+	end
+	if s.*.decision_level == 0 then
+		return
+	end
+	local lvl = s.*.level as *const u32
+	if lvl[av] == 0 then
+		return
+	end
+
+	local seen = s.*.seen as *u8
+	local rsn = s.*.reason as *const u32
+	local tr = s.*.trail as *const u32
+	local tl = s.*.trail_lim as *const u32
+	local cl = s.*.clauses as *const u32
+
+	seen[av] = 1
+	local _ = _push_u32(s, &s.*.toclear, &s.*.toclear_len, &s.*.toclear_cap, av)
+
+	local stop = tl[0]
+	local i = s.*.trail_len
+	while i > stop do
+		i = i - 1
+		local q = tr[i]
+		local v = q >> 1
+		if seen[v] ~= 0 then
+			local rc = rsn[v]
+			if rc == abi.CREF_NONE then
+				if not _is_scope_var(s, v) then
+					local _ = _push_u32(s, &s.*.unsat_core, &s.*.unsat_core_len, &s.*.unsat_core_cap, q)
+				end
+			else
+				local rlen = cl[rc]
+				local rbase = rc + 3
+				local k: u32 = 1
+				while k < rlen do
+					local rv = cl[rbase + k] >> 1
+					if (lvl[rv] > 0) and (seen[rv] == 0) then
+						seen[rv] = 1
+						local _ = _push_u32(s, &s.*.toclear, &s.*.toclear_len, &s.*.toclear_cap, rv)
+					end
+					k = k + 1
+				end
+			end
+			seen[v] = 0
+		end
+	end
+
+	local tc = s.*.toclear as *const u32
+	local ci: u32 = 0
+	while ci < s.*.toclear_len do
+		seen[tc[ci]] = 0
+		ci = ci + 1
+	end
+	s.*.toclear_len = 0
+end
+
+// ============================================================================
+// Learned Clause DB Reduction (Iterative Heapsort — zero recursion!)
+// ============================================================================
+
+// Returns true if clause `a` should be deleted BEFORE clause `b` (higher LBD or lower activity).
+// For max-heap sorting into ascending deletion order (worst first -> best last),
+// we want `_clause_worse(a, b)` so we sort worst-first: in heapsort we build a max-heap under
+// `_clause_better(a, b)` so the BEST clauses end up at the END of the array and WORST at the FRONT!
+function _clause_better(cl: *const u32, a: u32, b: u32): bool
+	local alen = cl[a]
+	local blen = cl[b]
+	// Binary clauses are best
+	if (alen <= 2) ~= (blen <= 2) then
+		return alen <= 2
+	end
+	local albd = cl[a + 1] & abi.CLAUSE_LBD_MASK
+	local blbd = cl[b + 1] & abi.CLAUSE_LBD_MASK
+	if albd ~= blbd then
+		return albd < blbd
+	end
+	return cl[a + 2] > cl[b + 2]
+end
+
+function _sort_learned_worst_first(cl: *const u32, arr: *u32, n: u32)
+	if n < 2 then
+		return
+	end
+	// Build max-heap (best clause at root)
+	local start = n >> 1
+	while start > 0 do
+		start = start - 1
+		local root = start
+		while true do
+			local child = (root << 1) + 1
+			if child >= n then
+				break
+			end
+			if ((child + 1) < n) and _clause_better(cl, arr[child + 1], arr[child]) then
+				child = child + 1
+			end
+			if _clause_better(cl, arr[child], arr[root]) then
+				local tmp = arr[root]
+				arr[root] = arr[child]
+				arr[child] = tmp
+				root = child
+			else
+				break
+			end
+		end
+	end
+	// Extract best elements to end of array -> worst clauses end up at front [0 .. n/2)
+	local end_i = n
+	while end_i > 1 do
+		end_i = end_i - 1
+		local tmp = arr[0]
+		arr[0] = arr[end_i]
+		arr[end_i] = tmp
+		local root: u32 = 0
+		while true do
+			local child = (root << 1) + 1
+			if child >= end_i then
+				break
+			end
+			if ((child + 1) < end_i) and _clause_better(cl, arr[child + 1], arr[child]) then
+				child = child + 1
+			end
+			if _clause_better(cl, arr[child], arr[root]) then
+				local sw = arr[root]
+				arr[root] = arr[child]
+				arr[child] = sw
+				root = child
+			else
+				break
+			end
+		end
+	end
+end
+
+function _is_locked(s: *const abi.SatSolver, cref: u32): bool
+	local cl = s.*.clauses as *const u32
+	local lit0 = cl[cref + 3]
+	if not _is_true(s, lit0) then
+		return false
+	end
+	local rsn = s.*.reason as *const u32
+	return rsn[lit0 >> 1] == cref
+end
+
+function _reduce_db(s: *abi.SatSolver)
+	local cl = s.*.clauses as *u32
+	local arr = s.*.learned_data as *u32
+	local n = s.*.learned_len
+	if n < 2 then
+		s.*.next_reduce = s.*.conflicts + s.*.reduce_interval
+		return
+	end
+
+	_sort_learned_worst_first(cl, arr, n)
+
+	local limit = n >> 1
+	local i: u32 = 0
+	local j: u32 = 0
+	while i < n do
+		local cref = arr[i]
+		local clen = cl[cref]
+		local cmeta = cl[cref + 1]
+		local lbd = cmeta & abi.CLAUSE_LBD_MASK
+		local can_del = (i < limit) and (clen > 2) and (lbd > 2) and (not _is_locked(s, cref))
+		if can_del and (lbd <= 6) and ((cmeta & abi.CLAUSE_USED) ~= 0) then
+			// Glucose/CaDiCaL tier-2 grace round
+			cl[cref + 1] = cmeta & (~abi.CLAUSE_USED)
+			can_del = false
+		end
+		if can_del then
+			cl[cref + 1] = cmeta | abi.CLAUSE_DELETED
+			_drat_emit(s, true, &cl[cref + 3], clen)
+			s.*.deleted_words = s.*.deleted_words + 3 + clen
+		else
+			arr[j] = cref
+			j = j + 1
+		end
+		i = i + 1
+	end
+	s.*.learned_len = j
+	s.*.reductions = s.*.reductions + 1
+	s.*.reduce_interval = s.*.reduce_interval + 300
+	s.*.next_reduce = s.*.conflicts + s.*.reduce_interval
+end
+
+// ============================================================================
+// Restart Heuristics (Glucose EMA with trail blocking + Luby)
+// ============================================================================
+
+function _luby(idx_in: u64): u64
+	local idx = idx_in
+	local size: u64 = 1
+	local seq: u64 = 0
+	while size < (idx + 1) do
+		seq = seq + 1
+		size = (size << 1) + 1
+	end
+	while (size - 1) ~= idx do
+		size = (size - 1) >> 1
+		seq = seq - 1
+		idx = idx % size
+	end
+	return 1 << seq
+end
+
+function _update_ema(s: *abi.SatSolver, lbd: u32)
+	local lbd_fp: u64 = (lbd as u64) << 16
+	local tr_fp: u64 = (s.*.trail_len as u64) << 16
+	if s.*.conflicts == 1 then
+		s.*.fast_lbd_ema = lbd_fp
+		s.*.slow_lbd_ema = lbd_fp
+		s.*.slow_trail_ema = tr_fp
+		return
+	end
+	// fast alpha = 1/32 (>> 5), slow LBD alpha = 1/8192 (>> 13), slow trail alpha = 1/4096 (>> 12)
+	local f = s.*.fast_lbd_ema
+	if lbd_fp >= f then
+		s.*.fast_lbd_ema = f + ((lbd_fp - f) >> 5)
+	else
+		s.*.fast_lbd_ema = f - ((f - lbd_fp) >> 5)
+	end
+	local sl = s.*.slow_lbd_ema
+	if lbd_fp >= sl then
+		s.*.slow_lbd_ema = sl + ((lbd_fp - sl) >> 13)
+	else
+		s.*.slow_lbd_ema = sl - ((sl - lbd_fp) >> 13)
+	end
+	local st = s.*.slow_trail_ema
+	if tr_fp >= st then
+		s.*.slow_trail_ema = st + ((tr_fp - st) >> 12)
+	else
+		s.*.slow_trail_ema = st - ((st - tr_fp) >> 12)
+	end
+end
+
+function _should_restart(s: *abi.SatSolver): bool
+	if s.*.decision_level == 0 then
+		return false
+	end
+	local csr = s.*.conflicts_since_restart
+	if csr < 50 then
+		return false
+	end
+	// Glucose trail-growth restart blocking (after warmup)
+	local tr_fp: u64 = (s.*.trail_len as u64) << 16
+	if (s.*.conflicts >= 100) and (tr_fp > ((s.*.slow_trail_ema * 14) / 10)) then
+		s.*.conflicts_since_restart = 0
+		return false
+	end
+	// Glucose fast/slow LBD EMA trigger (fast * 100 > slow * 125)
+	if (s.*.conflicts >= 100) and ((s.*.fast_lbd_ema * 100) > (s.*.slow_lbd_ema * 125)) then
+		return true
+	end
+	// Luby backup trigger (base 100)
+	local luby_lim = _luby(s.*.luby_index) * 100
+	if csr >= luby_lim then
+		s.*.luby_index = s.*.luby_index + 1
+		return true
+	end
+	return false
+end
+
+// ============================================================================
+// Decision Variable Picking & Core CDCL Search Loop
+// ============================================================================
+
+function _pick_branch_lit(s: *abi.SatSolver): u32
+	local vals = s.*.val as *const u8
+	local ph = s.*.saved_phase as *const u8
+	while s.*.heap_len > 0 do
+		local v = _heap_pop(s)
+		if vals[v] == abi.VAL_UNDEF then
+			if ph[v] == abi.VAL_TRUE then
+				return v << 1
+			else
+				return (v << 1) | 1
+			end
+		end
+	end
+	return abi.LIT_NONE
+end
+
+export function solve_with_assumptions(s: *abi.SatSolver, assumps: *const u32, num_assumps: u32): u64
+	if s.*.oom ~= 0 then
+		return abi.STATUS_UNKNOWN
+	end
+	if s.*.decision_level > 0 then
+		_cancel_until(s, 0)
+	end
+	s.*.unsat_core_len = 0
+	if s.*.unsat_permanent ~= 0 then
+		return abi.STATUS_UNSAT
+	end
+
+	// Build combined assumption list: [scope_act_0, ..., user_assump_0, ...]
+	s.*.assumps_len = 0
+	local sc = s.*.scopes as *const u32
+	local si: u32 = 0
+	while si < s.*.scopes_len do
+		if not _push_u32(s, &s.*.assumps, &s.*.assumps_len, &s.*.assumps_cap, sc[si] << 1) then
+			return abi.STATUS_UNKNOWN
+		end
+		si = si + 1
+	end
+	local ai: u32 = 0
+	while ai < num_assumps do
+		local alit = assumps[ai]
+		local av = alit >> 1
+		if av >= s.*.num_vars then
+			if av >= 0x3fffffff then
+				s.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+			if not ensure_vars(s, av + 1) then
+				return abi.STATUS_UNKNOWN
+			end
+		end
+		if not _push_u32(s, &s.*.assumps, &s.*.assumps_len, &s.*.assumps_cap, alit) then
+			return abi.STATUS_UNKNOWN
+		end
+		ai = ai + 1
+	end
+
+	if s.*.assumps_len > 0 then
+		s.*.assump_active = 1
+	else
+		s.*.assump_active = 0
+	end
+
+	// Ensure trail_lim, lbd_stamp, and min_stamp can hold num_vars + assumps_len decision levels
+	local max_dl_u64: u64 = (s.*.num_vars as u64) + (s.*.assumps_len as u64) + 1
+	if max_dl_u64 > 0x3fffffff then
+		s.*.oom = 1
+		return abi.STATUS_UNKNOWN
+	end
+	local need_dl = max_dl_u64 as u32
+	if need_dl > s.*.trail_lim_cap then
+		local a = s.*.alloc as *seg.SegAlloc
+		local p_tl = seg.seg_realloc(a, s.*.trail_lim as *u8, (need_dl as usize) * 4)
+		if (p_tl as u64) == 0 then
+			s.*.oom = 1
+			return abi.STATUS_UNKNOWN
+		end
+		s.*.trail_lim = p_tl as u64
+		s.*.trail_lim_cap = need_dl
+	end
+	if need_dl > s.*.lbd_stamp_cap then
+		local a = s.*.alloc as *seg.SegAlloc
+		local old_c = s.*.lbd_stamp_cap
+		local p_lbd = seg.seg_realloc(a, s.*.lbd_stamp as *u8, (need_dl as usize) * 4)
+		if (p_lbd as u64) == 0 then
+			s.*.oom = 1
+			return abi.STATUS_UNKNOWN
+		end
+		_zero_mem(&p_lbd[(old_c as usize) * 4], ((need_dl - old_c) as usize) * 4)
+		s.*.lbd_stamp = p_lbd as u64
+		s.*.lbd_stamp_cap = need_dl
+	end
+	if need_dl > s.*.min_stamp_cap then
+		local a = s.*.alloc as *seg.SegAlloc
+		local old_c = s.*.min_stamp_cap
+		local p_min = seg.seg_realloc(a, s.*.min_stamp as *u8, (need_dl as usize) * 4)
+		if (p_min as u64) == 0 then
+			s.*.oom = 1
+			return abi.STATUS_UNKNOWN
+		end
+		_zero_mem(&p_min[(old_c as usize) * 4], ((need_dl - old_c) as usize) * 4)
+		s.*.min_stamp = p_min as u64
+		s.*.min_stamp_cap = need_dl
+	end
+
+	local start_conflicts = s.*.conflicts
+	local budget = s.*.conflict_budget
+
+	while true do
+		local confl = _propagate(s)
+		if s.*.oom ~= 0 then
+			_cancel_until(s, 0)
+			return abi.STATUS_UNKNOWN
+		end
+
+		if confl ~= abi.CREF_NONE then
+			s.*.conflicts = s.*.conflicts + 1
+			s.*.conflicts_since_restart = s.*.conflicts_since_restart + 1
+			if s.*.decision_level == 0 then
+				s.*.unsat_permanent = 1
+				_drat_emit(s, false, 0 as *const u32, 0)
+				return abi.STATUS_UNSAT
+			end
+
+			local bt_level, lbd = _analyze(s, confl)
+			if s.*.oom ~= 0 then
+				_cancel_until(s, 0)
+				return abi.STATUS_UNKNOWN
+			end
+
+			_update_ema(s, lbd)
+			local lr = s.*.learnt as *const u32
+			local llen = s.*.learnt_len
+
+			// Emit DRAT addition BEFORE backtracking/attaching
+			_drat_emit(s, false, lr, llen)
+
+			_cancel_until(s, bt_level)
+			if llen == 1 then
+				_enqueue(s, lr[0], abi.CREF_NONE)
+			else
+				local ncref = _alloc_clause(s, lr, llen, lbd, true)
+				if ncref == abi.CREF_NONE then
+					_cancel_until(s, 0)
+					return abi.STATUS_UNKNOWN
+				end
+				if not _attach_clause(s, ncref) then
+					_cancel_until(s, 0)
+					return abi.STATUS_UNKNOWN
+				end
+				if not _push_u32(s, &s.*.learned_data, &s.*.learned_len, &s.*.learned_cap, ncref) then
+					_cancel_until(s, 0)
+					return abi.STATUS_UNKNOWN
+				end
+				_enqueue(s, lr[0], ncref)
+			end
+		else
+			// No conflict after propagation
+			if (budget > 0) and ((s.*.conflicts - start_conflicts) >= budget) then
+				_cancel_until(s, 0)
+				return abi.STATUS_UNKNOWN
+			end
+
+			// Restart check
+			if _should_restart(s) then
+				_cancel_until(s, 0)
+				s.*.restarts = s.*.restarts + 1
+				s.*.conflicts_since_restart = 0
+			end
+
+			// Periodic level-0 clause arena compaction
+			if (s.*.decision_level == 0) and (s.*.clause_len > 65536) and (((s.*.deleted_words as u64) * 2) > (s.*.clause_len as u64)) then
+				_compact_clauses(s)
+			end
+
+			// Periodic learned clause DB reduction
+			if s.*.conflicts >= s.*.next_reduce then
+				_reduce_db(s)
+			end
+
+			// Enqueue next assumption if any remain
+			local next_lit: u32 = abi.LIT_NONE
+			local aarr = s.*.assumps as *const u32
+			local alen = s.*.assumps_len
+			while s.*.decision_level < alen do
+				local alit = aarr[s.*.decision_level]
+				if _is_true(s, alit) then
+					_new_decision_level(s)
+				elseif _is_false(s, alit) then
+					_analyze_final(s, alit)
+					_cancel_until(s, 0)
+					return abi.STATUS_UNSAT
+				else
+					next_lit = alit
+					break
+				end
+			end
+
+			if next_lit == abi.LIT_NONE then
+				next_lit = _pick_branch_lit(s)
+				if next_lit == abi.LIT_NONE then
+					// All variables assigned without conflict -> SAT!
+					return abi.STATUS_SAT
+				end
+				s.*.decisions = s.*.decisions + 1
+			end
+
+			_new_decision_level(s)
+			_enqueue(s, next_lit, abi.CREF_NONE)
+		end
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+export function solve(s: *abi.SatSolver): u64
+	return solve_with_assumptions(s, 0 as *const u32, 0)
+end
+
+export function value(s: *const abi.SatSolver, v: u32): u8
+	if v >= s.*.num_vars then
+		return abi.VAL_UNDEF
+	end
+	local vals = s.*.val as *const u8
+	return vals[v]
+end
+
+export function model_ptr(s: *const abi.SatSolver): *const u8
+	return s.*.val as *const u8
+end
+
+export function unsat_core_ptr(s: *const abi.SatSolver): (*const u32, u32)
+	return s.*.unsat_core as *const u32, s.*.unsat_core_len
+end
+
+end
