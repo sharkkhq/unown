@@ -40,13 +40,14 @@ HYDRO_SRCS := \
 	unown/sat/dimacs.hydro \
 	unown/theory/euf.hydro \
 	unown/theory/bus.hydro \
+	unown/theory/bv_blast.hydro \
 	unown/smt2/session.hydro \
 	unown/smt2/parser.hydro \
 	cli/main.hydro
 
 HYDRO_ASM := $(patsubst %.hydro,$(BUILD_DIR)/asm/%.asm,$(HYDRO_SRCS))
 
-.PHONY: all build check test vapor vapor-sat vapor-bool vapor-uf clean
+.PHONY: all build check test vapor vapor-sat vapor-bool vapor-uf vapor-bv clean
 
 all: build
 
@@ -69,6 +70,14 @@ $(BUILD_DIR)/asm/unown/theory/bus.asm: unown/theory/bus.hydro \
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
+$(BUILD_DIR)/asm/unown/theory/bv_blast.asm: unown/theory/bv_blast.hydro \
+		$(BUILD_DIR)/asm/unown/core/ast.asm \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/proof/drat.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
 $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/core/ast.asm \
@@ -76,6 +85,7 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/proof/drat.asm \
 		$(BUILD_DIR)/asm/unown/proof/model_check.asm \
 		$(BUILD_DIR)/asm/unown/theory/bus.asm \
+		$(BUILD_DIR)/asm/unown/theory/bv_blast.asm \
 		$(HYDRO)
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
@@ -143,6 +153,9 @@ vapor-bool: build
 
 vapor-uf: build
 	python3 tools/vapor_diff.py --mode uf --unown $(BUILD_DIR)/unown --count 5000
+
+vapor-bv: build
+	python3 tools/vapor_diff.py --mode bv --unown $(BUILD_DIR)/unown --count 20000
 
 clean:
 	rm -rf $(BUILD_DIR)

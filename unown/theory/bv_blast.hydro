@@ -1,0 +1,1470 @@
+// unown/theory/bv_blast.hydro — Layer 1: Arbitrary-Width BitVector Bit-Blaster (QF_BV)
+// Features:
+//   - Uncapped arbitrary bit-widths (1..∞) with constant-folding gate builders
+//   - Exact SMT-LIB 2.6 semantics for all 34 QF_BV operators (including total div/rem/smod by 0)
+//   - O(w log w) barrel shifters, sparse-aware shift-and-add multiplier, (w+1)-bit restoring divider
+//   - Incremental push/pop scope unwinding + optional DRAT clause logging at scope 0
+//   - Strictly iterative (zero stack recursion), zero OS syscalls, zero global mutable state.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/ast.asm" as ast
+import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/proof/drat.asm" as drat
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const LIT_TRUE: u32 = 0
+const LIT_FALSE: u32 = 1
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_arr(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 64 then
+		ncap = 64
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local nptr = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (nptr as u64) == 0 then
+		return false
+	end
+	ptr_p.* = nptr as u64
+	cap_p.* = ncap
+	return true
+end
+
+function _ensure_term_bits(bv: *abi.BvState, min_len: u32): bool
+	if min_len <= bv.*.term_bits_cap then
+		return true
+	end
+	local old_cap = bv.*.term_bits_cap
+	local a = bv.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &bv.*.term_bits_off, &bv.*.term_bits_cap, min_len, 4) then
+		bv.*.oom = 1
+		return false
+	end
+	local m = bv.*.term_bits_off as *u32
+	local i = old_cap
+	while i < bv.*.term_bits_cap do
+		m[i] = abi.ID_NONE
+		i = i + 1
+	end
+	return true
+end
+
+function _commit_bits(bv: *abi.BvState, tid: u32, src: *const u32, w: u32): bool
+	if (bv.*.oom ~= 0) or (w == 0) then
+		return false
+	end
+	if not _ensure_term_bits(bv, tid + 1) then
+		return false
+	end
+	if w > (MAX_ITEMS - bv.*.bits_pool_len) then
+		bv.*.oom = 1
+		return false
+	end
+	local a = bv.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &bv.*.bits_pool, &bv.*.bits_pool_cap, bv.*.bits_pool_len + w, 4) then
+		bv.*.oom = 1
+		return false
+	end
+	if not _grow_arr(a, &bv.*.trail, &bv.*.trail_cap, bv.*.trail_len + 1, 4) then
+		bv.*.oom = 1
+		return false
+	end
+	local off = bv.*.bits_pool_len
+	local pool = bv.*.bits_pool as *u32
+	local i: u32 = 0
+	while i < w do
+		pool[off + i] = src[i]
+		i = i + 1
+	end
+	bv.*.bits_pool_len = off + w
+	local m = bv.*.term_bits_off as *u32
+	m[tid] = off
+	local tr = bv.*.trail as *u32
+	tr[bv.*.trail_len] = tid
+	bv.*.trail_len = bv.*.trail_len + 1
+	return true
+end
+
+// ============================================================================
+// Constant-Folding SAT Gate Builders (with optional DRAT logging)
+// ============================================================================
+
+function _add_clause(bv: *abi.BvState, lits: *const u32, len: u32): bool
+	local sctx = bv.*.sat as *abi.SatSolver
+	if bv.*.drat_log ~= 0 then
+		local log = bv.*.drat_log as *abi.ClauseLog
+		if not drat.log_add_clause(log, lits, len) then
+			bv.*.oom = 1
+			return false
+		end
+	end
+	local _ = sat.add_clause(sctx, lits, len)
+	if sctx.*.oom ~= 0 then
+		bv.*.oom = 1
+		return false
+	end
+	return true
+end
+
+function _add_c2(bv: *abi.BvState, a: u32, b: u32): bool
+	local cl: [2]u32
+	cl[0] = a
+	cl[1] = b
+	return _add_clause(bv, &cl[0], 2)
+end
+
+function _add_c3(bv: *abi.BvState, a: u32, b: u32, c: u32): bool
+	local cl: [3]u32
+	cl[0] = a
+	cl[1] = b
+	cl[2] = c
+	return _add_clause(bv, &cl[0], 3)
+end
+
+function _new_lit(bv: *abi.BvState): u32
+	local sctx = bv.*.sat as *abi.SatSolver
+	local v = sat.new_var(sctx)
+	if v == abi.LIT_NONE then
+		bv.*.oom = 1
+		return abi.LIT_NONE
+	end
+	return v << 1
+end
+
+function _mk_and(bv: *abi.BvState, a: u32, b: u32): u32
+	if (a == LIT_FALSE) or (b == LIT_FALSE) or (a == (b ^ 1)) then
+		return LIT_FALSE
+	end
+	if (a == LIT_TRUE) or (a == b) then
+		return b
+	end
+	if b == LIT_TRUE then
+		return a
+	end
+	local g = _new_lit(bv)
+	if g == abi.LIT_NONE then
+		return abi.LIT_NONE
+	end
+	if (not _add_c2(bv, g ^ 1, a)) or (not _add_c2(bv, g ^ 1, b)) or (not _add_c3(bv, g, a ^ 1, b ^ 1)) then
+		return abi.LIT_NONE
+	end
+	return g
+end
+
+function _mk_or(bv: *abi.BvState, a: u32, b: u32): u32
+	local r = _mk_and(bv, a ^ 1, b ^ 1)
+	if r == abi.LIT_NONE then
+		return abi.LIT_NONE
+	end
+	return r ^ 1
+end
+
+function _mk_xor(bv: *abi.BvState, a: u32, b: u32): u32
+	if a == LIT_FALSE then
+		return b
+	end
+	if b == LIT_FALSE then
+		return a
+	end
+	if a == LIT_TRUE then
+		return b ^ 1
+	end
+	if b == LIT_TRUE then
+		return a ^ 1
+	end
+	if a == b then
+		return LIT_FALSE
+	end
+	if a == (b ^ 1) then
+		return LIT_TRUE
+	end
+	local g = _new_lit(bv)
+	if g == abi.LIT_NONE then
+		return abi.LIT_NONE
+	end
+	if (not _add_c3(bv, g ^ 1, a, b)) or (not _add_c3(bv, g ^ 1, a ^ 1, b ^ 1)) or (not _add_c3(bv, g, a ^ 1, b)) or (not _add_c3(bv, g, a, b ^ 1)) then
+		return abi.LIT_NONE
+	end
+	return g
+end
+
+function _mk_ite(bv: *abi.BvState, c: u32, t: u32, e: u32): u32
+	if (c == LIT_TRUE) or (t == e) then
+		return t
+	end
+	if c == LIT_FALSE then
+		return e
+	end
+	if t == LIT_TRUE then
+		return _mk_or(bv, c, e)
+	end
+	if t == LIT_FALSE then
+		return _mk_and(bv, c ^ 1, e)
+	end
+	if e == LIT_TRUE then
+		return _mk_or(bv, c ^ 1, t)
+	end
+	if e == LIT_FALSE then
+		return _mk_and(bv, c, t)
+	end
+	if t == (e ^ 1) then
+		return _mk_xor(bv, c, e)
+	end
+	local g = _new_lit(bv)
+	if g == abi.LIT_NONE then
+		return abi.LIT_NONE
+	end
+	if (not _add_c3(bv, c ^ 1, t ^ 1, g)) or (not _add_c3(bv, c ^ 1, t, g ^ 1)) then
+		return abi.LIT_NONE
+	end
+	if (not _add_c3(bv, c, e ^ 1, g)) or (not _add_c3(bv, c, e, g ^ 1)) then
+		return abi.LIT_NONE
+	end
+	if (not _add_c3(bv, t ^ 1, e ^ 1, g)) or (not _add_c3(bv, t, e, g ^ 1)) then
+		return abi.LIT_NONE
+	end
+	return g
+end
+
+// Constant-folding Full Adder: returns (sum, cout)
+function _mk_fa(bv: *abi.BvState, a: u32, b: u32, cin: u32): (u32, u32)
+	if cin == LIT_FALSE then
+		local s = _mk_xor(bv, a, b)
+		if s == abi.LIT_NONE then
+			return abi.LIT_NONE, abi.LIT_NONE
+		end
+		local c = _mk_and(bv, a, b)
+		return s, c
+	elseif cin == LIT_TRUE then
+		local x = _mk_xor(bv, a, b)
+		if x == abi.LIT_NONE then
+			return abi.LIT_NONE, abi.LIT_NONE
+		end
+		local c = _mk_or(bv, a, b)
+		return x ^ 1, c
+	end
+	if a == LIT_FALSE then
+		local s = _mk_xor(bv, b, cin)
+		if s == abi.LIT_NONE then
+			return abi.LIT_NONE, abi.LIT_NONE
+		end
+		local c = _mk_and(bv, b, cin)
+		return s, c
+	elseif a == LIT_TRUE then
+		local x = _mk_xor(bv, b, cin)
+		if x == abi.LIT_NONE then
+			return abi.LIT_NONE, abi.LIT_NONE
+		end
+		local c = _mk_or(bv, b, cin)
+		return x ^ 1, c
+	end
+	if b == LIT_FALSE then
+		local s = _mk_xor(bv, a, cin)
+		if s == abi.LIT_NONE then
+			return abi.LIT_NONE, abi.LIT_NONE
+		end
+		local c = _mk_and(bv, a, cin)
+		return s, c
+	elseif b == LIT_TRUE then
+		local x = _mk_xor(bv, a, cin)
+		if x == abi.LIT_NONE then
+			return abi.LIT_NONE, abi.LIT_NONE
+		end
+		local c = _mk_or(bv, a, cin)
+		return x ^ 1, c
+	end
+	local ab = _mk_xor(bv, a, b)
+	if ab == abi.LIT_NONE then
+		return abi.LIT_NONE, abi.LIT_NONE
+	end
+	local sum = _mk_xor(bv, ab, cin)
+	if sum == abi.LIT_NONE then
+		return abi.LIT_NONE, abi.LIT_NONE
+	end
+	local cout = _new_lit(bv)
+	if cout == abi.LIT_NONE then
+		return abi.LIT_NONE, abi.LIT_NONE
+	end
+	// Optimal 6-clause prime-implicate majority gate: cout <=> maj(a, b, cin)
+	if (not _add_c3(bv, a ^ 1, b ^ 1, cout)) or (not _add_c3(bv, a ^ 1, cin ^ 1, cout)) or (not _add_c3(bv, b ^ 1, cin ^ 1, cout)) then
+		return abi.LIT_NONE, abi.LIT_NONE
+	end
+	if (not _add_c3(bv, a, b, cout ^ 1)) or (not _add_c3(bv, a, cin, cout ^ 1)) or (not _add_c3(bv, b, cin, cout ^ 1)) then
+		return abi.LIT_NONE, abi.LIT_NONE
+	end
+	return sum, cout
+end
+
+// Carry-only ripple step (for comparisons where sum bits are unused!)
+function _mk_maj(bv: *abi.BvState, a: u32, b: u32, cin: u32): u32
+	if cin == LIT_FALSE then
+		return _mk_and(bv, a, b)
+	elseif cin == LIT_TRUE then
+		return _mk_or(bv, a, b)
+	end
+	if a == LIT_FALSE then
+		return _mk_and(bv, b, cin)
+	elseif a == LIT_TRUE then
+		return _mk_or(bv, b, cin)
+	end
+	if b == LIT_FALSE then
+		return _mk_and(bv, a, cin)
+	elseif b == LIT_TRUE then
+		return _mk_or(bv, a, cin)
+	end
+	if a == b then
+		return a
+	end
+	if a == (b ^ 1) then
+		return cin
+	end
+	local cout = _new_lit(bv)
+	if cout == abi.LIT_NONE then
+		return abi.LIT_NONE
+	end
+	if (not _add_c3(bv, a ^ 1, b ^ 1, cout)) or (not _add_c3(bv, a ^ 1, cin ^ 1, cout)) or (not _add_c3(bv, b ^ 1, cin ^ 1, cout)) then
+		return abi.LIT_NONE
+	end
+	if (not _add_c3(bv, a, b, cout ^ 1)) or (not _add_c3(bv, a, cin, cout ^ 1)) or (not _add_c3(bv, b, cin, cout ^ 1)) then
+		return abi.LIT_NONE
+	end
+	return cout
+end
+
+function _mk_and_vec(bv: *abi.BvState, lits: *const u32, n: u32): u32
+	if n == 0 then
+		return LIT_TRUE
+	end
+	if n == 1 then
+		return lits[0]
+	end
+	local live_cnt: u32 = 0
+	local last_live: u32 = LIT_TRUE
+	local i: u32 = 0
+	while i < n do
+		local l = lits[i]
+		if l == LIT_FALSE then
+			return LIT_FALSE
+		end
+		if l ~= LIT_TRUE then
+			live_cnt = live_cnt + 1
+			last_live = l
+		end
+		i = i + 1
+	end
+	if live_cnt == 0 then
+		return LIT_TRUE
+	end
+	if live_cnt == 1 then
+		return last_live
+	end
+	local a = bv.*.alloc as *seg.SegAlloc
+	local cl_ptr = seg.seg_alloc(a, ((live_cnt + 1) as usize) * 4)
+	if (cl_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return abi.LIT_NONE
+	end
+	defer seg.seg_free(a, cl_ptr)
+	local g = _new_lit(bv)
+	if g == abi.LIT_NONE then
+		return abi.LIT_NONE
+	end
+	local cl = cl_ptr as *u32
+	cl[0] = g
+	local pos: u32 = 1
+	i = 0
+	while i < n do
+		local l = lits[i]
+		if l ~= LIT_TRUE then
+			if not _add_c2(bv, g ^ 1, l) then
+				return abi.LIT_NONE
+			end
+			cl[pos] = l ^ 1
+			pos = pos + 1
+		end
+		i = i + 1
+	end
+	if not _add_clause(bv, cl, pos) then
+		return abi.LIT_NONE
+	end
+	return g
+end
+
+// ============================================================================
+// Vector-Level Bit-Blasting Primitives (arbitrary width w >= 1)
+// ============================================================================
+
+function _vec_add(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, cin_in: u32, out: *u32): u32
+	local c = cin_in
+	local i: u32 = 0
+	while i < w do
+		local s, nc = _mk_fa(bv, a[i], b[i], c)
+		if (s == abi.LIT_NONE) or (nc == abi.LIT_NONE) then
+			return abi.LIT_NONE
+		end
+		out[i] = s
+		c = nc
+		i = i + 1
+	end
+	return c
+end
+
+function _vec_sub(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, out: *u32): u32
+	local c: u32 = LIT_TRUE
+	local i: u32 = 0
+	while i < w do
+		local s, nc = _mk_fa(bv, a[i], b[i] ^ 1, c)
+		if (s == abi.LIT_NONE) or (nc == abi.LIT_NONE) then
+			return abi.LIT_NONE
+		end
+		out[i] = s
+		c = nc
+		i = i + 1
+	end
+	return c
+end
+
+function _vec_neg(bv: *abi.BvState, a: *const u32, w: u32, out: *u32): bool
+	local c: u32 = LIT_TRUE
+	local i: u32 = 0
+	while i < w do
+		local inv = a[i] ^ 1
+		local s = _mk_xor(bv, inv, c)
+		if s == abi.LIT_NONE then
+			return false
+		end
+		out[i] = s
+		if (i + 1) < w then
+			c = _mk_and(bv, inv, c)
+			if c == abi.LIT_NONE then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _vec_ite(bv: *abi.BvState, cond: u32, t: *const u32, e: *const u32, w: u32, out: *u32): bool
+	local i: u32 = 0
+	while i < w do
+		local r = _mk_ite(bv, cond, t[i], e[i])
+		if r == abi.LIT_NONE then
+			return false
+		end
+		out[i] = r
+		i = i + 1
+	end
+	return true
+end
+
+function _vec_is_zero(bv: *abi.BvState, a: *const u32, w: u32): u32
+	local al = bv.*.alloc as *seg.SegAlloc
+	local tmp_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if (tmp_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return abi.LIT_NONE
+	end
+	defer seg.seg_free(al, tmp_ptr)
+	local tmp = tmp_ptr as *u32
+	local i: u32 = 0
+	while i < w do
+		tmp[i] = a[i] ^ 1
+		i = i + 1
+	end
+	return _mk_and_vec(bv, tmp, w)
+end
+
+// Returns SAT literal for (b >= k_const) where b is unsigned w-bit vector
+function _vec_uge_const(bv: *abi.BvState, b: *const u32, w: u32, k_const: u32): u32
+	// Compute carry-out of (b + ~k_const + 1); cout == 1 iff b >= k_const!
+	local c: u32 = LIT_TRUE
+	local i: u32 = 0
+	while i < w do
+		local kb: u32 = LIT_FALSE
+		if (i < 32) and (((k_const >> i) & 1) ~= 0) then
+			kb = LIT_TRUE
+		end
+		c = _mk_maj(bv, b[i], kb ^ 1, c)
+		if c == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		i = i + 1
+	end
+	return c
+end
+
+function _vec_mul(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, out: *u32): bool
+	local i: u32 = 0
+	while i < w do
+		out[i] = LIT_FALSE
+		i = i + 1
+	end
+	local j: u32 = 0
+	while j < w do
+		local bj = b[j]
+		if bj ~= LIT_FALSE then
+			local c: u32 = LIT_FALSE
+			local k = j
+			while k < w do
+				local pp = _mk_and(bv, a[k - j], bj)
+				if pp == abi.LIT_NONE then
+					return false
+				end
+				local s, nc = _mk_fa(bv, out[k], pp, c)
+				if (s == abi.LIT_NONE) or (nc == abi.LIT_NONE) then
+					return false
+				end
+				out[k] = s
+				c = nc
+				k = k + 1
+			end
+		end
+		j = j + 1
+	end
+	return true
+end
+
+// Exact (w+1)-bit restoring unsigned binary divider:
+// Automatically satisfies SMT-LIB 2.6 total div-by-0 semantics (b == 0 => q = ~0, r = a)!
+function _vec_udiv_urem(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, q_out: *u32, r_out: *u32): bool
+	local al = bv.*.alloc as *seg.SegAlloc
+	local w1 = w + 1
+	local cand_ptr = seg.seg_alloc(al, (w1 as usize) * 4)
+	if (cand_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, cand_ptr)
+	local diff_ptr = seg.seg_alloc(al, (w1 as usize) * 4)
+	if (diff_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, diff_ptr)
+
+	local cand = cand_ptr as *u32
+	local diff = diff_ptr as *u32
+	local k: u32 = 0
+	while k < w do
+		r_out[k] = LIT_FALSE
+		k = k + 1
+	end
+
+	local step = w
+	while step > 0 do
+		step = step - 1
+		cand[0] = a[step]
+		k = 0
+		while k < w do
+			cand[k + 1] = r_out[k]
+			k = k + 1
+		end
+		// Subtract (w+1)-bit cand - {0, b}: carry-out c == 1 iff cand >= b!
+		local c: u32 = LIT_TRUE
+		k = 0
+		while k < w do
+			local s, nc = _mk_fa(bv, cand[k], b[k] ^ 1, c)
+			if (s == abi.LIT_NONE) or (nc == abi.LIT_NONE) then
+				return false
+			end
+			diff[k] = s
+			c = nc
+			k = k + 1
+		end
+		local sw, ge = _mk_fa(bv, cand[w], LIT_TRUE, c)
+		if (sw == abi.LIT_NONE) or (ge == abi.LIT_NONE) then
+			return false
+		end
+		diff[w] = sw
+		q_out[step] = ge
+		k = 0
+		while k < w do
+			local nr = _mk_ite(bv, ge, diff[k], cand[k])
+			if nr == abi.LIT_NONE then
+				return false
+			end
+			r_out[k] = nr
+			k = k + 1
+		end
+	end
+	return true
+end
+
+function _vec_shift(bv: *abi.BvState, op: u32, a: *const u32, b: *const u32, w: u32, out: *u32): bool
+	local al = bv.*.alloc as *seg.SegAlloc
+	local fill: u32 = LIT_FALSE
+	if op == abi.BV_OP_ASHR then
+		fill = a[w - 1]
+	end
+	local ovf = _vec_uge_const(bv, b, w, w)
+	if ovf == abi.LIT_NONE then
+		return false
+	end
+
+	local cur_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if (cur_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, cur_ptr)
+	local nxt_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if (nxt_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, nxt_ptr)
+
+	local cur = cur_ptr as *u32
+	local nxt = nxt_ptr as *u32
+	local k: u32 = 0
+	while k < w do
+		cur[k] = a[k]
+		k = k + 1
+	end
+
+	// O(w log w) barrel shifter stages
+	local s: u32 = 0
+	while s < 31 do
+		local dist: u32 = (1 as u32) << s
+		if dist >= w then
+			break
+		end
+		local sel = b[s]
+		if sel ~= LIT_FALSE then
+			k = 0
+			while k < w do
+				local shifted: u32 = fill
+				if op == abi.BV_OP_SHL then
+					if k >= dist then
+						shifted = cur[k - dist]
+					else
+						shifted = LIT_FALSE
+					end
+				else
+					if (k + dist) < w then
+						shifted = cur[k + dist]
+					else
+						shifted = fill
+					end
+				end
+				local r = _mk_ite(bv, sel, shifted, cur[k])
+				if r == abi.LIT_NONE then
+					return false
+				end
+				nxt[k] = r
+				k = k + 1
+			end
+			local tmp = cur
+			cur = nxt
+			nxt = tmp
+		end
+		s = s + 1
+	end
+
+	k = 0
+	while k < w do
+		local r = _mk_ite(bv, ovf, fill, cur[k])
+		if r == abi.LIT_NONE then
+			return false
+		end
+		out[k] = r
+		k = k + 1
+	end
+	return true
+end
+
+// ============================================================================
+// Lifecycle & Incremental Scopes
+// ============================================================================
+
+export function init(bv: *abi.BvState, alloc: *seg.SegAlloc, actx: *const abi.AstContext, sctx: *abi.SatSolver): bool
+	_zero(bv as *u8, sizeof(abi.BvState))
+	bv.*.alloc = alloc as u64
+	bv.*.ast = actx as u64
+	bv.*.sat = sctx as u64
+	return true
+end
+
+export function destroy(bv: *abi.BvState)
+	if (bv as u64) == 0 then
+		return
+	end
+	local a = bv.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	seg.seg_free(a, bv.*.term_bits_off as *u8)
+	seg.seg_free(a, bv.*.bits_pool as *u8)
+	seg.seg_free(a, bv.*.trail as *u8)
+	seg.seg_free(a, bv.*.scopes as *u8)
+	_zero(bv as *u8, sizeof(abi.BvState))
+end
+
+export function set_drat_log(bv: *abi.BvState, log: *abi.ClauseLog)
+	bv.*.drat_log = log as u64
+end
+
+export function scope_push(bv: *abi.BvState): bool
+	if bv.*.oom ~= 0 then
+		return false
+	end
+	local a = bv.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &bv.*.scopes, &bv.*.scopes_cap, bv.*.scopes_len + 1, sizeof(abi.BvScope)) then
+		bv.*.oom = 1
+		return false
+	end
+	local sc = bv.*.scopes as *abi.BvScope
+	local idx = bv.*.scopes_len
+	sc[idx].trail_len = bv.*.trail_len
+	sc[idx].pool_len = bv.*.bits_pool_len
+	bv.*.scopes_len = idx + 1
+	return true
+end
+
+export function scope_pop(bv: *abi.BvState): bool
+	if (bv.*.oom ~= 0) or (bv.*.scopes_len == 0) then
+		return false
+	end
+	bv.*.scopes_len = bv.*.scopes_len - 1
+	local sc = (bv.*.scopes as *const abi.BvScope)[bv.*.scopes_len]
+	local m = bv.*.term_bits_off as *u32
+	local tr = bv.*.trail as *const u32
+	while bv.*.trail_len > sc.trail_len do
+		bv.*.trail_len = bv.*.trail_len - 1
+		local tid = tr[bv.*.trail_len]
+		if tid < bv.*.term_bits_cap then
+			m[tid] = abi.ID_NONE
+		end
+	end
+	bv.*.bits_pool_len = sc.pool_len
+	return true
+end
+
+export function has_term(bv: *const abi.BvState, tid: u32): bool
+	if (tid >= bv.*.term_bits_cap) or (bv.*.term_bits_off == 0) then
+		return false
+	end
+	return (bv.*.term_bits_off as *const u32)[tid] ~= abi.ID_NONE
+end
+
+export function term_bits_ptr(bv: *const abi.BvState, tid: u32): *const u32
+	if not has_term(bv, tid) then
+		return 0 as *const u32
+	end
+	local off = (bv.*.term_bits_off as *const u32)[tid]
+	local pool = bv.*.bits_pool as *const u32
+	return &pool[off]
+end
+
+// ============================================================================
+// Leaf Bit-Blasting (Constants & Arbitrary-Width Literals)
+// ============================================================================
+
+export function blast_const(bv: *abi.BvState, tid: u32, w: u32): bool
+	if (bv.*.oom ~= 0) or (w == 0) then
+		return false
+	end
+	if has_term(bv, tid) then
+		return true
+	end
+	local a = bv.*.alloc as *seg.SegAlloc
+	local out_ptr = seg.seg_alloc(a, (w as usize) * 4)
+	if (out_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, out_ptr)
+	local out = out_ptr as *u32
+	local i: u32 = 0
+	while i < w do
+		local l = _new_lit(bv)
+		if l == abi.LIT_NONE then
+			return false
+		end
+		out[i] = l
+		i = i + 1
+	end
+	return _commit_bits(bv, tid, out, w)
+end
+
+function _hex_val(ch: u8): u32
+	if (ch >= 48) and (ch <= 57) then
+		return (ch - 48) as u32
+	elseif (ch >= 97) and (ch <= 102) then
+		return (ch - 87) as u32
+	elseif (ch >= 65) and (ch <= 70) then
+		return (ch - 55) as u32
+	end
+	return 0xffffffff
+end
+
+export function blast_lit(bv: *abi.BvState, tid: u32, w: u32): bool
+	if (bv.*.oom ~= 0) or (w == 0) then
+		return false
+	end
+	if has_term(bv, tid) then
+		return true
+	end
+	local actx = bv.*.ast as *const abi.AstContext
+	if tid >= actx.*.terms_len then
+		return false
+	end
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local sptr, slen = ast.sym_bytes(actx, nd.sym)
+	if slen < 3 then
+		return false
+	end
+
+	local a = bv.*.alloc as *seg.SegAlloc
+	local out_ptr = seg.seg_alloc(a, (w as usize) * 4)
+	if (out_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, out_ptr)
+	local out = out_ptr as *u32
+
+	if (sptr[0] == 35) and (sptr[1] == 98) then
+		// #b<binary> MSB-first
+		local digits = slen - 2
+		if digits ~= (w as usize) then
+			return false
+		end
+		local i: u32 = 0
+		while i < w do
+			local ch = sptr[slen - 1 - (i as usize)]
+			if ch == 49 then
+				out[i] = LIT_TRUE
+			elseif ch == 48 then
+				out[i] = LIT_FALSE
+			else
+				return false
+			end
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif (sptr[0] == 35) and (sptr[1] == 120) then
+		// #x<hex> MSB-first
+		local digits = slen - 2
+		if (digits * 4) ~= (w as usize) then
+			return false
+		end
+		local d: usize = 0
+		while d < digits do
+			local hv = _hex_val(sptr[slen - 1 - d])
+			if hv == 0xffffffff then
+				return false
+			end
+			local base: u32 = (d as u32) * 4
+			local b: u32 = 0
+			while b < 4 do
+				if ((hv >> b) & 1) ~= 0 then
+					out[base + b] = LIT_TRUE
+				else
+					out[base + b] = LIT_FALSE
+				end
+				b = b + 1
+			end
+			d = d + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif (sptr[0] == 98) and (sptr[1] == 118) then
+		// bv<decimal> arbitrary precision mod 2^w via multi-limb base-10 accumulation
+		local nlimbs: u32 = (w + 63) >> 6
+		local limbs_ptr = seg.seg_alloc(a, (nlimbs as usize) * 8)
+		if (limbs_ptr as u64) == 0 then
+			bv.*.oom = 1
+			return false
+		end
+		defer seg.seg_free(a, limbs_ptr)
+		_zero(limbs_ptr, (nlimbs as usize) * 8)
+		local limbs = limbs_ptr as *u64
+		local pos: usize = 2
+		while pos < slen do
+			local ch = sptr[pos]
+			if (ch < 48) or (ch > 57) then
+				return false
+			end
+			local carry: u64 = (ch - 48) as u64
+			local li: u32 = 0
+			while li < nlimbs do
+				// Exact 64-bit limb * 10 + carry via 32-bit halves (zero overflow!)
+				local lo32 = limbs[li] & 0xffffffff
+				local hi32 = limbs[li] >> 32
+				local p_lo = (lo32 * 10) + carry
+				local p_hi = (hi32 * 10) + (p_lo >> 32)
+				limbs[li] = (p_lo & 0xffffffff) | (p_hi << 32)
+				carry = p_hi >> 32
+				li = li + 1
+			end
+			pos = pos + 1
+		end
+		local i: u32 = 0
+		while i < w do
+			if ((limbs[i >> 6] >> ((i & 63) as u64)) & 1) ~= 0 then
+				out[i] = LIT_TRUE
+			else
+				out[i] = LIT_FALSE
+			end
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	end
+	return false
+end
+
+// ============================================================================
+// Compound BV Operations, Predicates & Equalities
+// ============================================================================
+
+export function blast_ite(bv: *abi.BvState, tid: u32, cond: u32, t_tid: u32, e_tid: u32, w: u32): bool
+	if (bv.*.oom ~= 0) or (w == 0) then
+		return false
+	end
+	if has_term(bv, tid) then
+		return true
+	end
+	local tp = term_bits_ptr(bv, t_tid)
+	local ep = term_bits_ptr(bv, e_tid)
+	if ((tp as u64) == 0) or ((ep as u64) == 0) then
+		return false
+	end
+	local a = bv.*.alloc as *seg.SegAlloc
+	local out_ptr = seg.seg_alloc(a, (w as usize) * 4)
+	if (out_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, out_ptr)
+	local out = out_ptr as *u32
+	if not _vec_ite(bv, cond, tp, ep, w, out) then
+		return false
+	end
+	return _commit_bits(bv, tid, out, w)
+end
+
+export function blast_eq(bv: *abi.BvState, a_tid: u32, b_tid: u32, w: u32): u32
+	if (bv.*.oom ~= 0) or (w == 0) then
+		return abi.LIT_NONE
+	end
+	if a_tid == b_tid then
+		return LIT_TRUE
+	end
+	local ap = term_bits_ptr(bv, a_tid)
+	local bp = term_bits_ptr(bv, b_tid)
+	if ((ap as u64) == 0) or ((bp as u64) == 0) then
+		return abi.LIT_NONE
+	end
+	local al = bv.*.alloc as *seg.SegAlloc
+	local eqs_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if (eqs_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return abi.LIT_NONE
+	end
+	defer seg.seg_free(al, eqs_ptr)
+	local eqs = eqs_ptr as *u32
+	local i: u32 = 0
+	while i < w do
+		local x = _mk_xor(bv, ap[i], bp[i])
+		if x == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		if x == LIT_TRUE then
+			return LIT_FALSE
+		end
+		eqs[i] = x ^ 1
+		i = i + 1
+	end
+	return _mk_and_vec(bv, eqs, w)
+end
+
+function _blast_ult_vecs(bv: *abi.BvState, ap: *const u32, bp: *const u32, w: u32, flip_msb: bool): u32
+	local c: u32 = LIT_TRUE
+	local last = w - 1
+	local i: u32 = 0
+	while i < w do
+		local ai = ap[i]
+		local bi = bp[i]
+		if flip_msb and (i == last) then
+			ai = ai ^ 1
+			bi = bi ^ 1
+		end
+		c = _mk_maj(bv, ai, bi ^ 1, c)
+		if c == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		i = i + 1
+	end
+	return c ^ 1
+end
+
+export function blast_pred(bv: *abi.BvState, op: u32, a_tid: u32, b_tid: u32, w: u32): u32
+	if (bv.*.oom ~= 0) or (w == 0) then
+		return abi.LIT_NONE
+	end
+	local ap = term_bits_ptr(bv, a_tid)
+	local bp = term_bits_ptr(bv, b_tid)
+	if ((ap as u64) == 0) or ((bp as u64) == 0) then
+		return abi.LIT_NONE
+	end
+	if op == abi.BV_OP_ULT then
+		return _blast_ult_vecs(bv, ap, bp, w, false)
+	elseif op == abi.BV_OP_ULE then
+		local gt = _blast_ult_vecs(bv, bp, ap, w, false)
+		if gt == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		return gt ^ 1
+	elseif op == abi.BV_OP_UGT then
+		return _blast_ult_vecs(bv, bp, ap, w, false)
+	elseif op == abi.BV_OP_UGE then
+		local lt = _blast_ult_vecs(bv, ap, bp, w, false)
+		if lt == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		return lt ^ 1
+	elseif op == abi.BV_OP_SLT then
+		return _blast_ult_vecs(bv, ap, bp, w, true)
+	elseif op == abi.BV_OP_SLE then
+		local gt = _blast_ult_vecs(bv, bp, ap, w, true)
+		if gt == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		return gt ^ 1
+	elseif op == abi.BV_OP_SGT then
+		return _blast_ult_vecs(bv, bp, ap, w, true)
+	elseif op == abi.BV_OP_SGE then
+		local lt = _blast_ult_vecs(bv, ap, bp, w, true)
+		if lt == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		return lt ^ 1
+	end
+	return abi.LIT_NONE
+end
+
+function _blast_signed_divmod(bv: *abi.BvState, op: u32, ap: *const u32, bp: *const u32, w: u32, out: *u32): bool
+	local al = bv.*.alloc as *seg.SegAlloc
+	local sz = (w as usize) * 4
+	local na_ptr = seg.seg_alloc(al, sz)
+	if (na_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, na_ptr)
+	local nb_ptr = seg.seg_alloc(al, sz)
+	if (nb_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, nb_ptr)
+	local aa_ptr = seg.seg_alloc(al, sz)
+	if (aa_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, aa_ptr)
+	local ab_ptr = seg.seg_alloc(al, sz)
+	if (ab_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, ab_ptr)
+	local q_ptr = seg.seg_alloc(al, sz)
+	if (q_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, q_ptr)
+	local r_ptr = seg.seg_alloc(al, sz)
+	if (r_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, r_ptr)
+	local t1_ptr = seg.seg_alloc(al, sz)
+	if (t1_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, t1_ptr)
+
+	local na = na_ptr as *u32
+	local nb = nb_ptr as *u32
+	local aa = aa_ptr as *u32
+	local ab = ab_ptr as *u32
+	local q = q_ptr as *u32
+	local r = r_ptr as *u32
+	local t1 = t1_ptr as *u32
+	local msb_a = ap[w - 1]
+	local msb_b = bp[w - 1]
+
+	if (not _vec_neg(bv, ap, w, na)) or (not _vec_neg(bv, bp, w, nb)) then
+		return false
+	end
+	if (not _vec_ite(bv, msb_a, na, ap, w, aa)) or (not _vec_ite(bv, msb_b, nb, bp, w, ab)) then
+		return false
+	end
+	if not _vec_udiv_urem(bv, aa, ab, w, q, r) then
+		return false
+	end
+
+	if op == abi.BV_OP_SDIV then
+		if not _vec_neg(bv, q, w, t1) then
+			return false
+		end
+		local diff_sign = _mk_xor(bv, msb_a, msb_b)
+		if diff_sign == abi.LIT_NONE then
+			return false
+		end
+		return _vec_ite(bv, diff_sign, t1, q, w, out)
+	elseif op == abi.BV_OP_SREM then
+		if not _vec_neg(bv, r, w, t1) then
+			return false
+		end
+		return _vec_ite(bv, msb_a, t1, r, w, out)
+	end
+
+	// BV_OP_SMOD:
+	//   u == 0 -> 0
+	//   msb_a=0, msb_b=0 -> u
+	//   msb_a=1, msb_b=0 -> -u + b
+	//   msb_a=0, msb_b=1 -> u + b
+	//   msb_a=1, msb_b=1 -> -u
+	local u_zero = _vec_is_zero(bv, r, w)
+	if u_zero == abi.LIT_NONE then
+		return false
+	end
+	if not _vec_neg(bv, r, w, t1) then
+		return false
+	end
+	// Reuse na, nb, aa, ab, q as scratch vectors!
+	// na = -u + b (case 10), nb = u + b (case 01)
+	if (_vec_add(bv, t1, bp, w, LIT_FALSE, na) == abi.LIT_NONE) or (_vec_add(bv, r, bp, w, LIT_FALSE, nb) == abi.LIT_NONE) then
+		return false
+	end
+	// aa = (msb_b == 0) ? (msb_a ? na : r)
+	// ab = (msb_b == 1) ? (msb_a ? t1 : nb)
+	if (not _vec_ite(bv, msb_a, na, r, w, aa)) or (not _vec_ite(bv, msb_a, t1, nb, w, ab)) then
+		return false
+	end
+	if not _vec_ite(bv, msb_b, ab, aa, w, q) then
+		return false
+	end
+	local i: u32 = 0
+	while i < w do
+		local v = _mk_ite(bv, u_zero, LIT_FALSE, q[i])
+		if v == abi.LIT_NONE then
+			return false
+		end
+		out[i] = v
+		i = i + 1
+	end
+	return true
+end
+
+export function blast_op(bv: *abi.BvState, tid: u32): bool
+	if bv.*.oom ~= 0 then
+		return false
+	end
+	if has_term(bv, tid) then
+		return true
+	end
+	local actx = bv.*.ast as *const abi.AstContext
+	if tid >= actx.*.terms_len then
+		return false
+	end
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local op = nd.aux
+	local w = ast.sort_bv_width(actx, nd.sort)
+	if w == 0 then
+		return false
+	end
+	local targs = actx.*.term_args as *const u32
+	local al = bv.*.alloc as *seg.SegAlloc
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if (out_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, out_ptr)
+	local out = out_ptr as *u32
+
+	// Unary & indexed unary ops (args_len == 1)
+	if nd.args_len == 1 then
+		local a_tid = targs[nd.args_off]
+		local aw = ast.sort_bv_width(actx, ast.sort_of(actx, a_tid))
+		local ap = term_bits_ptr(bv, a_tid)
+		if (aw == 0) or ((ap as u64) == 0) then
+			return false
+		end
+		if op == abi.BV_OP_NOT then
+			local i: u32 = 0
+			while i < w do
+				out[i] = ap[i] ^ 1
+				i = i + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		elseif op == abi.BV_OP_NEG then
+			if not _vec_neg(bv, ap, w, out) then
+				return false
+			end
+			return _commit_bits(bv, tid, out, w)
+		elseif op == abi.BV_OP_EXTRACT then
+			local lo = nd.aux2
+			if ((lo as u64) + (w as u64)) > (aw as u64) then
+				return false
+			end
+			local i: u32 = 0
+			while i < w do
+				out[i] = ap[lo + i]
+				i = i + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		elseif op == abi.BV_OP_ZEXT then
+			local i: u32 = 0
+			while i < aw do
+				out[i] = ap[i]
+				i = i + 1
+			end
+			while i < w do
+				out[i] = LIT_FALSE
+				i = i + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		elseif op == abi.BV_OP_SEXT then
+			local sign = ap[aw - 1]
+			local i: u32 = 0
+			while i < aw do
+				out[i] = ap[i]
+				i = i + 1
+			end
+			while i < w do
+				out[i] = sign
+				i = i + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		elseif op == abi.BV_OP_REPEAT then
+			local rep = nd.aux2
+			if ((aw as u64) * (rep as u64)) ~= (w as u64) then
+				return false
+			end
+			local r: u32 = 0
+			while r < rep do
+				local base = r * aw
+				local i: u32 = 0
+				while i < aw do
+					out[base + i] = ap[i]
+					i = i + 1
+				end
+				r = r + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		elseif op == abi.BV_OP_ROTL then
+			local rot = nd.aux2 % w
+			local i: u32 = 0
+			while i < w do
+				local src_i: u32 = (i + w - rot) % w
+				out[i] = ap[src_i]
+				i = i + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		elseif op == abi.BV_OP_ROTR then
+			local rot = nd.aux2 % w
+			local i: u32 = 0
+			while i < w do
+				local src_i: u32 = (i + rot) % w
+				out[i] = ap[src_i]
+				i = i + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		end
+		return false
+	end
+
+	// Binary ops (args_len == 2)
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local a_tid = targs[nd.args_off]
+	local b_tid = targs[nd.args_off + 1]
+	local aw = ast.sort_bv_width(actx, ast.sort_of(actx, a_tid))
+	local bw = ast.sort_bv_width(actx, ast.sort_of(actx, b_tid))
+	local ap = term_bits_ptr(bv, a_tid)
+	local bp = term_bits_ptr(bv, b_tid)
+	if (aw == 0) or (bw == 0) or ((ap as u64) == 0) or ((bp as u64) == 0) then
+		return false
+	end
+
+	if op == abi.BV_OP_CONCAT then
+		if ((aw as u64) + (bw as u64)) ~= (w as u64) then
+			return false
+		end
+		// (concat hi lo): lo occupies bits 0..bw-1, hi occupies bits bw..bw+aw-1
+		local i: u32 = 0
+		while i < bw do
+			out[i] = bp[i]
+			i = i + 1
+		end
+		i = 0
+		while i < aw do
+			out[bw + i] = ap[i]
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_COMP then
+		if (aw ~= bw) or (w ~= 1) then
+			return false
+		end
+		local eq = blast_eq(bv, a_tid, b_tid, aw)
+		if eq == abi.LIT_NONE then
+			return false
+		end
+		out[0] = eq
+		return _commit_bits(bv, tid, out, 1)
+	end
+
+	if (aw ~= w) or (bw ~= w) then
+		return false
+	end
+
+	if op == abi.BV_OP_AND then
+		local i: u32 = 0
+		while i < w do
+			local r = _mk_and(bv, ap[i], bp[i])
+			if r == abi.LIT_NONE then
+				return false
+			end
+			out[i] = r
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_OR then
+		local i: u32 = 0
+		while i < w do
+			local r = _mk_or(bv, ap[i], bp[i])
+			if r == abi.LIT_NONE then
+				return false
+			end
+			out[i] = r
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_XOR then
+		local i: u32 = 0
+		while i < w do
+			local r = _mk_xor(bv, ap[i], bp[i])
+			if r == abi.LIT_NONE then
+				return false
+			end
+			out[i] = r
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_NAND then
+		local i: u32 = 0
+		while i < w do
+			local r = _mk_and(bv, ap[i], bp[i])
+			if r == abi.LIT_NONE then
+				return false
+			end
+			out[i] = r ^ 1
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_NOR then
+		local i: u32 = 0
+		while i < w do
+			local r = _mk_or(bv, ap[i], bp[i])
+			if r == abi.LIT_NONE then
+				return false
+			end
+			out[i] = r ^ 1
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_XNOR then
+		local i: u32 = 0
+		while i < w do
+			local r = _mk_xor(bv, ap[i], bp[i])
+			if r == abi.LIT_NONE then
+				return false
+			end
+			out[i] = r ^ 1
+			i = i + 1
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_ADD then
+		if _vec_add(bv, ap, bp, w, LIT_FALSE, out) == abi.LIT_NONE then
+			return false
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_SUB then
+		if _vec_sub(bv, ap, bp, w, out) == abi.LIT_NONE then
+			return false
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif op == abi.BV_OP_MUL then
+		if not _vec_mul(bv, ap, bp, w, out) then
+			return false
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif (op == abi.BV_OP_UDIV) or (op == abi.BV_OP_UREM) then
+		local other_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		if (other_ptr as u64) == 0 then
+			bv.*.oom = 1
+			return false
+		end
+		defer seg.seg_free(al, other_ptr)
+		local other = other_ptr as *u32
+		if op == abi.BV_OP_UDIV then
+			if not _vec_udiv_urem(bv, ap, bp, w, out, other) then
+				return false
+			end
+		else
+			if not _vec_udiv_urem(bv, ap, bp, w, other, out) then
+				return false
+			end
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif (op == abi.BV_OP_SDIV) or (op == abi.BV_OP_SREM) or (op == abi.BV_OP_SMOD) then
+		if not _blast_signed_divmod(bv, op, ap, bp, w, out) then
+			return false
+		end
+		return _commit_bits(bv, tid, out, w)
+	elseif (op == abi.BV_OP_SHL) or (op == abi.BV_OP_LSHR) or (op == abi.BV_OP_ASHR) then
+		if not _vec_shift(bv, op, ap, bp, w, out) then
+			return false
+		end
+		return _commit_bits(bv, tid, out, w)
+	end
+
+	return false
+end
+
+end
