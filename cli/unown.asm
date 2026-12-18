@@ -1,0 +1,37 @@
+// cli/unown.asm — Layer 3: Unown Standalone Host Executable Wrapper
+// Zero libc; emits native ELF64 / Mach-O / PE32+ via std/host_exe.asm.
+
+import "std/host_exe.asm" as host
+import "std/os/io.asm" as osio
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as osvm
+
+import "unown/host/os_bridge.asm" as host_os
+import "build/asm/unown/core/arena.asm" as arena
+import "build/asm/unown/smt2/lexer.asm" as lexer
+import "build/asm/cli/main.asm" as climain
+
+org host.ORG_BASE
+
+emit host.header_wx(entry=host._start, text_end=text_end, mem_end=mem_end)
+emit host.start_main(entry_fn=main)
+
+main:
+	do
+		tail_invoke climain.unown_main
+	end
+
+emit osio.text
+emit osfs.text
+emit osvm.text
+emit host_os.text
+
+emit arena.text
+emit lexer.text
+emit climain.text
+emit climain.rodata
+
+align host.PAGE_SIZE
+text_end:
+emit host.footer
+mem_end:

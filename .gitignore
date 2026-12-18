@@ -1,0 +1,9 @@
+build/
+*.o
+*.bin
+*.exe
+*.defogger
+*.smt2.tmp
+__pycache__/
+*.pyc
+.DS_Store

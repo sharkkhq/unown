@@ -1,0 +1,338 @@
+// unown/smt2/lexer.hydro — Layer 1: Freestanding SMT-LIB 2.6 Lexer
+// Handles parens, simple & |quoted| symbols, "strings" (with "" escapes),
+// :keywords, #x/#b bitvector literals, numerals/decimals, and ; comments.
+// Zero OS syscalls, zero heap allocations, 0 bytes emitted on import.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+
+region text
+
+function _is_ws(ch: u8): bool
+	return (ch == 32) or (ch == 9) or (ch == 10) or (ch == 13)
+end
+
+function _is_digit(ch: u8): bool
+	return (ch >= 48) and (ch <= 57)
+end
+
+function _is_hex(ch: u8): bool
+	if (ch >= 48) and (ch <= 57) then
+		return true
+	end
+	if (ch >= 65) and (ch <= 70) then
+		return true
+	end
+	if (ch >= 97) and (ch <= 102) then
+		return true
+	end
+	return false
+end
+
+function _is_sym_char(ch: u8): bool
+	if (ch >= 65) and (ch <= 90) then
+		return true
+	end
+	if (ch >= 97) and (ch <= 122) then
+		return true
+	end
+	if (ch >= 48) and (ch <= 57) then
+		return true
+	end
+	// SMT-LIB 2.6 simple symbol punctuation: ~ ! @ $ % ^ & * _ - + = < > . ? /
+	if (ch == 126) or (ch == 33) or (ch == 64) or (ch == 36) then
+		return true
+	end
+	if (ch == 37) or (ch == 94) or (ch == 38) or (ch == 42) then
+		return true
+	end
+	if (ch == 95) or (ch == 45) or (ch == 43) or (ch == 61) then
+		return true
+	end
+	if (ch == 60) or (ch == 62) or (ch == 46) or (ch == 63) or (ch == 47) then
+		return true
+	end
+	return false
+end
+
+export function init(lex: *abi.Lexer, source: *const u8, length: usize)
+	lex.*.source = source as u64
+	lex.*.length = length as u64
+	lex.*.pos = 0
+	lex.*.line = 1
+end
+
+export function next_token(lex: *abi.Lexer, out: *abi.Token): u64
+	local src = lex.*.source as *const u8
+	local n = lex.*.length
+	local p = lex.*.pos
+	local ln = lex.*.line
+
+	// Skip whitespace and ; line comments
+	while p < n do
+		local c = src[p]
+		if _is_ws(c) then
+			if c == 10 then
+				ln = ln + 1
+			end
+			p = p + 1
+		elseif c == 59 then
+			// ';' comment until newline or EOF
+			p = p + 1
+			while p < n do
+				local cc = src[p]
+				p = p + 1
+				if cc == 10 then
+					ln = ln + 1
+					break
+				end
+			end
+		else
+			break
+		end
+	end
+
+	if p >= n then
+		lex.*.pos = p
+		lex.*.line = ln
+		out.*.kind = abi.TOK_EOF
+		out.*.offset = p
+		out.*.length = 0
+		out.*.line = ln
+		return abi.TOK_EOF
+	end
+
+	local start = p
+	local start_ln = ln
+	local ch = src[p]
+
+	// '(' or ')'
+	if ch == 40 then
+		p = p + 1
+		lex.*.pos = p
+		lex.*.line = ln
+		out.*.kind = abi.TOK_LPAREN
+		out.*.offset = start
+		out.*.length = 1
+		out.*.line = start_ln
+		return abi.TOK_LPAREN
+	end
+	if ch == 41 then
+		p = p + 1
+		lex.*.pos = p
+		lex.*.line = ln
+		out.*.kind = abi.TOK_RPAREN
+		out.*.offset = start
+		out.*.length = 1
+		out.*.line = start_ln
+		return abi.TOK_RPAREN
+	end
+
+	// String literal "..." with "" escape
+	if ch == 34 then
+		p = p + 1
+		while p < n do
+			local sc = src[p]
+			if sc == 10 then
+				ln = ln + 1
+			end
+			if sc == 34 then
+				if ((p + 1) < n) and (src[p + 1] == 34) then
+					p = p + 2
+				else
+					p = p + 1
+					lex.*.pos = p
+					lex.*.line = ln
+					out.*.kind = abi.TOK_STRING
+					out.*.offset = start
+					out.*.length = p - start
+					out.*.line = start_ln
+					return abi.TOK_STRING
+				end
+			else
+				p = p + 1
+			end
+		end
+		lex.*.pos = p
+		lex.*.line = ln
+		out.*.kind = abi.TOK_ERROR
+		out.*.offset = start
+		out.*.length = p - start
+		out.*.line = start_ln
+		return abi.TOK_ERROR
+	end
+
+	// Quoted symbol |...|
+	if ch == 124 then
+		p = p + 1
+		while p < n do
+			local qc = src[p]
+			if qc == 10 then
+				ln = ln + 1
+			end
+			if qc == 92 then
+				// Backslash is forbidden inside SMT-LIB |quoted| symbols
+				p = p + 1
+				lex.*.pos = p
+				lex.*.line = ln
+				out.*.kind = abi.TOK_ERROR
+				out.*.offset = start
+				out.*.length = p - start
+				out.*.line = start_ln
+				return abi.TOK_ERROR
+			end
+			if qc == 124 then
+				p = p + 1
+				lex.*.pos = p
+				lex.*.line = ln
+				out.*.kind = abi.TOK_SYMBOL
+				out.*.offset = start
+				out.*.length = p - start
+				out.*.line = start_ln
+				return abi.TOK_SYMBOL
+			end
+			p = p + 1
+		end
+		lex.*.pos = p
+		lex.*.line = ln
+		out.*.kind = abi.TOK_ERROR
+		out.*.offset = start
+		out.*.length = p - start
+		out.*.line = start_ln
+		return abi.TOK_ERROR
+	end
+
+	// Keyword :symbol
+	if ch == 58 then
+		p = p + 1
+		local kstart = p
+		while (p < n) and _is_sym_char(src[p]) do
+			p = p + 1
+		end
+		lex.*.pos = p
+		lex.*.line = ln
+		if p == kstart then
+			out.*.kind = abi.TOK_ERROR
+		else
+			out.*.kind = abi.TOK_KEYWORD
+		end
+		out.*.offset = start
+		out.*.length = p - start
+		out.*.line = start_ln
+		return out.*.kind
+	end
+
+	// Hex (#x...) or Binary (#b...) bitvector literal
+	if ch == 35 then
+		p = p + 1
+		if p < n then
+			local kind_ch = src[p]
+			if kind_ch == 120 then
+				p = p + 1
+				local dstart = p
+				while (p < n) and _is_hex(src[p]) do
+					p = p + 1
+				end
+				lex.*.pos = p
+				lex.*.line = ln
+				if p == dstart then
+					out.*.kind = abi.TOK_ERROR
+				else
+					out.*.kind = abi.TOK_HEX
+				end
+				out.*.offset = start
+				out.*.length = p - start
+				out.*.line = start_ln
+				return out.*.kind
+			elseif kind_ch == 98 then
+				p = p + 1
+				local dstart = p
+				while (p < n) and ((src[p] == 48) or (src[p] == 49)) do
+					p = p + 1
+				end
+				lex.*.pos = p
+				lex.*.line = ln
+				if p == dstart then
+					out.*.kind = abi.TOK_ERROR
+				else
+					out.*.kind = abi.TOK_BIN
+				end
+				out.*.offset = start
+				out.*.length = p - start
+				out.*.line = start_ln
+				return out.*.kind
+			end
+		end
+		lex.*.pos = p
+		lex.*.line = ln
+		out.*.kind = abi.TOK_ERROR
+		out.*.offset = start
+		out.*.length = p - start
+		out.*.line = start_ln
+		return abi.TOK_ERROR
+	end
+
+	// Numeral or Decimal
+	if _is_digit(ch) then
+		while (p < n) and _is_digit(src[p]) do
+			p = p + 1
+		end
+		local kind = abi.TOK_NUMERAL
+		if ((p + 1) < n) and (src[p] == 46) and _is_digit(src[p + 1]) then
+			kind = abi.TOK_DECIMAL
+			p = p + 1
+			while (p < n) and _is_digit(src[p]) do
+				p = p + 1
+			end
+		end
+		lex.*.pos = p
+		lex.*.line = ln
+		out.*.kind = kind
+		out.*.offset = start
+		out.*.length = p - start
+		out.*.line = start_ln
+		return kind
+	end
+
+	// Simple symbol
+	if _is_sym_char(ch) then
+		while (p < n) and _is_sym_char(src[p]) do
+			p = p + 1
+		end
+		lex.*.pos = p
+		lex.*.line = ln
+		out.*.kind = abi.TOK_SYMBOL
+		out.*.offset = start
+		out.*.length = p - start
+		out.*.line = start_ln
+		return abi.TOK_SYMBOL
+	end
+
+	// Unrecognized byte -> TOK_ERROR
+	p = p + 1
+	lex.*.pos = p
+	lex.*.line = ln
+	out.*.kind = abi.TOK_ERROR
+	out.*.offset = start
+	out.*.length = 1
+	out.*.line = start_ln
+	return abi.TOK_ERROR
+end
+
+export function token_eq(source: *const u8, tok: *const abi.Token, lit: *const u8, lit_len: usize): bool
+	if (tok.*.length as usize) ~= lit_len then
+		return false
+	end
+	local off = tok.*.offset as usize
+	local i: usize = 0
+	while i < lit_len do
+		if source[off + i] ~= lit[i] then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+end
