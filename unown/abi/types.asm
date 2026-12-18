@@ -555,6 +555,14 @@ struct EufDiseq, layout=c
 end
 assert EufDiseq.SIZE == 16
 
+// Per-node dynamic use-list header in EUF (16 bytes)
+struct EufUseList, layout=c
+	ptr: u64
+	len: u32
+	cap: u32
+end
+assert EufUseList.SIZE == 16
+
 // Undo record for a single EUF union-find + proof-forest merge (24 bytes)
 struct EufMergeRec, layout=c
 	r1:         u32
@@ -584,7 +592,7 @@ struct SharedEq, layout=c
 end
 assert SharedEq.SIZE == 16
 
-// Proof-producing EUF congruence closure state (248 bytes, zero global state)
+// Proof-producing EUF congruence closure state (272 bytes, zero global state)
 struct EufSolver, layout=c
 	alloc:           u64
 	ast:             u64
@@ -605,11 +613,11 @@ struct EufSolver, layout=c
 	proof_dst:       u64
 	proof_kind:      u64
 	proof_lit:       u64
-	sig_ht:          u64
+	sig_buckets:     u64
+	sig_next:        u64
+	in_sig:          u64
 	sig_ht_cap:      u32
 	sig_ht_live:     u32
-	sig_ht_fill:     u32
-	_pad_sig:        u32
 	merges:          u64
 	merges_len:      u32
 	merges_cap:      u32
@@ -623,14 +631,15 @@ struct EufSolver, layout=c
 	shared_eqs_len:  u32
 	shared_eqs_cap:  u32
 	visit_stamp:     u64
+	edge_stamp:      u64
 	visit_mark:      u32
+	edge_mark:       u32
 	conflict_flag:   u32
 	conflict_u:      u32
 	conflict_v:      u32
 	conflict_lit:    u32
-	_pad_end:        u32
 end
-assert EufSolver.SIZE == 248
+assert EufSolver.SIZE == 264
 
 // CDCL(T) theory atom linking a SAT literal to EUF/theory semantics (24 bytes)
 struct TheoryAtom, layout=c
@@ -642,27 +651,6 @@ struct TheoryAtom, layout=c
 	scope_lvl: u32
 end
 assert TheoryAtom.SIZE == 24
-
-// CDCL(T) & Nelson-Oppen theory combination bus (96 bytes)
-struct TheoryBus, layout=c
-	alloc:           u64
-	ast:             u64
-	euf:             u64
-	atoms:           u64
-	atoms_len:       u32
-	atoms_cap:       u32
-	atom_scopes:     u64
-	atom_scopes_len: u32
-	atom_scopes_cap: u32
-	lemma:           u64
-	lemma_len:       u32
-	lemma_cap:       u32
-	theory_lemmas:   u64
-	theory_checks:   u64
-	model_valid:     u32
-	oom:             u32
-end
-assert TheoryBus.SIZE == 96
 
 // Concrete function-table entry for independent QF_UF model verification (24 bytes)
 struct UfAppEntry, layout=c
@@ -687,3 +675,47 @@ struct UfModelView, layout=c
 	app_args_len: u32
 end
 assert UfModelView.SIZE == 56
+
+BUS_SAT      = 0 // advise:ignore enum-opportunity
+BUS_CONFLICT = 1
+BUS_ERR      = 2
+
+// CDCL(T) & Nelson-Oppen theory combination bus (240 bytes)
+struct TheoryBus, layout=c
+	alloc:             u64
+	ast:               u64
+	euf:               u64
+	atoms:             u64
+	atom_next:         u64
+	atom_ht:           u64
+	atoms_len:         u32
+	atoms_cap:         u32
+	atom_ht_cap:       u32
+	atom_scopes_len:   u32
+	atom_scopes:       u64
+	atom_scopes_cap:   u32
+	lemma_len:         u32
+	lemma:             u64
+	lemma_cap:         u32
+	model_valid:       u32
+	theory_lemmas:     u64
+	theory_checks:     u64
+	model_term_val:    u64
+	model_term_cap:    u32
+	model_apps_len:    u32
+	model_apps:        u64
+	model_apps_cap:    u32
+	model_args_len:    u32
+	model_args:        u64
+	model_args_cap:    u32
+	model_sort_card_c: u32
+	model_sort_card:   u64
+	lowered_flag:      u64
+	lowered_cap:       u32
+	lowered_trail_len: u32
+	lowered_trail:     u64
+	lowered_trail_cap: u32
+	oom:               u32
+	lowered_scopes:    u64
+end
+assert TheoryBus.SIZE == 208

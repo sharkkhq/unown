@@ -464,4 +464,746 @@ export function verify_assertions(ast: *const abi.AstContext, model: *const abi.
 	return result
 end
 
+// ============================================================================
+// QF_UF Independent Direct AST Model Evaluator
+// ============================================================================
+
+// Explicit iterative DFS stack entry for QF_UF evaluation (24 bytes)
+struct UfWorkEntry
+	tid:      u32
+	mode:     u32
+	next:     u32
+	args_off: u32
+	args_len: u32
+	_pad:     u32
+end
+
+// Shared QF_UF evaluator state (caller-owned, zero globals)
+struct UfState
+	ast:           u64
+	model:         u64
+	alloc:         u64
+	terms:         u64
+	term_args:     u64
+	sorts:         u64
+	memo_state:    u64
+	memo_val:      u64
+	work:          u64
+	table:         u64
+	table_cap:     u64
+	terms_len:     u32
+	term_args_len: u32
+	bool_sort:     u32
+	sorts_len:     u32
+	work_len:      u32
+	work_cap:      u32
+	_pad:          u32
+end
+
+function _mix64(x: u64): u64
+	local z: u64 = x + 0x9e3779b97f4a7c15
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+end
+
+function _uf_hash_seed(sym: u32, args_len: u32): u64
+	return _mix64(((sym as u64) << 32) | (args_len as u64))
+end
+
+function _uf_hash_model_key(model: *const abi.UfModelView, sym: u32, args_len: u32, args_off: u32): u64
+	local h = _uf_hash_seed(sym, args_len)
+	if args_len == 0 then
+		return h
+	end
+	local argp = model.*.app_args as *const u64
+	local i: u32 = 0
+	while i < args_len do
+		h = _mix64(h ^ argp[args_off + i])
+		i = i + 1
+	end
+	return h
+end
+
+function _uf_hash_term_key(st: *const UfState, sym: u32, args_len: u32, args_off: u32): u64
+	local h = _uf_hash_seed(sym, args_len)
+	local argp = st.*.term_args as *const u32
+	local memo_val = st.*.memo_val as *const u64
+	local i: u32 = 0
+	while i < args_len do
+		local cid = argp[args_off + i]
+		h = _mix64(h ^ memo_val[cid])
+		i = i + 1
+	end
+	return h
+end
+
+function _uf_sort_is_uninterp(st: *const UfState, sort: u32): bool
+	if sort >= st.*.sorts_len then
+		return false
+	end
+	if st.*.sorts == 0 then
+		return false
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	return sorts[sort].kind == abi.SORT_UNINTERP
+end
+
+function _uf_sort_allowed(st: *const UfState, sort: u32): bool
+	if sort == st.*.bool_sort then
+		return true
+	end
+	return _uf_sort_is_uninterp(st, sort)
+end
+
+function _uf_state_init(st: *UfState, ast: *const abi.AstContext, model: *const abi.UfModelView, alloc: *seg.SegAlloc)
+	local _ = smem.zero(st as *u8, sizeof(UfState) as usize)
+	st.*.ast = ast as u64
+	st.*.model = model as u64
+	st.*.alloc = alloc as u64
+	st.*.terms = ast.*.terms
+	st.*.term_args = ast.*.term_args
+	st.*.sorts = ast.*.sorts
+	st.*.terms_len = ast.*.terms_len
+	st.*.term_args_len = ast.*.term_args_len
+	st.*.bool_sort = ast.*.bool_sort
+	st.*.sorts_len = ast.*.sorts_len
+end
+
+function _uf_state_destroy(st: *UfState)
+	local alloc = st.*.alloc as *seg.SegAlloc
+	if (alloc as u64) == 0 then
+		return
+	end
+	if st.*.memo_state ~= 0 then
+		seg.seg_free(alloc, st.*.memo_state as *u8)
+		st.*.memo_state = 0
+	end
+	if st.*.memo_val ~= 0 then
+		seg.seg_free(alloc, st.*.memo_val as *u8)
+		st.*.memo_val = 0
+	end
+	if st.*.work ~= 0 then
+		seg.seg_free(alloc, st.*.work as *u8)
+		st.*.work = 0
+	end
+	if st.*.table ~= 0 then
+		seg.seg_free(alloc, st.*.table as *u8)
+		st.*.table = 0
+	end
+	st.*.work_len = 0
+	st.*.work_cap = 0
+	st.*.table_cap = 0
+end
+
+function _uf_ensure_buffers(st: *UfState): bool
+	if st.*.terms == 0 then
+		return false
+	end
+	if st.*.terms_len == 0 then
+		return false
+	end
+	local state_bytes = st.*.terms_len as u64
+	local state_ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, state_bytes as usize)
+	if (state_ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.zero(state_ptr, state_bytes as usize)
+	st.*.memo_state = state_ptr as u64
+	local val_bytes = state_bytes * 8
+	local val_ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, val_bytes as usize)
+	if (val_ptr as u64) == 0 then
+		return false
+	end
+	local _zero = smem.zero(val_ptr, val_bytes as usize)
+	st.*.memo_val = val_ptr as u64
+	return true
+end
+
+function _uf_reserve_work(st: *UfState, need: u32): bool
+	if need <= st.*.work_cap then
+		return true
+	end
+	if need > MAX_FRAMES then
+		return false
+	end
+	local cap: u64 = st.*.work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+	end
+	if cap > (MAX_FRAMES as u64) then
+		cap = need as u64
+	end
+	local bytes = cap * (sizeof(UfWorkEntry) as u64)
+	local new_ptr = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.work as *u8, bytes as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	st.*.work = new_ptr as u64
+	st.*.work_cap = cap as u32
+	return true
+end
+
+function _uf_push_entry(st: *UfState, tid: u32): bool
+	local need = st.*.work_len + 1
+	if not _uf_reserve_work(st, need) then
+		return false
+	end
+	local entries = st.*.work as *UfWorkEntry
+	local idx = st.*.work_len as usize
+	entries[idx].tid = tid
+	entries[idx].mode = 0
+	entries[idx].next = 0
+	entries[idx].args_off = 0
+	entries[idx].args_len = 0
+	entries[idx]._pad = 0
+	st.*.work_len = need
+	return true
+end
+
+function _uf_eval_bool_const(st: *UfState, tid: u32): (u64, bool)
+	local model = st.*.model as *const abi.UfModelView
+	if tid >= model.*.map_len then
+		return 0, true
+	end
+	local map = model.*.term_to_lit as *const u32
+	if (map as u64) == 0 then
+		return 0, false
+	end
+	local lit = map[tid]
+	if lit == abi.LIT_NONE then
+		return 0, true
+	end
+	local var = lit >> 1
+	if var >= model.*.num_sat_vars then
+		return 0, true
+	end
+	local sat_vals = model.*.sat_vals as *const u8
+	if (sat_vals as u64) == 0 then
+		return 0, false
+	end
+	if sat_vals[var] == ((1 + (lit & 1)) as u8) then
+		return 1, true
+	end
+	return 0, true
+end
+
+function _uf_eval_uninterp_const(st: *UfState, tid: u32): u64
+	local model = st.*.model as *const abi.UfModelView
+	if tid >= model.*.map_len then
+		return 0
+	end
+	if model.*.term_to_val == 0 then
+		return 0
+	end
+	local vals = model.*.term_to_val as *const u64
+	return vals[tid]
+end
+
+function _uf_build_table(st: *UfState): bool
+	local model = st.*.model as *const abi.UfModelView
+	if model.*.apps_len > 0 then
+		if model.*.apps == 0 then
+			return false
+		end
+	end
+	if model.*.app_args_len > 0 then
+		if model.*.app_args == 0 then
+			return false
+		end
+	end
+	if model.*.apps_len == 0 then
+		return true
+	end
+	local cap: u64 = 8
+	local want = (model.*.apps_len as u64) * 2
+	while cap < want do
+		cap = cap * 2
+	end
+	local table_bytes = cap * 4
+	local tbl = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, table_bytes as usize)
+	if (tbl as u64) == 0 then
+		return false
+	end
+	st.*.table = tbl as u64
+	st.*.table_cap = cap
+	local _ = smem.set(tbl, 0xff, table_bytes as usize)
+	local table = tbl as *u32
+	local entries = model.*.apps as *const abi.UfAppEntry
+	local argp = model.*.app_args as *const u64
+	local apps_len = model.*.apps_len
+	local mask = cap - 1
+	local i: u32 = 0
+	while i < apps_len do
+		local entry = entries[i]
+		if ((entry.args_off as u64) + (entry.args_len as u64)) > (model.*.app_args_len as u64) then
+			return false
+		end
+		if (entry.ret_is_bool ~= 0) and (entry.val > 1) then
+			return false
+		end
+		local hash = _uf_hash_model_key(model, entry.sym, entry.args_len, entry.args_off)
+		local slot = hash & mask
+		local probing = true
+		while probing do
+			local sidx = slot as usize
+			local existing = table[sidx]
+			if existing == abi.HEAP_NONE then
+				table[sidx] = i
+				probing = false
+			else
+				if existing >= apps_len then
+					return false
+				end
+				local other = entries[existing]
+				local handled = false
+				if (other.sym == entry.sym) and (other.args_len == entry.args_len) then
+					local same = true
+					local j: u32 = 0
+					while j < entry.args_len do
+						if argp[other.args_off + j] ~= argp[entry.args_off + j] then
+							same = false
+							break
+						end
+						j = j + 1
+					end
+					if same then
+						if other.val ~= entry.val then
+							return false
+						end
+						handled = true
+					end
+				end
+				if handled then
+					probing = false
+				else
+					slot = (slot + 1) & mask
+				end
+			end
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _uf_lookup_apply(st: *UfState, sym: u32, args_len: u32, args_off: u32): (u64, bool)
+	if st.*.table_cap == 0 then
+		return 0, true
+	end
+	if st.*.table == 0 then
+		return 0, false
+	end
+	local model = st.*.model as *const abi.UfModelView
+	local apps_len = model.*.apps_len
+	if apps_len == 0 then
+		return 0, true
+	end
+	local entries = model.*.apps as *const abi.UfAppEntry
+	if (entries as u64) == 0 then
+		return 0, false
+	end
+	local argp = model.*.app_args as *const u64
+	local term_argp = st.*.term_args as *const u32
+	local memo_val = st.*.memo_val as *const u64
+	local table = st.*.table as *const u32
+	local cap = st.*.table_cap
+	local mask = cap - 1
+	local slot = _uf_hash_term_key(st, sym, args_len, args_off) & mask
+	local probes: u64 = 0
+	while probes < cap do
+		local idx = table[slot as usize]
+		if idx == abi.HEAP_NONE then
+			return 0, true
+		end
+		if idx >= apps_len then
+			return 0, false
+		end
+		local entry = entries[idx]
+		if (entry.sym == sym) and (entry.args_len == args_len) then
+			local is_match = true
+			local i: u32 = 0
+			while i < args_len do
+				local cid = term_argp[args_off + i]
+				if argp[entry.args_off + i] ~= memo_val[cid] then
+					is_match = false
+					break
+				end
+				i = i + 1
+			end
+			if is_match then
+				return entry.val, true
+			end
+		end
+		slot = (slot + 1) & mask
+		probes = probes + 1
+	end
+	return 0, false
+end
+
+function _uf_eval_root(st: *UfState, root: u32): (u64, bool)
+	if st.*.memo_state == 0 then
+		return 0, false
+	end
+	if st.*.memo_val == 0 then
+		return 0, false
+	end
+	if st.*.terms == 0 then
+		return 0, false
+	end
+	if root >= st.*.terms_len then
+		return 0, false
+	end
+	st.*.work_len = 0
+	if not _uf_push_entry(st, root) then
+		return 0, false
+	end
+	local memo_state = st.*.memo_state as *u8
+	local memo_val = st.*.memo_val as *u64
+	local nodes = st.*.terms as *const abi.TermNode
+	while st.*.work_len > 0 do
+		local top_idx = st.*.work_len - 1
+		local entries = st.*.work as *UfWorkEntry
+		local tid = entries[top_idx].tid
+		if entries[top_idx].mode == 0 then
+			local cached = memo_state[tid]
+			if cached == 2 then
+				st.*.work_len = top_idx
+				continue
+			end
+			if cached ~= 0 then
+				st.*.work_len = 0
+				return 0, false
+			end
+			local node = nodes[tid]
+			local kind = node.kind
+			if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) then
+				if node.sort ~= st.*.bool_sort then
+					st.*.work_len = 0
+					return 0, false
+				end
+				local lv: u64 = 0
+				if kind == abi.EXPR_TRUE then
+					lv = 1
+				end
+				memo_val[tid] = lv
+				memo_state[tid] = 2
+				st.*.work_len = top_idx
+				continue
+			end
+			if kind == abi.EXPR_CONST then
+				local cv: u64 = 0
+				if node.sort == st.*.bool_sort then
+					local bval, bok = _uf_eval_bool_const(st, tid)
+					if not bok then
+						st.*.work_len = 0
+						return 0, false
+					end
+					cv = bval
+				elseif _uf_sort_is_uninterp(st, node.sort) then
+					cv = _uf_eval_uninterp_const(st, tid)
+				else
+					st.*.work_len = 0
+					return 0, false
+				end
+				memo_val[tid] = cv
+				memo_state[tid] = 2
+				st.*.work_len = top_idx
+				continue
+			end
+			local args_len = node.args_len
+			local args_off = node.args_off
+			local shape_ok = true
+			if kind == abi.EXPR_NOT then
+				if (args_len ~= 1) or (node.sort ~= st.*.bool_sort) then
+					shape_ok = false
+				end
+			elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+				if (args_len < 1) or (node.sort ~= st.*.bool_sort) then
+					shape_ok = false
+				end
+			elseif (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+				if (args_len < 2) or (node.sort ~= st.*.bool_sort) then
+					shape_ok = false
+				end
+			elseif kind == abi.EXPR_ITE then
+				if args_len ~= 3 then
+					shape_ok = false
+				elseif not _uf_sort_allowed(st, node.sort) then
+					shape_ok = false
+				end
+			elseif kind == abi.EXPR_APPLY then
+				if (node.aux ~= 0) or (args_len < 1) then
+					shape_ok = false
+				elseif not _uf_sort_allowed(st, node.sort) then
+					shape_ok = false
+				end
+			else
+				shape_ok = false
+			end
+			if not shape_ok then
+				st.*.work_len = 0
+				return 0, false
+			end
+			if ((args_off as u64) + (args_len as u64)) > (st.*.term_args_len as u64) then
+				st.*.work_len = 0
+				return 0, false
+			end
+			if st.*.term_args == 0 then
+				st.*.work_len = 0
+				return 0, false
+			end
+			local argp = st.*.term_args as *const u32
+			local j: u32 = 0
+			while j < args_len do
+				local cid = argp[args_off + j]
+				if cid >= st.*.terms_len then
+					st.*.work_len = 0
+					return 0, false
+				end
+				local csort = nodes[cid].sort
+				if (kind == abi.EXPR_NOT) or (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) or (kind == abi.EXPR_IMPLIES) then
+					if csort ~= st.*.bool_sort then
+						st.*.work_len = 0
+						return 0, false
+					end
+				elseif kind == abi.EXPR_ITE then
+					if j == 0 then
+						if csort ~= st.*.bool_sort then
+							st.*.work_len = 0
+							return 0, false
+						end
+					else
+						if (not _uf_sort_allowed(st, csort)) or (csort ~= node.sort) then
+							st.*.work_len = 0
+							return 0, false
+						end
+					end
+				elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+					if (not _uf_sort_allowed(st, csort)) or (csort ~= nodes[argp[args_off]].sort) then
+						st.*.work_len = 0
+						return 0, false
+					end
+				elseif kind == abi.EXPR_APPLY then
+					if not _uf_sort_allowed(st, csort) then
+						st.*.work_len = 0
+						return 0, false
+					end
+				end
+				j = j + 1
+			end
+			memo_state[tid] = 1
+			entries[top_idx].mode = 1
+			entries[top_idx].next = 0
+			entries[top_idx].args_off = args_off
+			entries[top_idx].args_len = args_len
+			continue
+		end
+		// Waiting for all children of entries[top_idx] (mode == 1).
+		local args_len = entries[top_idx].args_len
+		local args_off = entries[top_idx].args_off
+		local next_idx = entries[top_idx].next
+		local argp = st.*.term_args as *const u32
+		if next_idx < args_len then
+			local cid = argp[args_off + next_idx]
+			entries[top_idx].next = next_idx + 1
+			local cs = memo_state[cid]
+			if cs == 2 then
+				continue
+			end
+			if cs ~= 0 then
+				st.*.work_len = 0
+				return 0, false
+			end
+			if not _uf_push_entry(st, cid) then
+				st.*.work_len = 0
+				return 0, false
+			end
+			continue
+		end
+		local node = nodes[tid]
+		local kind = node.kind
+		local res: u64 = 0
+		if kind == abi.EXPR_NOT then
+			local v0 = memo_val[argp[args_off]]
+			if v0 == 0 then
+				res = 1
+			end
+		elseif kind == abi.EXPR_AND then
+			res = 1
+			local i: u32 = 0
+			while i < args_len do
+				if memo_val[argp[args_off + i]] == 0 then
+					res = 0
+					break
+				end
+				i = i + 1
+			end
+		elseif kind == abi.EXPR_OR then
+			res = 0
+			local i: u32 = 0
+			while i < args_len do
+				if memo_val[argp[args_off + i]] ~= 0 then
+					res = 1
+					break
+				end
+				i = i + 1
+			end
+		elseif kind == abi.EXPR_XOR then
+			res = 0
+			local i: u32 = 0
+			while i < args_len do
+				if memo_val[argp[args_off + i]] ~= 0 then
+					res = res ^ 1
+				end
+				i = i + 1
+			end
+		elseif kind == abi.EXPR_IMPLIES then
+			res = 0
+			local i: u32 = 0
+			while i < (args_len - 1) do
+				if memo_val[argp[args_off + i]] == 0 then
+					res = 1
+					break
+				end
+				i = i + 1
+			end
+			if memo_val[argp[args_off + (args_len - 1)]] ~= 0 then
+				res = 1
+			end
+		elseif kind == abi.EXPR_EQ then
+			res = 1
+			local first = memo_val[argp[args_off]]
+			local i: u32 = 1
+			while i < args_len do
+				if memo_val[argp[args_off + i]] ~= first then
+					res = 0
+					break
+				end
+				i = i + 1
+			end
+		elseif kind == abi.EXPR_DISTINCT then
+			res = 1
+			local i: u32 = 0
+			while i < args_len do
+				local vi = memo_val[argp[args_off + i]]
+				local k: u32 = i + 1
+				while k < args_len do
+					if memo_val[argp[args_off + k]] == vi then
+						res = 0
+						break
+					end
+					k = k + 1
+				end
+				if res == 0 then
+					break
+				end
+				i = i + 1
+			end
+		elseif kind == abi.EXPR_ITE then
+			local cval = memo_val[argp[args_off]]
+			if cval ~= 0 then
+				res = memo_val[argp[args_off + 1]]
+			else
+				res = memo_val[argp[args_off + 2]]
+			end
+		elseif kind == abi.EXPR_APPLY then
+			local found_val, look_ok = _uf_lookup_apply(st, node.sym, args_len, args_off)
+			if (not look_ok) or ((node.sort == st.*.bool_sort) and (found_val > 1)) then
+				st.*.work_len = 0
+				return 0, false
+			end
+			res = found_val
+		else
+			st.*.work_len = 0
+			return 0, false
+		end
+		memo_val[tid] = res
+		memo_state[tid] = 2
+		st.*.work_len = top_idx
+		continue
+	end
+	if memo_state[root] ~= 2 then
+		return 0, false
+	end
+	return memo_val[root], true
+end
+
+export function eval_uf_term(ast: *const abi.AstContext, model: *const abi.UfModelView, root: u32, alloc: *seg.SegAlloc): (u64, bool)
+	if ((ast as u64) == 0) or ((model as u64) == 0) or ((alloc as u64) == 0) then
+		return 0, false
+	end
+	if root >= ast.*.terms_len then
+		return 0, false
+	end
+	local st: UfState
+	_uf_state_init(&st, ast, model, alloc)
+	if not _uf_build_table(&st) then
+		_uf_state_destroy(&st)
+		return 0, false
+	end
+	if not _uf_ensure_buffers(&st) then
+		_uf_state_destroy(&st)
+		return 0, false
+	end
+	local val, ok = _uf_eval_root(&st, root)
+	_uf_state_destroy(&st)
+	if not ok then
+		return 0, false
+	end
+	return val, true
+end
+
+export function verify_uf_assertions(ast: *const abi.AstContext, model: *const abi.UfModelView, asserts: *const u32, num_asserts: u32, alloc: *seg.SegAlloc): bool
+	if ((ast as u64) == 0) or ((model as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	local st: UfState
+	_uf_state_init(&st, ast, model, alloc)
+	if not _uf_build_table(&st) then
+		_uf_state_destroy(&st)
+		return false
+	end
+	if num_asserts == 0 then
+		_uf_state_destroy(&st)
+		return true
+	end
+	if (asserts as u64) == 0 then
+		_uf_state_destroy(&st)
+		return false
+	end
+	if ast.*.terms_len == 0 then
+		_uf_state_destroy(&st)
+		return false
+	end
+	if not _uf_ensure_buffers(&st) then
+		_uf_state_destroy(&st)
+		return false
+	end
+	local nodes = ast.*.terms as *const abi.TermNode
+	local result = true
+	local i: u32 = 0
+	while i < num_asserts do
+		local root = asserts[i]
+		if root >= ast.*.terms_len then
+			result = false
+			break
+		end
+		if nodes[root].sort ~= ast.*.bool_sort then
+			result = false
+			break
+		end
+		local val, ok = _uf_eval_root(&st, root)
+		if (not ok) or (val ~= 1) then
+			result = false
+			break
+		end
+		i = i + 1
+	end
+	_uf_state_destroy(&st)
+	return result
+end
+
 end

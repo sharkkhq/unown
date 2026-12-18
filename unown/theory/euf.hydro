@@ -1,0 +1,1242 @@
+// unown/theory/euf.hydro — Layer 1: Proof-Producing EUF Congruence Closure (QF_UF)
+// Features:
+//   - Nieuwenhuis-Oliveras proof-producing congruence closure
+//   - Union-by-size (no path compression) + O(1) circular equivalence class splice
+//   - Uncompressed proof forest with exact involutive reroot & O(edges) LCA explanation
+//   - Chained-bucket signature hash table with exact O(|use_list|) undo on pop
+//   - Nelson-Oppen shared-equality queue (`shared_eqs`) for M5/M6 theory combination
+//   - Strictly iterative (zero stack recursion), zero OS syscalls, zero global mutable state.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const INIT_NODE_CAP: u32 = 64
+const INIT_SIG_CAP: u32 = 128
+
+struct MergeWork
+	a:    u32
+	b:    u32
+	kind: u32
+	lit:  u32
+end
+
+struct ExplainPair
+	a: u32
+	b: u32
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_arr(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 32 then
+		ncap = 32
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local nptr = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (nptr as u64) == 0 then
+		return false
+	end
+	ptr_p.* = nptr as u64
+	cap_p.* = ncap
+	return true
+end
+
+function _ensure_term_to_euf(euf: *abi.EufSolver, min_len: u32): bool
+	if min_len <= euf.*.term_to_euf_cap then
+		return true
+	end
+	local old_cap = euf.*.term_to_euf_cap
+	local a = euf.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &euf.*.term_to_euf, &euf.*.term_to_euf_cap, min_len, 4) then
+		euf.*.oom = 1
+		return false
+	end
+	local m = euf.*.term_to_euf as *u32
+	local i = old_cap
+	while i < euf.*.term_to_euf_cap do
+		m[i] = abi.ID_NONE
+		i = i + 1
+	end
+	return true
+end
+
+function _grow_nodes(euf: *abi.EufSolver, need: u32): bool
+	if need <= euf.*.node_cap then
+		return true
+	end
+	if need > MAX_ITEMS then
+		euf.*.oom = 1
+		return false
+	end
+	local old_cap = euf.*.node_cap
+	local ncap = old_cap
+	if ncap < INIT_NODE_CAP then
+		ncap = INIT_NODE_CAP
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local a = euf.*.alloc as *seg.SegAlloc
+	local n4 = (ncap as usize) * 4
+	local n16 = (ncap as usize) * sizeof(abi.EufUseList)
+
+	local p_et = seg.seg_realloc(a, euf.*.euf_to_term as *u8, n4)
+	if (p_et as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.euf_to_term = p_et as u64
+
+	local p_ufp = seg.seg_realloc(a, euf.*.uf_parent as *u8, n4)
+	if (p_ufp as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.uf_parent = p_ufp as u64
+
+	local p_ufs = seg.seg_realloc(a, euf.*.uf_size as *u8, n4)
+	if (p_ufs as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.uf_size = p_ufs as u64
+
+	local p_ufn = seg.seg_realloc(a, euf.*.uf_next as *u8, n4)
+	if (p_ufn as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.uf_next = p_ufn as u64
+
+	local p_ul = seg.seg_realloc(a, euf.*.use_lists as *u8, n16)
+	if (p_ul as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.use_lists = p_ul as u64
+
+	local p_pp = seg.seg_realloc(a, euf.*.proof_parent as *u8, n4)
+	if (p_pp as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.proof_parent = p_pp as u64
+
+	local p_ps = seg.seg_realloc(a, euf.*.proof_src as *u8, n4)
+	if (p_ps as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.proof_src = p_ps as u64
+
+	local p_pd = seg.seg_realloc(a, euf.*.proof_dst as *u8, n4)
+	if (p_pd as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.proof_dst = p_pd as u64
+
+	local p_pk = seg.seg_realloc(a, euf.*.proof_kind as *u8, n4)
+	if (p_pk as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.proof_kind = p_pk as u64
+
+	local p_pl = seg.seg_realloc(a, euf.*.proof_lit as *u8, n4)
+	if (p_pl as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.proof_lit = p_pl as u64
+
+	local p_sn = seg.seg_realloc(a, euf.*.sig_next as *u8, n4)
+	if (p_sn as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.sig_next = p_sn as u64
+
+	local p_is = seg.seg_realloc(a, euf.*.in_sig as *u8, ncap as usize)
+	if (p_is as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.in_sig = p_is as u64
+
+	local p_vs = seg.seg_realloc(a, euf.*.visit_stamp as *u8, n4)
+	if (p_vs as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.visit_stamp = p_vs as u64
+
+	local p_es = seg.seg_realloc(a, euf.*.edge_stamp as *u8, n4)
+	if (p_es as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	euf.*.edge_stamp = p_es as u64
+
+	// Initialize newly allocated slots cleanly
+	local ul = euf.*.use_lists as *abi.EufUseList
+	local in_s = euf.*.in_sig as *u8
+	local vs = euf.*.visit_stamp as *u32
+	local es = euf.*.edge_stamp as *u32
+	local sn = euf.*.sig_next as *u32
+	local i = old_cap
+	while i < ncap do
+		ul[i].ptr = 0
+		ul[i].len = 0
+		ul[i].cap = 0
+		in_s[i] = 0
+		vs[i] = 0
+		es[i] = 0
+		sn[i] = abi.ID_NONE
+		i = i + 1
+	end
+
+	euf.*.node_cap = ncap
+	return true
+end
+
+function _alloc_node(euf: *abi.EufSolver, tid: u32): u32
+	local id = euf.*.num_nodes
+	if not _grow_nodes(euf, id + 1) then
+		return abi.ID_NONE
+	end
+	local e2t = euf.*.euf_to_term as *u32
+	local ufp = euf.*.uf_parent as *u32
+	local ufs = euf.*.uf_size as *u32
+	local ufn = euf.*.uf_next as *u32
+	local pp = euf.*.proof_parent as *u32
+	local psrc = euf.*.proof_src as *u32
+	local pdst = euf.*.proof_dst as *u32
+	local pkind = euf.*.proof_kind as *u32
+	local plit = euf.*.proof_lit as *u32
+	local sn = euf.*.sig_next as *u32
+	local in_s = euf.*.in_sig as *u8
+	local vs = euf.*.visit_stamp as *u32
+	local es = euf.*.edge_stamp as *u32
+	e2t[id] = tid
+	ufp[id] = id
+	ufs[id] = 1
+	ufn[id] = id
+	pp[id] = abi.ID_NONE
+	psrc[id] = 0
+	pdst[id] = 0
+	pkind[id] = abi.EUF_REASON_NONE
+	plit[id] = abi.LIT_NONE
+	sn[id] = abi.ID_NONE
+	in_s[id] = 0
+	vs[id] = 0
+	es[id] = 0
+	euf.*.num_nodes = id + 1
+	return id
+end
+
+// ============================================================================
+// Union-Find & Use Lists
+// ============================================================================
+
+export function find(euf: *const abi.EufSolver, x: u32): u32
+	local pp = euf.*.uf_parent as *const u32
+	local cur = x
+	while pp[cur] ~= cur do
+		cur = pp[cur]
+	end
+	return cur
+end
+
+export function are_equal(euf: *const abi.EufSolver, u: u32, v: u32): bool
+	return find(euf, u) == find(euf, v)
+end
+
+function _use_push(euf: *abi.EufSolver, root: u32, app_node: u32): bool
+	local uls = euf.*.use_lists as *abi.EufUseList
+	local ul = &uls[root]
+	if (ul.*.len > 0) and ((ul.*.ptr as *const u32)[ul.*.len - 1] == app_node) then
+		return true
+	end
+	local a = euf.*.alloc as *seg.SegAlloc
+	if ul.*.len >= ul.*.cap then
+		local ncap: u32 = ul.*.cap * 2
+		if ncap < 8 then
+			ncap = 8
+		end
+		if ncap > MAX_ITEMS then
+			euf.*.oom = 1
+			return false
+		end
+		local np = seg.seg_realloc(a, ul.*.ptr as *u8, (ncap as usize) * 4)
+		if (np as u64) == 0 then
+			euf.*.oom = 1
+			return false
+		end
+		ul.*.ptr = np as u64
+		ul.*.cap = ncap
+	end
+	local uarr = ul.*.ptr as *u32
+	uarr[ul.*.len] = app_node
+	ul.*.len = ul.*.len + 1
+	return true
+end
+
+// ============================================================================
+// Chained-Bucket Signature Hash Table (Exact O(1) Remove, Zero Tombstones)
+// ============================================================================
+
+function _sig_hash(euf: *const abi.EufSolver, node: u32): u64
+	local actx = euf.*.ast as *const abi.AstContext
+	local tid = (euf.*.euf_to_term as *const u32)[node]
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local t2e = euf.*.term_to_euf as *const u32
+	local h = hsh.mix_u64(((nd.sym as u64) << 32) | (nd.args_len as u64))
+	local i: u32 = 0
+	while i < nd.args_len do
+		local cn = t2e[targs[nd.args_off + i]]
+		local r = find(euf, cn)
+		h = hsh.combine(h, hsh.mix_u64(r as u64))
+		i = i + 1
+	end
+	return h
+end
+
+function _sig_equal(euf: *const abi.EufSolver, a: u32, b: u32): bool
+	local actx = euf.*.ast as *const abi.AstContext
+	local e2t = euf.*.euf_to_term as *const u32
+	local terms = actx.*.terms as *const abi.TermNode
+	local na = terms[e2t[a]]
+	local nb = terms[e2t[b]]
+	if (na.sym ~= nb.sym) or (na.args_len ~= nb.args_len) then
+		return false
+	end
+	local targs = actx.*.term_args as *const u32
+	local t2e = euf.*.term_to_euf as *const u32
+	local i: u32 = 0
+	while i < na.args_len do
+		local ra = find(euf, t2e[targs[na.args_off + i]])
+		local rb = find(euf, t2e[targs[nb.args_off + i]])
+		if ra ~= rb then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _sig_lookup(euf: *const abi.EufSolver, node: u32): u32
+	if euf.*.sig_ht_cap == 0 then
+		return abi.ID_NONE
+	end
+	local mask = (euf.*.sig_ht_cap - 1) as u64
+	local b = (_sig_hash(euf, node) & mask) as u32
+	local buckets = euf.*.sig_buckets as *const u32
+	local nxt = euf.*.sig_next as *const u32
+	local cur = buckets[b]
+	while cur ~= abi.ID_NONE do
+		if _sig_equal(euf, cur, node) then
+			return cur
+		end
+		cur = nxt[cur]
+	end
+	return abi.ID_NONE
+end
+
+function _sig_rehash(euf: *abi.EufSolver, new_cap: u32): bool
+	if new_cap > MAX_ITEMS then
+		euf.*.oom = 1
+		return false
+	end
+	local a = euf.*.alloc as *seg.SegAlloc
+	local nb_ptr = seg.seg_alloc(a, (new_cap as usize) * 4)
+	if (nb_ptr as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	local nb = nb_ptr as *u32
+	local i: u32 = 0
+	while i < new_cap do
+		nb[i] = abi.ID_NONE
+		i = i + 1
+	end
+	local mask = (new_cap - 1) as u64
+	local in_s = euf.*.in_sig as *const u8
+	local nxt = euf.*.sig_next as *u32
+	local n: u32 = 0
+	while n < euf.*.num_nodes do
+		if in_s[n] ~= 0 then
+			local b = (_sig_hash(euf, n) & mask) as u32
+			nxt[n] = nb[b]
+			nb[b] = n
+		else
+			nxt[n] = abi.ID_NONE
+		end
+		n = n + 1
+	end
+	if euf.*.sig_buckets ~= 0 then
+		seg.seg_free(a, euf.*.sig_buckets as *u8)
+	end
+	euf.*.sig_buckets = nb_ptr as u64
+	euf.*.sig_ht_cap = new_cap
+	return true
+end
+
+function _sig_insert(euf: *abi.EufSolver, node: u32): bool
+	if (euf.*.in_sig as *const u8)[node] ~= 0 then
+		return true
+	end
+	if (euf.*.sig_ht_cap == 0) or ((euf.*.sig_ht_live + 1) * 4 >= euf.*.sig_ht_cap * 3) then
+		local ncap = euf.*.sig_ht_cap * 2
+		if ncap < INIT_SIG_CAP then
+			ncap = INIT_SIG_CAP
+		end
+		if not _sig_rehash(euf, ncap) then
+			return false
+		end
+	end
+	local mask = (euf.*.sig_ht_cap - 1) as u64
+	local b = (_sig_hash(euf, node) & mask) as u32
+	local buckets = euf.*.sig_buckets as *u32
+	local nxt = euf.*.sig_next as *u32
+	nxt[node] = buckets[b]
+	buckets[b] = node
+	local in_s = euf.*.in_sig as *u8
+	in_s[node] = 1
+	euf.*.sig_ht_live = euf.*.sig_ht_live + 1
+	return true
+end
+
+function _sig_remove(euf: *abi.EufSolver, node: u32)
+	local in_s = euf.*.in_sig as *u8
+	if (in_s[node] == 0) or (euf.*.sig_ht_cap == 0) then
+		return
+	end
+	local mask = (euf.*.sig_ht_cap - 1) as u64
+	local b = (_sig_hash(euf, node) & mask) as u32
+	local buckets = euf.*.sig_buckets as *u32
+	local nxt = euf.*.sig_next as *u32
+	local prev: u32 = abi.ID_NONE
+	local cur = buckets[b]
+	while cur ~= abi.ID_NONE do
+		if cur == node then
+			if prev == abi.ID_NONE then
+				buckets[b] = nxt[cur]
+			else
+				nxt[prev] = nxt[cur]
+			end
+			nxt[node] = abi.ID_NONE
+			in_s[node] = 0
+			if euf.*.sig_ht_live > 0 then
+				euf.*.sig_ht_live = euf.*.sig_ht_live - 1
+			end
+			return
+		end
+		prev = cur
+		cur = nxt[cur]
+	end
+	in_s[node] = 0
+end
+
+// ============================================================================
+// Proof Forest: Involutive Re-Root & Linear-Time LCA Explanation
+// ============================================================================
+
+function _proof_reroot(euf: *abi.EufSolver, x: u32): u32
+	local pp = euf.*.proof_parent as *u32
+	local psrc = euf.*.proof_src as *u32
+	local pdst = euf.*.proof_dst as *u32
+	local pkind = euf.*.proof_kind as *u32
+	local plit = euf.*.proof_lit as *u32
+
+	local prev: u32 = abi.ID_NONE
+	local cur: u32 = x
+	local prev_src: u32 = 0
+	local prev_dst: u32 = 0
+	local prev_kind: u32 = abi.EUF_REASON_NONE
+	local prev_lit: u32 = abi.LIT_NONE
+
+	while cur ~= abi.ID_NONE do
+		local nxt = pp[cur]
+		local cur_src = psrc[cur]
+		local cur_dst = pdst[cur]
+		local cur_kind = pkind[cur]
+		local cur_lit = plit[cur]
+
+		pp[cur] = prev
+		psrc[cur] = prev_src
+		pdst[cur] = prev_dst
+		pkind[cur] = prev_kind
+		plit[cur] = prev_lit
+
+		prev = cur
+		prev_src = cur_src
+		prev_dst = cur_dst
+		prev_kind = cur_kind
+		prev_lit = cur_lit
+		cur = nxt
+	end
+	return prev
+end
+
+function _next_visit_mark(euf: *abi.EufSolver): u32
+	if euf.*.visit_mark == 0xffffffff then
+		_zero(euf.*.visit_stamp as *u8, (euf.*.node_cap as usize) * 4)
+		euf.*.visit_mark = 1
+		return 1
+	end
+	euf.*.visit_mark = euf.*.visit_mark + 1
+	return euf.*.visit_mark
+end
+
+function _next_edge_mark(euf: *abi.EufSolver): u32
+	if euf.*.edge_mark == 0xffffffff then
+		_zero(euf.*.edge_stamp as *u8, (euf.*.node_cap as usize) * 4)
+		euf.*.edge_mark = 1
+		return 1
+	end
+	euf.*.edge_mark = euf.*.edge_mark + 1
+	return euf.*.edge_mark
+end
+
+function _proof_lca(euf: *abi.EufSolver, a: u32, b: u32): u32
+	local mark = _next_visit_mark(euf)
+	local vs = euf.*.visit_stamp as *u32
+	local pp = euf.*.proof_parent as *const u32
+	local cur = a
+	while cur ~= abi.ID_NONE do
+		vs[cur] = mark
+		cur = pp[cur]
+	end
+	cur = b
+	while cur ~= abi.ID_NONE do
+		if vs[cur] == mark then
+			return cur
+		end
+		cur = pp[cur]
+	end
+	return abi.ID_NONE
+end
+
+// ============================================================================
+// Lifecycle & Iterative Term Interning
+// ============================================================================
+
+export function init(euf: *abi.EufSolver, alloc: *seg.SegAlloc, actx: *const abi.AstContext): bool
+	_zero(euf as *u8, sizeof(abi.EufSolver))
+	euf.*.alloc = alloc as u64
+	euf.*.ast = actx as u64
+	euf.*.visit_mark = 1
+	euf.*.edge_mark = 1
+	if not _grow_nodes(euf, INIT_NODE_CAP) then
+		destroy(euf)
+		return false
+	end
+	if not _sig_rehash(euf, INIT_SIG_CAP) then
+		destroy(euf)
+		return false
+	end
+	local need_t: u32 = actx.*.true_term + 1
+	if (actx.*.false_term + 1) > need_t then
+		need_t = actx.*.false_term + 1
+	end
+	if not _ensure_term_to_euf(euf, need_t) then
+		destroy(euf)
+		return false
+	end
+	local tn = _alloc_node(euf, actx.*.true_term)
+	local fn = _alloc_node(euf, actx.*.false_term)
+	if (tn == abi.ID_NONE) or (fn == abi.ID_NONE) then
+		destroy(euf)
+		return false
+	end
+	euf.*.true_node = tn
+	euf.*.false_node = fn
+	local t2e = euf.*.term_to_euf as *u32
+	t2e[actx.*.true_term] = tn
+	t2e[actx.*.false_term] = fn
+	return true
+end
+
+export function destroy(euf: *abi.EufSolver)
+	if (euf as u64) == 0 then
+		return
+	end
+	local a = euf.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	if euf.*.use_lists ~= 0 then
+		local uls = euf.*.use_lists as *abi.EufUseList
+		local i: u32 = 0
+		while i < euf.*.node_cap do
+			if uls[i].ptr ~= 0 then
+				seg.seg_free(a, uls[i].ptr as *u8)
+			end
+			i = i + 1
+		end
+		seg.seg_free(a, euf.*.use_lists as *u8)
+	end
+	seg.seg_free(a, euf.*.term_to_euf as *u8)
+	seg.seg_free(a, euf.*.euf_to_term as *u8)
+	seg.seg_free(a, euf.*.uf_parent as *u8)
+	seg.seg_free(a, euf.*.uf_size as *u8)
+	seg.seg_free(a, euf.*.uf_next as *u8)
+	seg.seg_free(a, euf.*.proof_parent as *u8)
+	seg.seg_free(a, euf.*.proof_src as *u8)
+	seg.seg_free(a, euf.*.proof_dst as *u8)
+	seg.seg_free(a, euf.*.proof_kind as *u8)
+	seg.seg_free(a, euf.*.proof_lit as *u8)
+	seg.seg_free(a, euf.*.sig_buckets as *u8)
+	seg.seg_free(a, euf.*.sig_next as *u8)
+	seg.seg_free(a, euf.*.in_sig as *u8)
+	seg.seg_free(a, euf.*.merges as *u8)
+	seg.seg_free(a, euf.*.diseqs as *u8)
+	seg.seg_free(a, euf.*.scopes as *u8)
+	seg.seg_free(a, euf.*.shared_eqs as *u8)
+	seg.seg_free(a, euf.*.visit_stamp as *u8)
+	seg.seg_free(a, euf.*.edge_stamp as *u8)
+	_zero(euf as *u8, sizeof(abi.EufSolver))
+end
+
+export function lookup_term(euf: *const abi.EufSolver, tid: u32): u32
+	if tid >= euf.*.term_to_euf_cap then
+		return abi.ID_NONE
+	end
+	return (euf.*.term_to_euf as *const u32)[tid]
+end
+
+export function intern_term(euf: *abi.EufSolver, root_tid: u32): u32
+	if euf.*.oom ~= 0 then
+		return abi.ID_NONE
+	end
+	local actx = euf.*.ast as *const abi.AstContext
+	if root_tid >= actx.*.terms_len then
+		return abi.ID_NONE
+	end
+	if not _ensure_term_to_euf(euf, actx.*.terms_len) then
+		return abi.ID_NONE
+	end
+	local t2e0 = euf.*.term_to_euf as *const u32
+	if t2e0[root_tid] ~= abi.ID_NONE then
+		return t2e0[root_tid]
+	end
+
+	local a = euf.*.alloc as *seg.SegAlloc
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		euf.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk_len: u32 = 1
+	local stk = stk_ptr as *u32
+	stk[0] = root_tid
+	stk[1] = 0
+
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		stk = stk_ptr as *u32
+		local tid = stk[stk_len * 2]
+		local stage = stk[stk_len * 2 + 1]
+		local t2e = euf.*.term_to_euf as *u32
+		if t2e[tid] ~= abi.ID_NONE then
+			continue
+		end
+		local nd = terms[tid]
+		local is_uf_app = (nd.kind == abi.EXPR_APPLY) and (nd.aux == 0) and (nd.args_len >= 1)
+		if (not is_uf_app) or (stage == 1) then
+			local id = _alloc_node(euf, tid)
+			if id == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			t2e = euf.*.term_to_euf as *u32
+			t2e[tid] = id
+			if is_uf_app then
+				local k: u32 = 0
+				while k < nd.args_len do
+					local cn = t2e[targs[nd.args_off + k]]
+					local r = find(euf, cn)
+					if not _use_push(euf, r, id) then
+						return abi.ID_NONE
+					end
+					k = k + 1
+				end
+				if _sig_lookup(euf, id) == abi.ID_NONE then
+					if not _sig_insert(euf, id) then
+						return abi.ID_NONE
+					end
+				end
+			end
+		else
+			// stage == 0 for UF EXPR_APPLY: push self (stage 1), then un-interned children
+			local need_stk = stk_len + 1 + nd.args_len
+			if need_stk > stk_cap then
+				local ncap = stk_cap
+				while ncap < need_stk do
+					if ncap > (MAX_ITEMS >> 1) then
+						euf.*.oom = 1
+						return abi.ID_NONE
+					end
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					euf.*.oom = 1
+					return abi.ID_NONE
+				end
+				stk_ptr = np
+				stk_cap = ncap
+			end
+			stk = stk_ptr as *u32
+			stk[stk_len * 2] = tid
+			stk[stk_len * 2 + 1] = 1
+			stk_len = stk_len + 1
+			local k: u32 = 0
+			while k < nd.args_len do
+				local cid = targs[nd.args_off + k]
+				if t2e[cid] == abi.ID_NONE then
+					stk[stk_len * 2] = cid
+					stk[stk_len * 2 + 1] = 0
+					stk_len = stk_len + 1
+				end
+				k = k + 1
+			end
+		end
+	end
+
+	return (euf.*.term_to_euf as *const u32)[root_tid]
+end
+
+// ============================================================================
+// Congruence Closure Merge, Disequalities & Incremental Scopes
+// ============================================================================
+
+export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bool
+	if euf.*.oom ~= 0 then
+		return false
+	end
+	if (u >= euf.*.num_nodes) or (v >= euf.*.num_nodes) then
+		return false
+	end
+	if find(euf, u) == find(euf, v) then
+		return true
+	end
+
+	local a = euf.*.alloc as *seg.SegAlloc
+	local q_cap: u32 = 32
+	local q_ptr = seg.seg_alloc(a, (q_cap as usize) * sizeof(MergeWork))
+	if (q_ptr as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, q_ptr)
+
+	local ch_cap: u32 = 32
+	local ch_ptr = seg.seg_alloc(a, (ch_cap as usize) * 4)
+	if (ch_ptr as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, ch_ptr)
+
+	local q = q_ptr as *MergeWork
+	q[0].a = u
+	q[0].b = v
+	q[0].kind = abi.EUF_REASON_LIT
+	q[0].lit = sat_lit
+	local q_head: u32 = 0
+	local q_tail: u32 = 1
+
+	while q_head < q_tail do
+		q = q_ptr as *MergeWork
+		local ma = q[q_head].a
+		local mb = q[q_head].b
+		local mkind = q[q_head].kind
+		local mlit = q[q_head].lit
+		q_head = q_head + 1
+
+		local r1 = find(euf, ma)
+		local r2 = find(euf, mb)
+		if r1 == r2 then
+			continue
+		end
+
+		local ufs = euf.*.uf_size as *u32
+		if ufs[r1] > ufs[r2] then
+			local tr = r1
+			r1 = r2
+			r2 = tr
+			local te = ma
+			ma = mb
+			mb = te
+		end
+
+		// 1. Remove every active signature table entry in use_lists[r1] BEFORE updating uf_parent[r1]
+		local uls = euf.*.use_lists as *abi.EufUseList
+		local u1_len = uls[r1].len
+		local ch_len: u32 = 0
+		if u1_len > 0 then
+			local u1_arr = uls[r1].ptr as *const u32
+			local in_s = euf.*.in_sig as *const u8
+			local i: u32 = 0
+			while i < u1_len do
+				local p = u1_arr[i]
+				if in_s[p] ~= 0 then
+					_sig_remove(euf, p)
+					if ch_len >= ch_cap then
+						local ncap = ch_cap * 2
+						if ncap > MAX_ITEMS then
+							euf.*.oom = 1
+							return false
+						end
+						local np = seg.seg_realloc(a, ch_ptr, (ncap as usize) * 4)
+						if (np as u64) == 0 then
+							euf.*.oom = 1
+							return false
+						end
+						ch_ptr = np
+						ch_cap = ncap
+					end
+					local ch_w = ch_ptr as *u32
+					ch_w[ch_len] = p
+					ch_len = ch_len + 1
+				end
+				i = i + 1
+			end
+		end
+
+		// 2. Ensure undo log & shared_eqs capacity BEFORE mutating state
+		if not _grow_arr(a, &euf.*.merges, &euf.*.merges_cap, euf.*.merges_len + 1, sizeof(abi.EufMergeRec)) then
+			euf.*.oom = 1
+			return false
+		end
+		if not _grow_arr(a, &euf.*.shared_eqs, &euf.*.shared_eqs_cap, euf.*.shared_eqs_len + 1, sizeof(abi.SharedEq)) then
+			euf.*.oom = 1
+			return false
+		end
+
+		// 3. Union-find merge & append use_lists[r1] to use_lists[r2]
+		local old_u2_len = uls[r2].len
+		if u1_len > 0 then
+			local u1_arr2 = uls[r1].ptr as *const u32
+			local j: u32 = 0
+			while j < u1_len do
+				if not _use_push(euf, r2, u1_arr2[j]) then
+					return false
+				end
+				j = j + 1
+			end
+		end
+		local ufp = euf.*.uf_parent as *u32
+		ufp[r1] = r2
+		ufs[r2] = ufs[r2] + ufs[r1]
+		local ufn = euf.*.uf_next as *u32
+		local tmp_n = ufn[r1]
+		ufn[r1] = ufn[r2]
+		ufn[r2] = tmp_n
+
+		// 4. Proof-forest merge: re-root smaller class at `ma` and attach to `mb`
+		local old_root = _proof_reroot(euf, ma)
+		local pp = euf.*.proof_parent as *u32
+		local psrc = euf.*.proof_src as *u32
+		local pdst = euf.*.proof_dst as *u32
+		local pkind = euf.*.proof_kind as *u32
+		local plit = euf.*.proof_lit as *u32
+		pp[ma] = mb
+		psrc[ma] = ma
+		pdst[ma] = mb
+		pkind[ma] = mkind
+		plit[ma] = mlit
+
+		// 5. Record undo log & Nelson-Oppen shared equality
+		local mrec = (euf.*.merges as *abi.EufMergeRec)
+		local mi = euf.*.merges_len
+		mrec[mi].r1 = r1
+		mrec[mi].r2 = r2
+		mrec[mi].old_u2_len = old_u2_len
+		mrec[mi].edge_a = ma
+		mrec[mi].old_root = old_root
+		mrec[mi]._pad = 0
+		euf.*.merges_len = mi + 1
+
+		local seqs = euf.*.shared_eqs as *abi.SharedEq
+		local si = euf.*.shared_eqs_len
+		seqs[si].u = ma
+		seqs[si].v = mb
+		seqs[si].lit = mlit
+		seqs[si]._pad = 0
+		euf.*.shared_eqs_len = si + 1
+
+		// 6. Re-insert changed app nodes into sig_ht and enqueue congruences
+		local ch = ch_ptr as *const u32
+		local ci: u32 = 0
+		while ci < ch_len do
+			local p = ch[ci]
+			local existing = _sig_lookup(euf, p)
+			if existing ~= abi.ID_NONE then
+				if q_tail >= q_cap then
+					local ncap = q_cap * 2
+					if ncap > MAX_ITEMS then
+						euf.*.oom = 1
+						return false
+					end
+					local np = seg.seg_realloc(a, q_ptr, (ncap as usize) * sizeof(MergeWork))
+					if (np as u64) == 0 then
+						euf.*.oom = 1
+						return false
+					end
+					q_ptr = np
+					q_cap = ncap
+				end
+				q = q_ptr as *MergeWork
+				q[q_tail].a = p
+				q[q_tail].b = existing
+				q[q_tail].kind = abi.EUF_REASON_CONG
+				q[q_tail].lit = abi.LIT_NONE
+				q_tail = q_tail + 1
+			else
+				if not _sig_insert(euf, p) then
+					return false
+				end
+			end
+			ci = ci + 1
+		end
+
+		// 7. Check Bool contradiction (true_node == false_node)
+		if (euf.*.conflict_flag == 0) and (find(euf, euf.*.true_node) == find(euf, euf.*.false_node)) then
+			euf.*.conflict_flag = 1
+			euf.*.conflict_u = euf.*.true_node
+			euf.*.conflict_v = euf.*.false_node
+			euf.*.conflict_lit = abi.LIT_NONE
+			break
+		end
+	end
+
+	return true
+end
+
+export function assert_diseq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bool
+	if euf.*.oom ~= 0 then
+		return false
+	end
+	if (u >= euf.*.num_nodes) or (v >= euf.*.num_nodes) then
+		return false
+	end
+	local a = euf.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &euf.*.diseqs, &euf.*.diseqs_cap, euf.*.diseqs_len + 1, sizeof(abi.EufDiseq)) then
+		euf.*.oom = 1
+		return false
+	end
+	local ds = euf.*.diseqs as *abi.EufDiseq
+	local idx = euf.*.diseqs_len
+	ds[idx].u = u
+	ds[idx].v = v
+	ds[idx].sat_lit = sat_lit
+	ds[idx]._pad = 0
+	euf.*.diseqs_len = idx + 1
+	if (euf.*.conflict_flag == 0) and (find(euf, u) == find(euf, v)) then
+		euf.*.conflict_flag = 1
+		euf.*.conflict_u = u
+		euf.*.conflict_v = v
+		euf.*.conflict_lit = sat_lit
+	end
+	return true
+end
+
+export function check_diseqs(euf: *abi.EufSolver): bool
+	if euf.*.conflict_flag ~= 0 then
+		return false
+	end
+	if find(euf, euf.*.true_node) == find(euf, euf.*.false_node) then
+		euf.*.conflict_flag = 1
+		euf.*.conflict_u = euf.*.true_node
+		euf.*.conflict_v = euf.*.false_node
+		euf.*.conflict_lit = abi.LIT_NONE
+		return false
+	end
+	local ds = euf.*.diseqs as *const abi.EufDiseq
+	local i: u32 = 0
+	while i < euf.*.diseqs_len do
+		if find(euf, ds[i].u) == find(euf, ds[i].v) then
+			euf.*.conflict_flag = 1
+			euf.*.conflict_u = ds[i].u
+			euf.*.conflict_v = ds[i].v
+			euf.*.conflict_lit = ds[i].sat_lit
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+export function push(euf: *abi.EufSolver): bool
+	if euf.*.oom ~= 0 then
+		return false
+	end
+	local a = euf.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &euf.*.scopes, &euf.*.scopes_cap, euf.*.scopes_len + 1, sizeof(abi.EufScope)) then
+		euf.*.oom = 1
+		return false
+	end
+	local sc = euf.*.scopes as *abi.EufScope
+	local idx = euf.*.scopes_len
+	sc[idx].merge_len = euf.*.merges_len
+	sc[idx].diseq_len = euf.*.diseqs_len
+	sc[idx].shared_len = euf.*.shared_eqs_len
+	sc[idx]._pad = 0
+	euf.*.scopes_len = idx + 1
+	return true
+end
+
+export function pop(euf: *abi.EufSolver): bool
+	if euf.*.scopes_len == 0 then
+		return false
+	end
+	euf.*.scopes_len = euf.*.scopes_len - 1
+	local sc = (euf.*.scopes as *const abi.EufScope)[euf.*.scopes_len]
+	euf.*.diseqs_len = sc.diseq_len
+	euf.*.shared_eqs_len = sc.shared_len
+	euf.*.conflict_flag = 0
+	euf.*.conflict_u = abi.ID_NONE
+	euf.*.conflict_v = abi.ID_NONE
+	euf.*.conflict_lit = abi.LIT_NONE
+
+	local mrec = euf.*.merges as *const abi.EufMergeRec
+	local uls = euf.*.use_lists as *abi.EufUseList
+	local ufp = euf.*.uf_parent as *u32
+	local ufs = euf.*.uf_size as *u32
+	local ufn = euf.*.uf_next as *u32
+	local pp = euf.*.proof_parent as *u32
+	local in_s = euf.*.in_sig as *const u8
+
+	while euf.*.merges_len > sc.merge_len do
+		euf.*.merges_len = euf.*.merges_len - 1
+		local rec = mrec[euf.*.merges_len]
+		local r1 = rec.r1
+		local r2 = rec.r2
+		local u1_len = uls[r1].len
+
+		// 1. Remove any use_lists[r1] nodes currently in sig_ht BEFORE restoring uf_parent[r1]
+		if u1_len > 0 then
+			local u1_arr = uls[r1].ptr as *const u32
+			local i: u32 = 0
+			while i < u1_len do
+				local p = u1_arr[i]
+				if in_s[p] ~= 0 then
+					_sig_remove(euf, p)
+				end
+				i = i + 1
+			end
+		end
+
+		// 2. Undo union-find merge (exact involution on uf_next & use_lists[r2].len)
+		ufp[r1] = r1
+		ufs[r2] = ufs[r2] - ufs[r1]
+		local tmp_n = ufn[r1]
+		ufn[r1] = ufn[r2]
+		ufn[r2] = tmp_n
+		uls[r2].len = rec.old_u2_len
+
+		// 3. Undo proof-forest merge (cut edge & re-root back at old_root)
+		pp[rec.edge_a] = abi.ID_NONE
+		local _ = _proof_reroot(euf, rec.old_root)
+
+		// 4. Re-insert restored use_lists[r1] signatures
+		if u1_len > 0 then
+			local u1_arr2 = uls[r1].ptr as *const u32
+			local j: u32 = 0
+			while j < u1_len do
+				local p = u1_arr2[j]
+				if (in_s[p] == 0) and (_sig_lookup(euf, p) == abi.ID_NONE) then
+					if not _sig_insert(euf, p) then
+						return false
+					end
+				end
+				j = j + 1
+			end
+		end
+	end
+
+	return true
+end
+
+// ============================================================================
+// Minimal Proof-Forest Explanation Extraction (Iterative, Linear-Time)
+// ============================================================================
+
+function _push_lit_unique(a: *seg.SegAlloc, out_ptr: *u64, out_len: *u32, out_cap: *u32, lit: u32, start_off: u32): bool
+	local arr = out_ptr.* as *const u32
+	local i = start_off
+	while i < out_len.* do
+		if arr[i] == lit then
+			return true
+		end
+		i = i + 1
+	end
+	if not _grow_arr(a, out_ptr, out_cap, out_len.* + 1, 4) then
+		return false
+	end
+	local out_w = out_ptr.* as *u32
+	out_w[out_len.*] = lit
+	out_len.* = out_len.* + 1
+	return true
+end
+
+// Appends the minimal set of SAT reason literals whose conjunction implies (u == v)
+// into [out_ptr, out_len, out_cap], deduplicating entries added by this call.
+export function explain(euf: *abi.EufSolver, u: u32, v: u32, out_ptr: *u64, out_len: *u32, out_cap: *u32): bool
+	local start_off = out_len.*
+	if (euf.*.oom ~= 0) or (u >= euf.*.num_nodes) or (v >= euf.*.num_nodes) then
+		return false
+	end
+	if u == v then
+		return true
+	end
+	if find(euf, u) ~= find(euf, v) then
+		return false
+	end
+
+	local a = euf.*.alloc as *seg.SegAlloc
+	local actx = euf.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local t2e = euf.*.term_to_euf as *const u32
+	local e2t = euf.*.euf_to_term as *const u32
+	local pp = euf.*.proof_parent as *const u32
+	local psrc = euf.*.proof_src as *const u32
+	local pdst = euf.*.proof_dst as *const u32
+	local pkind = euf.*.proof_kind as *const u32
+	local plit = euf.*.proof_lit as *const u32
+	local es = euf.*.edge_stamp as *u32
+	local emark = _next_edge_mark(euf)
+
+	local stk_cap: u32 = 32
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * sizeof(ExplainPair))
+	if (stk_ptr as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk_len: u32 = 1
+	local stk0 = stk_ptr as *ExplainPair
+	stk0[0].a = u
+	stk0[0].b = v
+
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		local stk = stk_ptr as *ExplainPair
+		local pa = stk[stk_len].a
+		local pb = stk[stk_len].b
+		if pa == pb then
+			continue
+		end
+		local lca = _proof_lca(euf, pa, pb)
+		if lca == abi.ID_NONE then
+			return false
+		end
+
+		// Walk both sides up to LCA (side 0 = pa, side 1 = pb)
+		local side: u32 = 0
+		while side < 2 do
+			local cur: u32 = pa
+			if side == 1 then
+				cur = pb
+			end
+			while cur ~= lca do
+				local par = pp[cur]
+				if par == abi.ID_NONE then
+					return false
+				end
+				if es[cur] ~= emark then
+					es[cur] = emark
+					local k = pkind[cur]
+					if k == abi.EUF_REASON_LIT then
+						local rl = plit[cur]
+						if rl ~= abi.LIT_NONE then
+							if not _push_lit_unique(a, out_ptr, out_len, out_cap, rl, start_off) then
+								euf.*.oom = 1
+								return false
+							end
+						end
+					elseif k == abi.EUF_REASON_CONG then
+						local t1 = e2t[psrc[cur]]
+						local t2 = e2t[pdst[cur]]
+						local n1 = terms[t1]
+						local n2 = terms[t2]
+						if (n1.args_len ~= n2.args_len) or (n1.sym ~= n2.sym) then
+							return false
+						end
+						local i: u32 = 0
+						while i < n1.args_len do
+							local c1 = t2e[targs[n1.args_off + i]]
+							local c2 = t2e[targs[n2.args_off + i]]
+							if c1 ~= c2 then
+								if stk_len >= stk_cap then
+									local ncap = stk_cap * 2
+									if ncap > MAX_ITEMS then
+										euf.*.oom = 1
+										return false
+									end
+									local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * sizeof(ExplainPair))
+									if (np as u64) == 0 then
+										euf.*.oom = 1
+										return false
+									end
+									stk_ptr = np
+									stk_cap = ncap
+								end
+								stk = stk_ptr as *ExplainPair
+								stk[stk_len].a = c1
+								stk[stk_len].b = c2
+								stk_len = stk_len + 1
+							end
+							i = i + 1
+						end
+					else
+						return false
+					end
+				end
+				cur = par
+			end
+			side = side + 1
+		end
+	end
+
+	return true
+end
+
+end
