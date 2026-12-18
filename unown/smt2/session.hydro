@@ -1435,6 +1435,8 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 		arr[idx].non_bool_cnt = sess.*.non_bool_cnt
 		arr[idx].encoded_trail_len = sess.*.encoded_trail_len
 		arr[idx].non_uf_cnt = sess.*.non_uf_cnt
+		arr[idx].non_bv_cnt = sess.*.non_bv_cnt
+		arr[idx]._pad_sf = 0
 		sess.*.scopes_len = idx + 1
 		i = i + 1
 	end
@@ -1464,6 +1466,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		sess.*.named_len = fr.named_len
 		sess.*.non_bool_cnt = fr.non_bool_cnt
 		sess.*.non_uf_cnt = fr.non_uf_cnt
+		sess.*.non_bv_cnt = fr.non_bv_cnt
 
 		// Unwind term_to_lit entries created inside the popped scope (prevents stale deactivated Tseitin vars!)
 		local ttl = sess.*.term_to_lit as *u32

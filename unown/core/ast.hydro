@@ -622,13 +622,22 @@ function _sort_is_uf_ok(ctx: *const abi.AstContext, sid: u32): bool
 	return (k == abi.SORT_BOOL) or (k == abi.SORT_UNINTERP)
 end
 
+function _sort_is_bv_ok(ctx: *const abi.AstContext, sid: u32): bool
+	if sid >= ctx.*.sorts_len then
+		return false
+	end
+	local sorts = ctx.*.sorts as *const abi.SortNode
+	local k = sorts[sid].kind
+	return (k == abi.SORT_BOOL) or ((k == abi.SORT_BITVEC) and (sorts[sid].param0 >= 1))
+end
+
 function _compute_term_flags(ctx: *const abi.AstContext, kind: u32, sort: u32, aux: u32, args: *const u32, args_len: u32): u32
 	local flags: u32 = 0
-	// 1. Check TERM_PURE_BOOL
+	// 1. Check TERM_PURE_BOOL (implies BOTH TERM_PURE_UF and TERM_PURE_BV!)
 	if sort == ctx.*.bool_sort then
 		if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) or (kind == abi.EXPR_CONST) then
 			if args_len == 0 then
-				return abi.TERM_PURE_BOOL | abi.TERM_PURE_UF
+				return abi.TERM_PURE_BOOL | abi.TERM_PURE_UF | abi.TERM_PURE_BV
 			end
 			return 0
 		end
@@ -655,48 +664,88 @@ function _compute_term_flags(ctx: *const abi.AstContext, kind: u32, sort: u32, a
 				i = i + 1
 			end
 			if all_b then
-				flags = flags | abi.TERM_PURE_BOOL | abi.TERM_PURE_UF
-				return flags
+				return abi.TERM_PURE_BOOL | abi.TERM_PURE_UF | abi.TERM_PURE_BV
 			end
 		end
 	end
 
-	// 2. Check TERM_PURE_UF (Bool + Uninterpreted sorts, user-declared UF APPLY with aux == 0, non-Bool ITE/EQ/DISTINCT)
-	if not _sort_is_uf_ok(ctx, sort) then
-		return 0
-	end
-	if kind == abi.EXPR_CONST then
-		if args_len == 0 then
-			return abi.TERM_PURE_UF
-		end
-		return 0
-	end
-	local ok_uf = false
-	if kind == abi.EXPR_NOT then
-		ok_uf = (sort == ctx.*.bool_sort) and (args_len == 1)
-	elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
-		ok_uf = (sort == ctx.*.bool_sort) and (args_len >= 1)
-	elseif (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
-		ok_uf = (sort == ctx.*.bool_sort) and (args_len >= 2)
-	elseif kind == abi.EXPR_ITE then
-		ok_uf = (args_len == 3)
-	elseif kind == abi.EXPR_APPLY then
-		// aux == 0 denotes user-declared UF; aux ~= 0 denotes built-in theory ops (BV/Array/Arith)
-		ok_uf = (aux == 0) and (args_len >= 1)
-	end
-	if ok_uf then
-		local terms = ctx.*.terms as *const abi.TermNode
-		local i: u32 = 0
-		while i < args_len do
-			local cid = args[i]
-			if (cid >= ctx.*.terms_len) or ((terms[cid].flags & abi.TERM_PURE_UF) == 0) then
-				return 0
+	// 2. Check TERM_PURE_UF (Bool + Uninterpreted sorts, user-declared UF APPLY with aux == 0)
+	if _sort_is_uf_ok(ctx, sort) then
+		if kind == abi.EXPR_CONST then
+			if args_len == 0 then
+				flags = flags | abi.TERM_PURE_UF
 			end
-			i = i + 1
+		else
+			local ok_uf = false
+			if kind == abi.EXPR_NOT then
+				ok_uf = (sort == ctx.*.bool_sort) and (args_len == 1)
+			elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+				ok_uf = (sort == ctx.*.bool_sort) and (args_len >= 1)
+			elseif (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+				ok_uf = (sort == ctx.*.bool_sort) and (args_len >= 2)
+			elseif kind == abi.EXPR_ITE then
+				ok_uf = (args_len == 3)
+			elseif kind == abi.EXPR_APPLY then
+				ok_uf = (aux == 0) and (args_len >= 1)
+			end
+			if ok_uf then
+				local terms = ctx.*.terms as *const abi.TermNode
+				local all_uf = true
+				local i: u32 = 0
+				while i < args_len do
+					local cid = args[i]
+					if (cid >= ctx.*.terms_len) or ((terms[cid].flags & abi.TERM_PURE_UF) == 0) then
+						all_uf = false
+						break
+					end
+					i = i + 1
+				end
+				if all_uf then
+					flags = flags | abi.TERM_PURE_UF
+				end
+			end
 		end
-		return abi.TERM_PURE_UF
 	end
-	return 0
+
+	// 3. Check TERM_PURE_BV (Bool + BitVec sorts, EXPR_BV_LIT, BV_OP_MIN..BV_OP_MAX, BV EQ/DISTINCT/ITE)
+	if _sort_is_bv_ok(ctx, sort) then
+		if (kind == abi.EXPR_CONST) or (kind == abi.EXPR_BV_LIT) then
+			if args_len == 0 then
+				flags = flags | abi.TERM_PURE_BV
+			end
+		else
+			local ok_bv = false
+			if kind == abi.EXPR_NOT then
+				ok_bv = (sort == ctx.*.bool_sort) and (args_len == 1)
+			elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+				ok_bv = (sort == ctx.*.bool_sort) and (args_len >= 1)
+			elseif (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+				ok_bv = (sort == ctx.*.bool_sort) and (args_len >= 2)
+			elseif kind == abi.EXPR_ITE then
+				ok_bv = (args_len == 3)
+			elseif kind == abi.EXPR_APPLY then
+				ok_bv = (aux >= abi.BV_OP_MIN) and (aux <= abi.BV_OP_MAX) and (args_len >= 1)
+			end
+			if ok_bv then
+				local terms = ctx.*.terms as *const abi.TermNode
+				local all_bv = true
+				local i: u32 = 0
+				while i < args_len do
+					local cid = args[i]
+					if (cid >= ctx.*.terms_len) or ((terms[cid].flags & abi.TERM_PURE_BV) == 0) then
+						all_bv = false
+						break
+					end
+					i = i + 1
+				end
+				if all_bv then
+					flags = flags | abi.TERM_PURE_BV
+				end
+			end
+		end
+	end
+
+	return flags
 end
 
 function _term_intern(ctx: *abi.AstContext, node: *const abi.TermNode, args: *const u32): u32
@@ -706,7 +755,7 @@ function _term_intern(ctx: *abi.AstContext, node: *const abi.TermNode, args: *co
 	local alen = node.*.args_len
 	local h = hsh.combine(node.*.kind as u64, node.*.sort as u64)
 	h = hsh.combine(h, node.*.sym as u64)
-	h = hsh.combine(h, node.*.aux as u64)
+	h = hsh.combine(h, ((node.*.aux as u64) << 32) | (node.*.aux2 as u64))
 	h = hsh.u32_slice(args, alen, h)
 
 	if ctx.*.term_ht_cap > 0 then
@@ -722,7 +771,7 @@ function _term_intern(ctx: *abi.AstContext, node: *const abi.TermNode, args: *co
 			end
 			local id = ent - 1
 			local cand = terms[id]
-			if (cand.hash == h) and (cand.kind == node.*.kind) and (cand.sort == node.*.sort) and (cand.sym == node.*.sym) and (cand.aux == node.*.aux) and (cand.args_len == alen) then
+			if (cand.hash == h) and (cand.kind == node.*.kind) and (cand.sort == node.*.sort) and (cand.sym == node.*.sym) and (cand.aux == node.*.aux) and (cand.aux2 == node.*.aux2) and (cand.args_len == alen) then
 				local eq = true
 				local i: u32 = 0
 				while i < alen do
@@ -826,7 +875,7 @@ function _term_intern(ctx: *abi.AstContext, node: *const abi.TermNode, args: *co
 	terms[tid].args_len = alen
 	terms[tid].hash = h
 	terms[tid].flags = flags
-	terms[tid]._pad = 0
+	terms[tid].aux2 = node.*.aux2
 	ctx.*.terms_len = tid + 1
 
 	local ht = ctx.*.term_ht as *u32
@@ -849,7 +898,7 @@ export function mk_term(ctx: *abi.AstContext, kind: u32, sort: u32, sym: u32, ar
 	nd.args_len = args_len
 	nd.hash = 0
 	nd.flags = 0
-	nd._pad = 0
+	nd.aux2 = 0
 	return _term_intern(ctx, &nd, args)
 end
 
@@ -863,7 +912,7 @@ export function mk_term_aux(ctx: *abi.AstContext, kind: u32, sort: u32, sym: u32
 	nd.args_len = 0
 	nd.hash = 0
 	nd.flags = 0
-	nd._pad = 0
+	nd.aux2 = 0
 	return _term_intern(ctx, &nd, 0 as *const u32)
 end
 
@@ -926,7 +975,7 @@ export function mk_apply(ctx: *abi.AstContext, sym: u32, ret_sort: u32, args: *c
 	return mk_term(ctx, abi.EXPR_APPLY, ret_sort, sym, args, len)
 end
 
-// Built-in non-UF theory application (aux = 1 -> TERM_PURE_UF = 0 until its theory solver lands)
+// Built-in non-UF theory application (aux = 1 -> TERM_PURE_UF = 0, TERM_PURE_BV = 0)
 export function mk_theory_apply(ctx: *abi.AstContext, sym: u32, ret_sort: u32, args: *const u32, len: u32): u32
 	local nd: abi.TermNode
 	nd.kind = abi.EXPR_APPLY
@@ -937,7 +986,22 @@ export function mk_theory_apply(ctx: *abi.AstContext, sym: u32, ret_sort: u32, a
 	nd.args_len = len
 	nd.hash = 0
 	nd.flags = 0
-	nd._pad = 0
+	nd.aux2 = 0
+	return _term_intern(ctx, &nd, args)
+end
+
+// First-class BitVector theory application (aux = BV_OP_*, aux2 = indexed param e.g. extract lo / extend i)
+export function mk_bv_apply(ctx: *abi.AstContext, bv_op: u32, ret_sort: u32, args: *const u32, len: u32, idx_param: u32): u32
+	local nd: abi.TermNode
+	nd.kind = abi.EXPR_APPLY
+	nd.sort = ret_sort
+	nd.sym = abi.ID_NONE
+	nd.aux = bv_op
+	nd.args_off = 0
+	nd.args_len = len
+	nd.hash = 0
+	nd.flags = 0
+	nd.aux2 = idx_param
 	return _term_intern(ctx, &nd, args)
 end
 
@@ -947,6 +1011,17 @@ export function sort_of(ctx: *const abi.AstContext, tid: u32): u32
 	end
 	local terms = ctx.*.terms as *const abi.TermNode
 	return terms[tid].sort
+end
+
+export function sort_bv_width(ctx: *const abi.AstContext, sid: u32): u32
+	if sid >= ctx.*.sorts_len then
+		return 0
+	end
+	local sorts = ctx.*.sorts as *const abi.SortNode
+	if sorts[sid].kind ~= abi.SORT_BITVEC then
+		return 0
+	end
+	return sorts[sid].param0
 end
 
 export function term_kind(ctx: *const abi.AstContext, tid: u32): u32
@@ -971,6 +1046,14 @@ export function term_is_pure_uf(ctx: *const abi.AstContext, tid: u32): bool
 	end
 	local terms = ctx.*.terms as *const abi.TermNode
 	return (terms[tid].flags & abi.TERM_PURE_UF) ~= 0
+end
+
+export function term_is_pure_bv(ctx: *const abi.AstContext, tid: u32): bool
+	if tid >= ctx.*.terms_len then
+		return false
+	end
+	local terms = ctx.*.terms as *const abi.TermNode
+	return (terms[tid].flags & abi.TERM_PURE_BV) ~= 0
 end
 
 // Iterative memoized DAG substitution of EXPR_PARAM(i) -> param_vals[i].

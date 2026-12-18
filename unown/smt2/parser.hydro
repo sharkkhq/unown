@@ -59,6 +59,7 @@ const ERR_MODEL: u32 = 10
 const OP_AS: u32 = 11
 const THY_REAL_DIV: u32 = 11
 const ERR_SCOPE: u32 = 11
+const THY_BV_BIN_ASSOC: u32 = 12
 const OP_INDEXED: u32 = 12
 const ERR_FUN_ARGS: u32 = 12
 const ERR_ALREADY_DECLARED: u32 = 13
@@ -728,7 +729,7 @@ end
 // Theory / Indexed Operator Classification
 // ============================================================================
 
-function _theory_kind(p: *const PState, off: usize, len: usize): u32
+function _theory_kind(p: *const PState, off: usize, len: usize): (u32, u32)
 	local s_pred1 = "bvult"
 	local s_pred2 = "bvule"
 	local s_pred3 = "bvugt"
@@ -742,41 +743,41 @@ function _theory_kind(p: *const PState, off: usize, len: usize): u32
 	local s_gt = ">"
 	local s_ge = ">="
 	if _tok_eq_cstr(p, off, len, &s_pred1[0]) then
-		return THY_BV_PRED
+		return THY_BV_PRED, abi.BV_OP_ULT
 	elseif _tok_eq_cstr(p, off, len, &s_pred2[0]) then
-		return THY_BV_PRED
+		return THY_BV_PRED, abi.BV_OP_ULE
 	elseif _tok_eq_cstr(p, off, len, &s_pred3[0]) then
-		return THY_BV_PRED
+		return THY_BV_PRED, abi.BV_OP_UGT
 	elseif _tok_eq_cstr(p, off, len, &s_pred4[0]) then
-		return THY_BV_PRED
+		return THY_BV_PRED, abi.BV_OP_UGE
 	elseif _tok_eq_cstr(p, off, len, &s_pred5[0]) then
-		return THY_BV_PRED
+		return THY_BV_PRED, abi.BV_OP_SLT
 	elseif _tok_eq_cstr(p, off, len, &s_pred6[0]) then
-		return THY_BV_PRED
+		return THY_BV_PRED, abi.BV_OP_SLE
 	elseif _tok_eq_cstr(p, off, len, &s_pred7[0]) then
-		return THY_BV_PRED
+		return THY_BV_PRED, abi.BV_OP_SGT
 	elseif _tok_eq_cstr(p, off, len, &s_pred8[0]) then
-		return THY_BV_PRED
+		return THY_BV_PRED, abi.BV_OP_SGE
 	elseif _tok_eq_cstr(p, off, len, &s_lt[0]) then
-		return THY_ARITH_PRED
+		return THY_ARITH_PRED, 0
 	elseif _tok_eq_cstr(p, off, len, &s_le[0]) then
-		return THY_ARITH_PRED
+		return THY_ARITH_PRED, 0
 	elseif _tok_eq_cstr(p, off, len, &s_gt[0]) then
-		return THY_ARITH_PRED
+		return THY_ARITH_PRED, 0
 	elseif _tok_eq_cstr(p, off, len, &s_ge[0]) then
-		return THY_ARITH_PRED
+		return THY_ARITH_PRED, 0
 	end
 	local s_select = "select"
 	if _tok_eq_cstr(p, off, len, &s_select[0]) then
-		return THY_SELECT
+		return THY_SELECT, 0
 	end
 	local s_concat = "concat"
 	if _tok_eq_cstr(p, off, len, &s_concat[0]) then
-		return THY_CONCAT
+		return THY_CONCAT, abi.BV_OP_CONCAT
 	end
 	local s_bvcomp = "bvcomp"
 	if _tok_eq_cstr(p, off, len, &s_bvcomp[0]) then
-		return THY_BVCOMP
+		return THY_BVCOMP, abi.BV_OP_COMP
 	end
 	local s_store = "store"
 	local s_bv1 = "bvnot"
@@ -795,6 +796,9 @@ function _theory_kind(p: *const PState, off: usize, len: usize): u32
 	local s_bv14 = "bvshl"
 	local s_bv15 = "bvlshr"
 	local s_bv16 = "bvashr"
+	local s_bv17 = "bvnand"
+	local s_bv18 = "bvnor"
+	local s_bv19 = "bvxnor"
 	local s_add = "+"
 	local s_sub = "-"
 	local s_mul = "*"
@@ -802,56 +806,62 @@ function _theory_kind(p: *const PState, off: usize, len: usize): u32
 	local s_idiv = "div"
 	local s_imod = "mod"
 	if _tok_eq_cstr(p, off, len, &s_store[0]) then
-		return THY_STORE
+		return THY_STORE, 0
 	elseif _tok_eq_cstr(p, off, len, &s_bv1[0]) then
-		return THY_BV_UNARY
+		return THY_BV_UNARY, abi.BV_OP_NOT
 	elseif _tok_eq_cstr(p, off, len, &s_bv2[0]) then
-		return THY_BV_UNARY
+		return THY_BV_UNARY, abi.BV_OP_NEG
 	elseif _tok_eq_cstr(p, off, len, &s_bv3[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN_ASSOC, abi.BV_OP_ADD
 	elseif _tok_eq_cstr(p, off, len, &s_bv4[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_SUB
 	elseif _tok_eq_cstr(p, off, len, &s_bv5[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN_ASSOC, abi.BV_OP_MUL
 	elseif _tok_eq_cstr(p, off, len, &s_bv6[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_UDIV
 	elseif _tok_eq_cstr(p, off, len, &s_bv7[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_UREM
 	elseif _tok_eq_cstr(p, off, len, &s_bv8[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_SDIV
 	elseif _tok_eq_cstr(p, off, len, &s_bv9[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_SREM
 	elseif _tok_eq_cstr(p, off, len, &s_bv10[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_SMOD
 	elseif _tok_eq_cstr(p, off, len, &s_bv11[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN_ASSOC, abi.BV_OP_AND
 	elseif _tok_eq_cstr(p, off, len, &s_bv12[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN_ASSOC, abi.BV_OP_OR
 	elseif _tok_eq_cstr(p, off, len, &s_bv13[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN_ASSOC, abi.BV_OP_XOR
 	elseif _tok_eq_cstr(p, off, len, &s_bv14[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_SHL
 	elseif _tok_eq_cstr(p, off, len, &s_bv15[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_LSHR
 	elseif _tok_eq_cstr(p, off, len, &s_bv16[0]) then
-		return THY_BV_BIN
+		return THY_BV_BIN, abi.BV_OP_ASHR
+	elseif _tok_eq_cstr(p, off, len, &s_bv17[0]) then
+		return THY_BV_BIN, abi.BV_OP_NAND
+	elseif _tok_eq_cstr(p, off, len, &s_bv18[0]) then
+		return THY_BV_BIN, abi.BV_OP_NOR
+	elseif _tok_eq_cstr(p, off, len, &s_bv19[0]) then
+		return THY_BV_BIN, abi.BV_OP_XNOR
 	elseif _tok_eq_cstr(p, off, len, &s_add[0]) then
-		return THY_ARITH_OP
+		return THY_ARITH_OP, 0
 	elseif _tok_eq_cstr(p, off, len, &s_sub[0]) then
-		return THY_ARITH_OP
+		return THY_ARITH_OP, 0
 	elseif _tok_eq_cstr(p, off, len, &s_mul[0]) then
-		return THY_ARITH_OP
+		return THY_ARITH_OP, 0
 	elseif _tok_eq_cstr(p, off, len, &s_div[0]) then
-		return THY_REAL_DIV
+		return THY_REAL_DIV, 0
 	elseif _tok_eq_cstr(p, off, len, &s_idiv[0]) then
-		return THY_INT_OP
+		return THY_INT_OP, 0
 	elseif _tok_eq_cstr(p, off, len, &s_imod[0]) then
-		return THY_INT_OP
+		return THY_INT_OP, 0
 	end
-	return 0
+	return 0, 0
 end
 
-function _indexed_kind(p: *const PState, off: usize, len: usize): u32
+function _indexed_kind(p: *const PState, off: usize, len: usize): (u32, u32)
 	local s_extract = "extract"
 	local s_zext = "zero_extend"
 	local s_sext = "sign_extend"
@@ -859,19 +869,19 @@ function _indexed_kind(p: *const PState, off: usize, len: usize): u32
 	local s_rotl = "rotate_left"
 	local s_rotr = "rotate_right"
 	if _tok_eq_cstr(p, off, len, &s_extract[0]) then
-		return QIDX_EXTRACT
+		return QIDX_EXTRACT, abi.BV_OP_EXTRACT
 	elseif _tok_eq_cstr(p, off, len, &s_zext[0]) then
-		return QIDX_ZEXT
+		return QIDX_ZEXT, abi.BV_OP_ZEXT
 	elseif _tok_eq_cstr(p, off, len, &s_sext[0]) then
-		return QIDX_SEXT
+		return QIDX_SEXT, abi.BV_OP_SEXT
 	elseif _tok_eq_cstr(p, off, len, &s_repeat[0]) then
-		return QIDX_REPEAT
+		return QIDX_REPEAT, abi.BV_OP_REPEAT
 	elseif _tok_eq_cstr(p, off, len, &s_rotl[0]) then
-		return QIDX_ROT
+		return QIDX_ROT, abi.BV_OP_ROTL
 	elseif _tok_eq_cstr(p, off, len, &s_rotr[0]) then
-		return QIDX_ROT
+		return QIDX_ROT, abi.BV_OP_ROTR
 	end
-	return 0
+	return 0, 0
 end
 
 function _is_bv_const_name(p: *const PState, off: usize, len: usize): bool
@@ -1213,7 +1223,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_bv_apply(actx, abi.BV_OP_EXTRACT, bvs, args_ptr, n, f3)
 						elseif (f1 == QIDX_ZEXT) or (f1 == QIDX_SEXT) then
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -1233,7 +1243,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_bv_apply(actx, f4, bvs, args_ptr, n, f2)
 						elseif f1 == QIDX_REPEAT then
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -1257,7 +1267,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_bv_apply(actx, abi.BV_OP_REPEAT, bvs, args_ptr, n, f2)
 						else
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -1267,7 +1277,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, ast.sort_of(actx, vals[start]), args_ptr, n)
+							res = ast.mk_bv_apply(actx, f4, ast.sort_of(actx, vals[start]), args_ptr, n, f2)
 						end
 					elseif op == OP_THEORY then
 						if n < 1 then
@@ -1285,7 +1295,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, bs, args_ptr, n)
+							res = ast.mk_bv_apply(actx, f2, bs, args_ptr, n, 0)
 						elseif f1 == THY_ARITH_PRED then
 							if n < 2 then
 								_err(p, ERR_ARITY)
@@ -1322,26 +1332,45 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							end
 							res = ast.mk_theory_apply(actx, f0, arr_s, args_ptr, n)
 						elseif f1 == THY_CONCAT then
-							if n ~= 2 then
+							if n < 2 then
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
 							end
-							local w0 = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
-							local w1 = _sort_bv_width(actx, ast.sort_of(actx, vals[start + 1]))
-							if (w0 == 0) or (w1 == 0) then
+							local acc = vals[start]
+							local w_acc = _sort_bv_width(actx, ast.sort_of(actx, acc))
+							if w_acc == 0 then
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							local nw = (w0 as u64) + (w1 as u64)
-							if nw > MAX_WIDTH then
-								_err(p, ERR_SYNTAX)
-								return abi.ID_NONE
+							local ci: u32 = 1
+							while ci < n do
+								local rhs = vals[start + ci]
+								local w_r = _sort_bv_width(actx, ast.sort_of(actx, rhs))
+								if w_r == 0 then
+									_err(p, ERR_SORT_MISMATCH)
+									return abi.ID_NONE
+								end
+								local nw = (w_acc as u64) + (w_r as u64)
+								if nw > MAX_WIDTH then
+									_err(p, ERR_SYNTAX)
+									return abi.ID_NONE
+								end
+								local bvs = _mk_bv_sort(p, nw as u32)
+								if bvs == abi.ID_NONE then
+									return abi.ID_NONE
+								end
+								local pair: [2]u32
+								pair[0] = acc
+								pair[1] = rhs
+								acc = ast.mk_bv_apply(actx, abi.BV_OP_CONCAT, bvs, &pair[0], 2, 0)
+								if acc == abi.ID_NONE then
+									_err(p, ERR_INTERNAL)
+									return abi.ID_NONE
+								end
+								w_acc = nw as u32
+								ci = ci + 1
 							end
-							local bvs = _mk_bv_sort(p, nw as u32)
-							if bvs == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
+							res = acc
 						elseif f1 == THY_BVCOMP then
 							if n ~= 2 then
 								_err(p, ERR_ARITY)
@@ -1357,7 +1386,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_bv_apply(actx, abi.BV_OP_COMP, bvs, args_ptr, n, 0)
 						elseif f1 == THY_BV_UNARY then
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -1368,8 +1397,19 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
+							res = ast.mk_bv_apply(actx, f2, s0, args_ptr, n, 0)
 						elseif f1 == THY_BV_BIN then
+							if n ~= 2 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local s0 = ast.sort_of(actx, vals[start])
+							if (_sort_bv_width(actx, s0) == 0) or (ast.sort_of(actx, vals[start + 1]) ~= s0) then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							res = ast.mk_bv_apply(actx, f2, s0, args_ptr, 2, 0)
+						elseif f1 == THY_BV_BIN_ASSOC then
 							if n < 2 then
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
@@ -1379,7 +1419,20 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
+							local acc = vals[start]
+							local bi: u32 = 1
+							while bi < n do
+								local pair: [2]u32
+								pair[0] = acc
+								pair[1] = vals[start + bi]
+								acc = ast.mk_bv_apply(actx, f2, s0, &pair[0], 2, 0)
+								if acc == abi.ID_NONE then
+									_err(p, ERR_INTERNAL)
+									return abi.ID_NONE
+								end
+								bi = bi + 1
+							end
+							res = acc
 						elseif f1 == THY_ARITH_OP then
 							local s0 = ast.sort_of(actx, vals[start])
 							local k0 = _sort_kind_of(actx, s0)
@@ -1858,11 +1911,12 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							f4 = fd.*.params_off
 							f5 = fd.*.arity
 						else
-							local th = _theory_kind(p, hoff, hlen)
+							local th, tbv = _theory_kind(p, hoff, hlen)
 							if th ~= 0 then
 								op = OP_THEORY
 								f0 = hsym
 								f1 = th
+								f2 = tbv
 							else
 								_err(p, ERR_UNKNOWN_SYMBOL)
 								return abi.ID_NONE
@@ -1955,7 +2009,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					end
 					local ooff = opt.offset as usize
 					local olen = opt.length as usize
-					local qidx = _indexed_kind(p, ooff, olen)
+					local qidx, qbv = _indexed_kind(p, ooff, olen)
 					if qidx == 0 then
 						_err(p, ERR_UNKNOWN_SYMBOL)
 						return abi.ID_NONE
@@ -2026,7 +2080,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					frames[idx].f1 = qidx
 					frames[idx].f2 = idx0 as u32
 					frames[idx].f3 = idx1 as u32
-					frames[idx].f4 = 0
+					frames[idx].f4 = qbv
 					frames[idx].f5 = 0
 					frames[idx].arg_start = vals_len
 					frames[idx].arg_count = 0

@@ -349,6 +349,7 @@ assert SatSolver.SIZE == 464
 ID_NONE        = 0xffffffff
 TERM_PURE_BOOL = 1
 TERM_PURE_UF   = 2
+TERM_PURE_BV   = 4
 
 // Interned symbol span in AstContext.str_bytes (16 bytes)
 struct SymSpan, layout=c
@@ -380,7 +381,7 @@ struct TermNode, layout=c
 	args_len: u32
 	hash:     u64
 	flags:    u32
-	_pad:     u32
+	aux2:     u32
 end
 assert TermNode.SIZE == 40
 
@@ -470,7 +471,7 @@ struct NamedAssert, layout=c
 end
 assert NamedAssert.SIZE == 16
 
-// Incremental push/pop scope watermark (32 bytes)
+// Incremental push/pop scope watermark (40 bytes)
 struct ScopeFrame, layout=c
 	sort_decls_len:      u32
 	fun_decls_len:       u32
@@ -480,8 +481,10 @@ struct ScopeFrame, layout=c
 	non_bool_cnt:        u32
 	encoded_trail_len:   u32
 	non_uf_cnt:          u32
+	non_bv_cnt:          u32
+	_pad_sf:             u32
 end
-assert ScopeFrame.SIZE == 32
+assert ScopeFrame.SIZE == 40
 
 // Freestanding incremental SMT-LIB 2.6 session (264 bytes)
 struct SmtSession, layout=c
@@ -519,7 +522,7 @@ struct SmtSession, layout=c
 	scopes_cap:          u32
 	term_to_lit:         u64
 	term_to_lit_cap:     u32
-	_pad_ttl:            u32
+	non_bv_cnt:          u32
 	encoded_trail:       u64
 	encoded_trail_len:   u32
 	encoded_trail_cap:   u32
@@ -531,7 +534,7 @@ struct SmtSession, layout=c
 	drat_log:            u64
 	drat_proof:          u64
 	bus:                 u64
-	_pad_bus:            u64
+	bv:                  u64
 end
 assert SmtSession.SIZE == 264
 
@@ -722,3 +725,86 @@ struct TheoryBus, layout=c
 	lowered_scopes:    u64
 end
 assert TheoryBus.SIZE == 208
+
+// ============================================================================
+// M4: Arbitrary-Width BitVectors (QF_BV) Opcodes, Bit-Blaster & Model View
+// ============================================================================
+
+BV_OP_MIN     = 100
+BV_OP_NOT     = 100 // advise:ignore enum-opportunity
+BV_OP_NEG     = 101
+BV_OP_AND     = 102
+BV_OP_OR      = 103
+BV_OP_XOR     = 104
+BV_OP_NAND    = 105
+BV_OP_NOR     = 106
+BV_OP_XNOR    = 107
+BV_OP_ADD     = 108
+BV_OP_SUB     = 109
+BV_OP_MUL     = 110
+BV_OP_UDIV    = 111
+BV_OP_UREM    = 112
+BV_OP_SDIV    = 113
+BV_OP_SREM    = 114
+BV_OP_SMOD    = 115
+BV_OP_SHL     = 116
+BV_OP_LSHR    = 117
+BV_OP_ASHR    = 118
+BV_OP_CONCAT  = 119
+BV_OP_COMP    = 120
+BV_OP_ULT     = 121
+BV_OP_ULE     = 122
+BV_OP_UGT     = 123
+BV_OP_UGE     = 124
+BV_OP_SLT     = 125
+BV_OP_SLE     = 126
+BV_OP_SGT     = 127
+BV_OP_SGE     = 128
+BV_OP_EXTRACT = 129
+BV_OP_ZEXT    = 130
+BV_OP_SEXT    = 131
+BV_OP_REPEAT  = 132
+BV_OP_ROTL    = 133
+BV_OP_ROTR    = 134
+BV_OP_MAX     = 134
+
+// Bit-blaster incremental scope watermark (8 bytes)
+struct BvScope, layout=c
+	trail_len: u32
+	pool_len:  u32
+end
+assert BvScope.SIZE == 8
+
+// Arbitrary-width BitVector bit-blaster state (96 bytes, zero global state)
+struct BvState, layout=c
+	alloc:         u64
+	ast:           u64
+	sat:           u64
+	drat_log:      u64
+	term_bits_off: u64
+	term_bits_cap: u32
+	oom:           u32
+	bits_pool:     u64
+	bits_pool_len: u32
+	bits_pool_cap: u32
+	trail:         u64
+	trail_len:     u32
+	trail_cap:     u32
+	scopes:        u64
+	scopes_len:    u32
+	scopes_cap:    u32
+end
+assert BvState.SIZE == 96
+
+// Read-only candidate QF_BV model view for independent AST model_check (48 bytes)
+struct BvModelView, layout=c
+	term_to_lit:   u64
+	term_bits_off: u64
+	bits_pool:     u64
+	sat_vals:      u64
+	lit_map_len:   u32
+	bv_map_len:    u32
+	bits_pool_len: u32
+	num_sat_vars:  u32
+end
+assert BvModelView.SIZE == 48
