@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """VAPOR Differential SMT & SAT Oracle for Unown.
 
-Compares Unown against Z3 (and optionally Bitwuzla/cvc5) on SMT-LIB 2.6 formulas
-and DIMACS CNF SAT benchmarks (with DRAT proof checking + independent model verification).
-Any sat vs unsat disagreement is a CRITICAL SOUNDNESS BUG (exit code 1).
+Compares Unown against Z3 (and optionally Bitwuzla/cvc5) on:
+  - smt2: SMT-LIB 2.6 corpus formulas
+  - sat:  DIMACS CNF SAT benchmarks (with DRAT proof checking + independent model check)
+  - bool: Randomized incremental SMT-LIB 2.6 QF_BOOL scripts (let/define-fun/define-sort/
+          push/pop/check-sat-assuming/get-model/get-value/get-unsat-core) vs Z3
+
+Any sat vs unsat disagreement, invalid model, or invalid unsat core is a CRITICAL
+SOUNDNESS BUG (exit code 1).
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -88,6 +94,27 @@ def run_smt_solver(cmd: List[str], smt: str, timeout_s: float) -> Tuple[str, flo
         return f"error({p.stdout.strip()[:80]!r})", dt, p.returncode
     except subprocess.TimeoutExpired:
         return "timeout", (time.monotonic() - t0) * 1000.0, -1
+
+
+def run_smt_script(cmd: List[str], smt: str, timeout_s: float) -> Tuple[List[str], str, float, int]:
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run(
+            cmd,
+            input=smt,
+            text=True,
+            capture_output=True,
+            timeout=timeout_s,
+        )
+        dt = (time.monotonic() - t0) * 1000.0
+        statuses: List[str] = []
+        for line in p.stdout.splitlines():
+            tok = line.strip()
+            if tok in ("sat", "unsat", "unknown"):
+                statuses.append(tok)
+        return statuses, p.stdout, dt, p.returncode
+    except subprocess.TimeoutExpired:
+        return ["timeout"], "", (time.monotonic() - t0) * 1000.0, -1
 
 
 def run_dimacs_solver(
@@ -174,7 +201,6 @@ def gen_mixed_ksat(rng: random.Random, n: int, m: int) -> Tuple[int, List[List[i
         else:
             k = rng.randint(5, min(8, n))
         k = min(k, n)
-        # Occasionally emit duplicate literals or tautologies to stress normalization
         if rng.random() < 0.05:
             vs = [rng.randint(1, n) for _ in range(k)]
         else:
@@ -199,17 +225,14 @@ def gen_pigeonhole(pigeons: int, holes: int) -> Tuple[int, List[List[int]]]:
 
 
 def gen_tseitin_xor(rng: random.Random, num_nodes: int, unsat: bool) -> Tuple[int, List[List[int]]]:
-    # Build random connected graph with degree <= 4 so XOR clauses stay <= 8 clauses/node
     adj: List[List[int]] = [[] for _ in range(num_nodes)]
     edge_id = 0
-    # Spanning tree first
     for u in range(1, num_nodes):
         p = rng.randrange(0, u)
         if len(adj[p]) < 4 and len(adj[u]) < 4:
             edge_id += 1
             adj[u].append(edge_id)
             adj[p].append(edge_id)
-    # Extra random edges
     for _ in range(num_nodes * 2):
         u = rng.randrange(0, num_nodes)
         v = rng.randrange(0, num_nodes)
@@ -232,11 +255,9 @@ def gen_tseitin_xor(rng: random.Random, num_nodes: int, unsat: bool) -> Tuple[in
         es = adj[u]
         d = len(es)
         rhs = charges[u]
-        # Sum(es) == rhs (mod 2): forbid all assignments with parity != rhs
         for mask in range(1 << d):
             par = bin(mask).count("1") & 1
             if par != rhs:
-                # Forbid this assignment: if bit i == 1, put -e_i; else +e_i
                 cl = [-es[i] if ((mask >> i) & 1) else es[i] for i in range(d)]
                 clauses.append(cl)
     return edge_id, clauses
@@ -266,7 +287,6 @@ def build_sat_corpus(count: int, seed: int) -> List[Tuple[str, int, List[List[in
     rng = random.Random(seed)
     cases: List[Tuple[str, int, List[List[int]], str]] = []
 
-    # 1. Fixed adversarial edge cases
     edge_specs: List[Tuple[str, int, List[List[int]], Optional[str]]] = [
         ("edge_empty_formula", 0, [], "p cnf 0 0\n"),
         ("edge_empty_clause", 0, [[]], "p cnf 0 1\n0\n"),
@@ -289,32 +309,27 @@ def build_sat_corpus(count: int, seed: int) -> List[Tuple[str, int, List[List[in
         cnf = raw if raw is not None else clauses_to_dimacs(nv, cls)
         cases.append((name, nv, cls, cnf))
 
-    # 2. Randomized fuzz families up to `count`
     idx = 0
     while len(cases) < count:
         idx += 1
         kind = idx % 10
         if kind in (0, 1, 2, 3, 4):
-            # 50% random 3-SAT right around the phase transition (4.26x)
             n = rng.randint(8, 45)
             ratio = rng.uniform(3.8, 4.7)
             m = max(1, int(round(n * ratio)))
             nv, cls = gen_random_ksat(rng, n, m, 3)
             name = f"rand3sat_{idx}_n{n}_m{m}"
         elif kind in (5, 6):
-            # 20% mixed k-SAT (1..8 literals, duplicates & tautologies)
             n = rng.randint(6, 40)
             m = rng.randint(n, n * 6)
             nv, cls = gen_mixed_ksat(rng, n, m)
             name = f"mixedksat_{idx}_n{n}_m{m}"
         elif kind in (7, 8):
-            # 20% Tseitin XOR parity circuits (50% SAT, 50% UNSAT)
             nodes = rng.randint(5, 16)
             unsat = (idx % 2) == 0
             nv, cls = gen_tseitin_xor(rng, nodes, unsat)
             name = f"tseitin_{idx}_v{nodes}_{'unsat' if unsat else 'sat'}"
         else:
-            # 10% Graph coloring (2..4 colors)
             nodes = rng.randint(5, 14)
             colors = rng.randint(2, 4)
             prob = rng.uniform(0.35, 0.85)
@@ -325,13 +340,252 @@ def build_sat_corpus(count: int, seed: int) -> List[Tuple[str, int, List[List[in
     return cases[:count]
 
 
-def save_regression(name: str, cnf: str, ext: str = ".cnf") -> str:
+# ============================================================================
+# M2: Randomized SMT-LIB 2.6 QF_BOOL Differential Generator
+# ============================================================================
+
+def gen_bool_expr(
+    rng: random.Random,
+    vars_list: List[str],
+    fns: List[Tuple[str, int]],
+    depth: int,
+) -> str:
+    if depth <= 0 or rng.random() < 0.28:
+        r = rng.random()
+        if r < 0.08:
+            return "true"
+        if r < 0.16:
+            return "false"
+        return rng.choice(vars_list)
+
+    op = rng.choice(["not", "and", "or", "xor", "=>", "=", "distinct", "ite", "let", "fn"])
+    if op == "fn" and not fns:
+        op = "and"
+
+    if op == "not":
+        return f"(not {gen_bool_expr(rng, vars_list, fns, depth - 1)})"
+    if op in ("and", "or"):
+        k = rng.randint(2, 4)
+        args = [gen_bool_expr(rng, vars_list, fns, depth - 1) for _ in range(k)]
+        return f"({op} {' '.join(args)})"
+    if op == "xor":
+        k = rng.randint(2, 3)
+        args = [gen_bool_expr(rng, vars_list, fns, depth - 1) for _ in range(k)]
+        return f"(xor {' '.join(args)})"
+    if op == "=>":
+        k = rng.randint(2, 4)
+        args = [gen_bool_expr(rng, vars_list, fns, depth - 1) for _ in range(k)]
+        return f"(=> {' '.join(args)})"
+    if op == "=":
+        k = rng.randint(2, 4)
+        args = [gen_bool_expr(rng, vars_list, fns, depth - 1) for _ in range(k)]
+        return f"(= {' '.join(args)})"
+    if op == "distinct":
+        k = 2 if rng.random() < 0.8 else 3
+        args = [gen_bool_expr(rng, vars_list, fns, depth - 1) for _ in range(k)]
+        return f"(distinct {' '.join(args)})"
+    if op == "ite":
+        c = gen_bool_expr(rng, vars_list, fns, depth - 1)
+        t = gen_bool_expr(rng, vars_list, fns, depth - 1)
+        e = gen_bool_expr(rng, vars_list, fns, depth - 1)
+        return f"(ite {c} {t} {e})"
+    if op == "let":
+        # Test parallel let + shadowing of existing vars!
+        k = rng.randint(1, 2)
+        names = rng.sample([f"l_{depth}_{i}" for i in range(3)] + vars_list[:2], k)
+        binds = " ".join(
+            f"({nm} {gen_bool_expr(rng, vars_list, fns, depth - 1)})" for nm in names
+        )
+        inner_vars = vars_list + names
+        body = gen_bool_expr(rng, inner_vars, fns, depth - 1)
+        return f"(let ({binds}) {body})"
+    # define-fun call
+    fn_name, arity = rng.choice(fns)
+    if arity == 0:
+        return fn_name
+    args = [gen_bool_expr(rng, vars_list, fns, depth - 1) for _ in range(arity)]
+    return f"({fn_name} {' '.join(args)})"
+
+
+def gen_bool_script(rng: random.Random, idx: int) -> Tuple[str, str, bool]:
+    """Generate a randomized incremental SMT-LIB 2.6 QF_BOOL script.
+    Returns (name, script, check_model_single)."""
+    nvars = rng.randint(3, 10)
+    vars_list = [f"p{i}" for i in range(nvars)]
+    if idx % 5 == 0:
+        vars_list[0] = "|quoted p 0|"
+
+    lines = ["(set-logic QF_BOOL)"]
+    if idx % 4 == 0:
+        lines.append("(define-sort B () Bool)")
+        bsort = "B"
+    else:
+        bsort = "Bool"
+
+    for v in vars_list:
+        lines.append(f"(declare-const {v} {bsort})")
+
+    fns: List[Tuple[str, int]] = []
+    if rng.random() < 0.6:
+        # 1-2 define-funs (0-ary and 2-ary)
+        b0 = gen_bool_expr(rng, vars_list, [], 2)
+        lines.append(f"(define-fun f0 () {bsort} {b0})")
+        fns.append(("f0", 0))
+        b2 = gen_bool_expr(rng, ["a", "b"], fns, 2)
+        lines.append(f"(define-fun f2 ((a {bsort}) (b {bsort})) {bsort} {b2})")
+        fns.append(("f2", 2))
+
+    mode = idx % 4
+    if mode == 0:
+        # Single-shot with get-model verification
+        nassert = rng.randint(2, 7)
+        for _ in range(nassert):
+            lines.append(f"(assert {gen_bool_expr(rng, vars_list, fns, 3)})")
+        lines.append("(check-sat)")
+        return f"bool_single_{idx}", "\n".join(lines) + "\n", True
+
+    if mode == 1:
+        # Incremental push/pop + check-sat-assuming
+        for _ in range(rng.randint(1, 3)):
+            lines.append(f"(assert {gen_bool_expr(rng, vars_list, fns, 3)})")
+        lines.append("(check-sat)")
+        lines.append("(push 1)")
+        for _ in range(rng.randint(1, 3)):
+            lines.append(f"(assert {gen_bool_expr(rng, vars_list, fns, 3)})")
+        lines.append("(check-sat)")
+        lines.append("(push 1)")
+        lines.append(f"(assert {gen_bool_expr(rng, vars_list, fns, 2)})")
+        lines.append("(check-sat)")
+        lines.append("(pop 1)")
+        a1 = gen_bool_expr(rng, vars_list, fns, 1)
+        a2 = gen_bool_expr(rng, vars_list, fns, 1)
+        lines.append(f"(check-sat-assuming ({a1} {a2}))")
+        lines.append("(pop 1)")
+        lines.append("(check-sat)")
+        return f"bool_inc_{idx}", "\n".join(lines) + "\n", False
+
+    if mode == 2:
+        # Named assertions + push/pop + reset-assertions
+        lines.append("(set-option :produce-unsat-cores true)")
+        for j in range(rng.randint(2, 6)):
+            e = gen_bool_expr(rng, vars_list, fns, 3)
+            lines.append(f"(assert (! {e} :named a_{j}))")
+        lines.append("(check-sat)")
+        lines.append("(reset-assertions)")
+        for j in range(rng.randint(2, 5)):
+            lines.append(f"(assert {gen_bool_expr(rng, vars_list, fns, 3)})")
+        lines.append("(check-sat)")
+        return f"bool_named_reset_{idx}", "\n".join(lines) + "\n", False
+
+    # Mode 3: Deep let/ite/=>/distinct/xor stress
+    for _ in range(rng.randint(2, 6)):
+        lines.append(f"(assert {gen_bool_expr(rng, vars_list, fns, 4)})")
+    lines.append("(check-sat)")
+    return f"bool_deep_{idx}", "\n".join(lines) + "\n", True
+
+
+def save_regression(name: str, text: str, ext: str = ".cnf") -> str:
     reg_dir = os.path.join("tests", "regressions")
     os.makedirs(reg_dir, exist_ok=True)
     path = os.path.join(reg_dir, f"{name}{ext}")
     with open(path, "w", encoding="utf-8") as f:
-        f.write(cnf)
+        f.write(text)
     return path
+
+
+def verify_smt_model_with_z3(z3_path: str, script: str, unown_model_out: str, timeout_s: float) -> bool:
+    """Extract (define-fun v () Bool true/false) from Unown's get-model and check with Z3."""
+    assigns = re.findall(
+        r"\(define-fun\s+(\|[^|]*\||[^\s()]+)\s+\(\)\s+Bool\s+(true|false)\)",
+        unown_model_out,
+    )
+    extra = [f"(assert (= {sym} {val}))" for sym, val in assigns]
+    # Insert model assertions right before (check-sat)
+    check_script = script.replace("(check-sat)", "\n".join(extra) + "\n(check-sat)")
+    z_res, _, _ = run_smt_solver([z3_path, "-smt2", "-in"], check_script, timeout_s)
+    return z_res == "sat"
+
+
+def run_bool_mode(args: argparse.Namespace, z3_path: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_bool_script(rng, i) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    sat_cnt = 0
+    unsat_cnt = 0
+    soundness_bugs = 0
+    model_bugs = 0
+    errors = 0
+    total_u_ms = 0.0
+    total_z_ms = 0.0
+
+    def eval_one(item: Tuple[str, str, bool]):
+        name, script, check_model = item
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+        z_st, _z_out, z_ms, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        model_ok = True
+        if check_model and u_rc == 0 and u_st == ["sat"]:
+            m_st, m_out, _, m_rc = run_smt_script(
+                unown_cmd, script + "(get-model)\n", args.timeout
+            )
+            if m_rc != 0 or m_st != ["sat"]:
+                model_ok = False
+            else:
+                model_ok = verify_smt_model_with_z3(z3_path, script, m_out, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, z_rc, model_ok
+
+    t_wall0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = [ex.submit(eval_one, item) for item in cases]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, _z_rc, model_ok = fut.result()
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+
+            if u_rc != 0 or len(u_st) != len(z_st) or any(s not in ("sat", "unsat") for s in u_st):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[ERROR        ] {name}: unown={u_st} (rc={u_rc}, out={u_out.strip()[:80]!r}) "
+                    f"vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                errors += 1
+            elif u_st != z_st:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[SOUNDNESS-BUG] {name}: unown={u_st} vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                soundness_bugs += 1
+            elif not model_ok:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[MODEL-BUG    ] {name}: Z3 rejected Unown's get-model -> saved {path}",
+                    flush=True,
+                )
+                model_bugs += 1
+            else:
+                sat_cnt += sum(1 for s in u_st if s == "sat")
+                unsat_cnt += sum(1 for s in u_st if s == "unsat")
+
+            if args.verbose or (done % 500 == 0 and done < len(cases)):
+                print(
+                    f"# progress: {done}/{len(cases)} (sat={sat_cnt}, unsat={unsat_cnt}, "
+                    f"bugs={soundness_bugs + model_bugs}, errs={errors})",
+                    flush=True,
+                )
+
+    wall_s = time.monotonic() - t_wall0
+    n = max(1, len(cases))
+    print(
+        f"# vapor QF_BOOL summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat checks), "
+        f"{soundness_bugs} soundness_bugs, {model_bugs} model_bugs, {errors} errors | "
+        f"wall={wall_s:.2f}s | avg unown={total_u_ms / n:.2f}ms vs z3={total_z_ms / n:.2f}ms"
+    )
+    return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0) else 1
 
 
 def run_sat_mode(args: argparse.Namespace, z3_path: str) -> int:
@@ -457,14 +711,14 @@ def run_smt_mode(args: argparse.Namespace, z3_path: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
-    ap.add_argument("--count", type=int, default=200, help="Number of SAT instances (sat mode)")
-    ap.add_argument("--seed", type=int, default=20261218, help="PRNG seed (sat mode)")
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Parallel workers (sat mode)")
-    ap.add_argument("--check-drat", action="store_true", default=True, help="Verify DRAT proofs on UNSAT")
+    ap.add_argument("--count", type=int, default=200, help="Number of generated instances (sat/bool modes)")
+    ap.add_argument("--seed", type=int, default=20261218, help="PRNG seed (sat/bool modes)")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Parallel workers")
+    ap.add_argument("--check-drat", action="store_true", default=True, help="Verify DRAT proofs on UNSAT (sat mode)")
     ap.add_argument("--no-check-drat", dest="check_drat", action="store_false", help="Disable DRAT check")
     ap.add_argument("--verbose", action="store_true", help="Verbose per-case logging")
     ap.add_argument("--timeout", type=float, default=15.0, help="Per-query timeout (seconds)")
@@ -474,6 +728,8 @@ def main() -> int:
     z3_path = find_z3(args.z3)
     if args.mode == "sat":
         return run_sat_mode(args, z3_path)
+    if args.mode == "bool":
+        return run_bool_mode(args, z3_path)
     return run_smt_mode(args, z3_path)
 
 

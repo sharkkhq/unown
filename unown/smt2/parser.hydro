@@ -1,0 +1,3034 @@
+// unown/smt2/parser.hydro — Layer 1: Freestanding SMT-LIB 2.6 Parser & Strict Sort Checker
+// Iterative heap-grown parse stacks for 10,000+ nested sorts/terms; parallel let; lexical scopes;
+// sort parameters; strict core theory sort checking; fail-closed generic theory applications.
+// Zero OS syscalls, zero global mutable state, zero artificial limits (2x geometric growth).
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "std/fmt.asm" as sfmt
+import "build/asm/unown/smt2/lexer.asm" as lexer
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/ast.asm" as ast
+import "build/asm/unown/smt2/session.asm" as sess
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const MAX_WIDTH: u64 = 0x7fffffff
+
+// Error codes mapped to clean diagnostics
+const ERR_NONE: u32 = 0
+const OP_NOT: u32 = 1
+const THY_PRED: u32 = 1
+const QIDX_EXTRACT: u32 = 1
+const SF_ARRAY: u32 = 1
+const ERR_SYNTAX: u32 = 1
+const OP_AND: u32 = 2
+const THY_SELECT: u32 = 2
+const QIDX_ZEXT: u32 = 2
+const SF_USER: u32 = 2
+const ERR_LEX: u32 = 2
+const OP_OR: u32 = 3
+const THY_SAME: u32 = 3
+const QIDX_SEXT: u32 = 3
+const ERR_UNKNOWN_SYMBOL: u32 = 3
+const OP_XOR: u32 = 4
+const THY_CONCAT: u32 = 4
+const QIDX_REPEAT: u32 = 4
+const ERR_UNKNOWN_SORT: u32 = 4
+const OP_IMPLIES: u32 = 5
+const THY_BVCOMP: u32 = 5
+const QIDX_ROT: u32 = 5
+const ERR_SORT_MISMATCH: u32 = 5
+const OP_EQ: u32 = 6
+const ERR_ARITY: u32 = 6
+const OP_DISTINCT: u32 = 7
+const ERR_DUPLICATE: u32 = 7
+const OP_ITE: u32 = 8
+const ERR_UNEXPECTED_EOF: u32 = 8
+const OP_USER: u32 = 9
+const ERR_INTERNAL: u32 = 9
+const OP_THEORY: u32 = 10
+const ERR_MODEL: u32 = 10
+const OP_AS: u32 = 11
+const ERR_SCOPE: u32 = 11
+const OP_INDEXED: u32 = 12
+const ERR_FUN_ARGS: u32 = 12
+const ERR_ALREADY_DECLARED: u32 = 13
+const ERR_UNKNOWN_CMD: u32 = 14
+
+// Term frame kinds
+const FK_APP: u32 = 1
+const FK_LET: u32 = 2
+const FK_ANNOT: u32 = 3
+
+struct EnvEntry
+	sym: u32
+	tid: u32
+end
+
+struct TFrame
+	kind:      u32
+	op:        u32
+	f0:        u32
+	f1:        u32
+	f2:        u32
+	f3:        u32
+	f4:        u32
+	f5:        u32
+	arg_start: u32
+	arg_count: u32
+	sym_start: u32
+	sym_count: u32
+	state:     u32
+	env_mark:  u32
+	root:      u32
+	_pad:      u32
+end
+
+struct SortFrame
+	kind:      u32
+	sym:       u32
+	is_alias:  u32
+	body_sort: u32
+	expected:  u32
+	arg_start: u32
+	arg_count: u32
+	state:     u32
+end
+
+struct PState
+	sess:      u64
+	actx:      u64
+	alloc:     u64
+	src:       u64
+	src_len:   u64
+	env:       u64
+	tok:       abi.Token
+	lex:       abi.Lexer
+	has_tok:   u32
+	err:       u32
+	err_code:  u32
+	emitted:   u32
+	env_len:   u32
+	env_cap:   u32
+	named_sym: u32
+	_pad0:     u32
+	last_end:  u64
+end
+
+region text
+
+// ============================================================================
+// State, Token & Dynamic Buffer Helpers
+// ============================================================================
+
+function _err(p: *PState, code: u32)
+	if p.*.err_code == 0 then
+		p.*.err_code = code
+	end
+	p.*.err = 1
+end
+
+function _fail(p: *PState, code: u32): bool
+	_err(p, code)
+	return false
+end
+
+function _grow_bytes(a: *seg.SegAlloc, old: *u8, old_cap: u32, need: u32, elem_sz: usize): (*u8, u32)
+	if need <= old_cap then
+		return old, old_cap
+	end
+	if need > MAX_ITEMS then
+		return 0 as *u8, old_cap
+	end
+	local ncap = old_cap
+	if ncap < 32 then
+		ncap = 32
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local nptr = seg.seg_realloc(a, old, (ncap as usize) * elem_sz)
+	if (nptr as u64) == 0 then
+		return 0 as *u8, old_cap
+	end
+	return nptr, ncap
+end
+
+function _init_pstate(p: *PState, session: *abi.SmtSession, src: *const u8, len: usize)
+	local _z = smem.zero(p as *u8, sizeof(PState) as usize)
+	p.*.sess = session as u64
+	p.*.actx = session.*.ast
+	p.*.alloc = session.*.alloc
+	p.*.src = src as u64
+	p.*.src_len = len as u64
+	p.*.has_tok = 0
+	p.*.err = 0
+	p.*.err_code = ERR_NONE
+	p.*.emitted = 0
+	p.*.env = 0
+	p.*.env_len = 0
+	p.*.env_cap = 0
+	p.*.named_sym = abi.ID_NONE
+	p.*.last_end = 0
+	lexer.init(&p.*.lex, src, len)
+end
+
+function _ensure_tok(p: *PState): bool
+	if p.*.has_tok ~= 0 then
+		return true
+	end
+	local k = lexer.next_token(&p.*.lex, &p.*.tok)
+	if k == abi.TOK_ERROR then
+		_err(p, ERR_LEX)
+		return false
+	end
+	p.*.has_tok = 1
+	return true
+end
+
+function _consume_tok(p: *PState)
+	p.*.last_end = p.*.tok.offset + p.*.tok.length
+	p.*.has_tok = 0
+end
+
+function _next_tok(p: *PState, out: *abi.Token): bool
+	if not _ensure_tok(p) then
+		return false
+	end
+	out.*.kind = p.*.tok.kind
+	out.*.offset = p.*.tok.offset
+	out.*.length = p.*.tok.length
+	out.*.line = p.*.tok.line
+	_consume_tok(p)
+	return true
+end
+
+function _expect_kind(p: *PState, kind: u32, out: *abi.Token): bool
+	if not _next_tok(p, out) then
+		return false
+	end
+	if out.*.kind ~= (kind as u64) then
+		if out.*.kind == (abi.TOK_EOF as u64) then
+			return _fail(p, ERR_UNEXPECTED_EOF)
+		end
+		return _fail(p, ERR_SYNTAX)
+	end
+	return true
+end
+
+function _expect_rparen(p: *PState): bool
+	local tk: abi.Token
+	return _expect_kind(p, abi.TOK_RPAREN, &tk)
+end
+
+function _canon_span(p: *const PState, off: usize, len: usize): (usize, usize)
+	if (len >= 2) and (p.*.src ~= 0) then
+		local src = p.*.src as *const u8
+		if (src[off] == 124) and (src[off + len - 1] == 124) then
+			return off + 1, len - 2
+		end
+	end
+	return off, len
+end
+
+function _slice_eq_cstr(src: *const u8, off: usize, len: usize, lit: *const u8): bool
+	local n: usize = 0
+	while lit[n] ~= 0 do
+		n = n + 1
+	end
+	if n ~= len then
+		return false
+	end
+	if len == 0 then
+		return true
+	end
+	return smem.eq(&src[off], lit, len)
+end
+
+function _tok_eq_cstr(p: *const PState, off: usize, len: usize, lit: *const u8): bool
+	local coff, clen = _canon_span(p, off, len)
+	local src = p.*.src as *const u8
+	return _slice_eq_cstr(src, coff, clen, lit)
+end
+
+function _intern_span(p: *PState, off: usize, len: usize): u32
+	local coff, clen = _canon_span(p, off, len)
+	local src = p.*.src as *const u8
+	local actx = p.*.actx as *abi.AstContext
+	local sid = ast.intern_sym(actx, &src[coff], clen)
+	if sid == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+	end
+	return sid
+end
+
+function _num_from_tok(p: *PState, tok: *const abi.Token): (u64, bool)
+	local off = tok.*.offset as usize
+	local len = tok.*.length as usize
+	local src = p.*.src as *const u8
+	local v, ok = sfmt.parse_u64(&src[off], len)
+	if not ok then
+		_err(p, ERR_SYNTAX)
+		return 0, false
+	end
+	return v, true
+end
+
+function _skip_value(p: *PState): bool
+	if not _ensure_tok(p) then
+		return false
+	end
+	local k = p.*.tok.kind
+	if k == abi.TOK_LPAREN then
+		_consume_tok(p)
+		local depth: u32 = 1
+		while depth > 0 do
+			if not _ensure_tok(p) then
+				return false
+			end
+			local kk = p.*.tok.kind
+			if kk == abi.TOK_EOF then
+				return _fail(p, ERR_UNEXPECTED_EOF)
+			end
+			_consume_tok(p)
+			if kk == abi.TOK_LPAREN then
+				depth = depth + 1
+			elseif kk == abi.TOK_RPAREN then
+				depth = depth - 1
+			end
+		end
+		return true
+	elseif (k == abi.TOK_RPAREN) or (k == abi.TOK_EOF) then
+		return _fail(p, ERR_SYNTAX)
+	else
+		_consume_tok(p)
+		return true
+	end
+end
+
+// ============================================================================
+// Lexical Environment Stack (define-fun params + parallel let bindings)
+// ============================================================================
+
+function _env_push(p: *PState, sym: u32, tid: u32): bool
+	if p.*.env_len >= MAX_ITEMS then
+		return false
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local np, nc = _grow_bytes(a, p.*.env as *u8, p.*.env_cap, p.*.env_len + 1, sizeof(EnvEntry))
+	if (np as u64) == 0 then
+		return false
+	end
+	p.*.env = np as u64
+	p.*.env_cap = nc
+	local arr = p.*.env as *EnvEntry
+	local idx = p.*.env_len
+	arr[idx].sym = sym
+	arr[idx].tid = tid
+	p.*.env_len = idx + 1
+	return true
+end
+
+function _env_lookup(p: *const PState, sym: u32): u32
+	if (p.*.env == 0) or (p.*.env_len == 0) then
+		return abi.ID_NONE
+	end
+	local arr = p.*.env as *const EnvEntry
+	local i = p.*.env_len
+	while i > 0 do
+		i = i - 1
+		if arr[i].sym == sym then
+			return arr[i].tid
+		end
+	end
+	return abi.ID_NONE
+end
+
+// ============================================================================
+// Sort Accessors & Primitive Constructors
+// ============================================================================
+
+function _mk_prim_sort(p: *PState, kind: u32, p0: u32, p1: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local sid = ast.mk_sort_prim(actx, kind, p0, p1)
+	if sid == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+	end
+	return sid
+end
+
+function _mk_bv_sort(p: *PState, width: u32): u32
+	if width < 1 then
+		_err(p, ERR_SYNTAX)
+		return abi.ID_NONE
+	end
+	return _mk_prim_sort(p, abi.SORT_BITVEC, width, 0)
+end
+
+function _sort_bv_width(actx: *const abi.AstContext, sid: u32): u32
+	if (sid == abi.ID_NONE) or (sid >= actx.*.sorts_len) then
+		return 0
+	end
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local nd = sorts[sid]
+	if nd.kind ~= abi.SORT_BITVEC then
+		return 0
+	end
+	return nd.param0
+end
+
+function _sort_array_value(actx: *const abi.AstContext, sid: u32): u32
+	if (sid == abi.ID_NONE) or (sid >= actx.*.sorts_len) then
+		return abi.ID_NONE
+	end
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local nd = sorts[sid]
+	if (nd.kind ~= abi.SORT_ARRAY) or (nd.args_len ~= 2) then
+		return abi.ID_NONE
+	end
+	local sargs = actx.*.sort_args as *const u32
+	return sargs[nd.args_off + 1]
+end
+
+// ============================================================================
+// Iterative Sort Parser (explicit heap-grown constructor stack)
+// ============================================================================
+
+function _resolve_leaf_sort(p: *PState, off: usize, len: usize, sort_params: *const u32, n_params: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local s_bool = "Bool"
+	local s_int = "Int"
+	local s_real = "Real"
+	local s_string = "String"
+	local s_reglan = "RegLan"
+	if _tok_eq_cstr(p, off, len, &s_bool[0]) then
+		return actx.*.bool_sort
+	elseif _tok_eq_cstr(p, off, len, &s_int[0]) then
+		return _mk_prim_sort(p, abi.SORT_INT, 0, 0)
+	elseif _tok_eq_cstr(p, off, len, &s_real[0]) then
+		return _mk_prim_sort(p, abi.SORT_REAL, 0, 0)
+	elseif _tok_eq_cstr(p, off, len, &s_string[0]) then
+		return _mk_prim_sort(p, abi.SORT_STRING, 0, 0)
+	elseif _tok_eq_cstr(p, off, len, &s_reglan[0]) then
+		return _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+	end
+	local sym = _intern_span(p, off, len)
+	if sym == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local i: u32 = 0
+	while i < n_params do
+		if sort_params[i] == sym then
+			local ps = ast.mk_sort_param(actx, i)
+			if ps == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+			end
+			return ps
+		end
+		i = i + 1
+	end
+	local session = p.*.sess as *abi.SmtSession
+	local sd = sess.find_sort_decl(session, sym)
+	if (sd as u64) == 0 then
+		_err(p, ERR_UNKNOWN_SORT)
+		return abi.ID_NONE
+	end
+	local arity = sd.*.arity
+	local is_alias = sd.*.is_alias
+	local body_sort = sd.*.body_sort
+	if arity ~= 0 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if is_alias ~= 0 then
+		return body_sort
+	end
+	local us = ast.mk_sort_uninterp(actx, sym, 0 as *const u32, 0)
+	if us == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+	end
+	return us
+end
+
+function _parse_sort(p: *PState, sort_params: *const u32, n_params: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local a = p.*.alloc as *seg.SegAlloc
+	local src = p.*.src as *const u8
+	local s_us = "_"
+	local s_array = "Array"
+	local s_bitvec = "BitVec"
+	local s_fp = "FloatingPoint"
+
+	local frames_ptr: *u8 = 0 as *u8
+	local frames_cap: u32 = 0
+	local frames_len: u32 = 0
+	defer seg.seg_free(a, frames_ptr)
+	local vals_ptr: *u8 = 0 as *u8
+	local vals_cap: u32 = 0
+	local vals_len: u32 = 0
+	defer seg.seg_free(a, vals_ptr)
+
+	local have_val = false
+	local val: u32 = abi.ID_NONE
+
+	while true do
+		if have_val then
+			if frames_len == 0 then
+				return val
+			end
+			local vp, vc = _grow_bytes(a, vals_ptr, vals_cap, vals_len + 1, 4)
+			if (vp as u64) == 0 then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			vals_ptr = vp
+			vals_cap = vc
+			local vals = vals_ptr as *u32
+			vals[vals_len] = val
+			vals_len = vals_len + 1
+			local frames = frames_ptr as *SortFrame
+			local fi = frames_len - 1
+			frames[fi].arg_count = frames[fi].arg_count + 1
+			have_val = false
+			if frames[fi].arg_count >= frames[fi].expected then
+				frames[fi].state = 1
+			end
+			continue
+		end
+
+		if frames_len > 0 then
+			local frames = frames_ptr as *SortFrame
+			local fi = frames_len - 1
+			if frames[fi].state == 1 then
+				if not _expect_rparen(p) then
+					return abi.ID_NONE
+				end
+				local start = frames[fi].arg_start
+				local fk = frames[fi].kind
+				local res: u32 = abi.ID_NONE
+				if fk == SF_ARRAY then
+					local vals = vals_ptr as *const u32
+					res = ast.mk_sort_array(actx, vals[start], vals[start + 1])
+				else
+					local sym = frames[fi].sym
+					local is_alias = frames[fi].is_alias
+					local body_sort = frames[fi].body_sort
+					local nargs = frames[fi].expected
+					local vals = vals_ptr as *const u32
+					if is_alias ~= 0 then
+						res = ast.instantiate_sort(actx, body_sort, &vals[start], nargs)
+					else
+						res = ast.mk_sort_uninterp(actx, sym, &vals[start], nargs)
+					end
+				end
+				if res == abi.ID_NONE then
+					_err(p, ERR_INTERNAL)
+					return abi.ID_NONE
+				end
+				vals_len = start
+				frames_len = frames_len - 1
+				val = res
+				have_val = true
+				continue
+			end
+		end
+
+		// Shift: parse start of a sort
+		if not _ensure_tok(p) then
+			return abi.ID_NONE
+		end
+		local tk = p.*.tok.kind
+		if tk == abi.TOK_SYMBOL then
+			local off = p.*.tok.offset as usize
+			local len = p.*.tok.length as usize
+			_consume_tok(p)
+			local leaf = _resolve_leaf_sort(p, off, len, sort_params, n_params)
+			if leaf == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			val = leaf
+			have_val = true
+			continue
+		elseif tk == abi.TOK_LPAREN then
+			_consume_tok(p)
+			if not _ensure_tok(p) then
+				return abi.ID_NONE
+			end
+			if p.*.tok.kind ~= abi.TOK_SYMBOL then
+				_err(p, ERR_SYNTAX)
+				return abi.ID_NONE
+			end
+			local hoff = p.*.tok.offset as usize
+			local hlen = p.*.tok.length as usize
+			if _tok_eq_cstr(p, hoff, hlen, &s_us[0]) then
+				_consume_tok(p)
+				local kt: abi.Token
+				if not _expect_kind(p, abi.TOK_SYMBOL, &kt) then
+					return abi.ID_NONE
+				end
+				local koff = kt.offset as usize
+				local klen = kt.length as usize
+				if _tok_eq_cstr(p, koff, klen, &s_bitvec[0]) then
+					local nt: abi.Token
+					if not _expect_kind(p, abi.TOK_NUMERAL, &nt) then
+						return abi.ID_NONE
+					end
+					local v, ok = _num_from_tok(p, &nt)
+					if not ok then
+						return abi.ID_NONE
+					end
+					if (v < 1) or (v > MAX_WIDTH) then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					if not _expect_rparen(p) then
+						return abi.ID_NONE
+					end
+					local bvs = _mk_bv_sort(p, v as u32)
+					if bvs == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					val = bvs
+					have_val = true
+					continue
+				elseif _tok_eq_cstr(p, koff, klen, &s_fp[0]) then
+					local eb_t: abi.Token
+					local sb_t: abi.Token
+					if not _expect_kind(p, abi.TOK_NUMERAL, &eb_t) then
+						return abi.ID_NONE
+					end
+					if not _expect_kind(p, abi.TOK_NUMERAL, &sb_t) then
+						return abi.ID_NONE
+					end
+					local eb, ok1 = _num_from_tok(p, &eb_t)
+					local sb, ok2 = _num_from_tok(p, &sb_t)
+					if (not ok1) or (not ok2) then
+						return abi.ID_NONE
+					end
+					if (eb < 2) or (sb < 2) or (eb > MAX_WIDTH) or (sb > MAX_WIDTH) then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					if not _expect_rparen(p) then
+						return abi.ID_NONE
+					end
+					local fps = _mk_prim_sort(p, abi.SORT_FP, eb as u32, sb as u32)
+					if fps == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					val = fps
+					have_val = true
+					continue
+				else
+					_err(p, ERR_UNKNOWN_SORT)
+					return abi.ID_NONE
+				end
+			elseif _tok_eq_cstr(p, hoff, hlen, &s_array[0]) then
+				_consume_tok(p)
+				local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(SortFrame))
+				if (fp as u64) == 0 then
+					_err(p, ERR_INTERNAL)
+					return abi.ID_NONE
+				end
+				frames_ptr = fp
+				frames_cap = fc
+				local frames = frames_ptr as *SortFrame
+				local idx = frames_len
+				frames[idx].kind = SF_ARRAY
+				frames[idx].sym = abi.ID_NONE
+				frames[idx].is_alias = 0
+				frames[idx].body_sort = abi.ID_NONE
+				frames[idx].expected = 2
+				frames[idx].arg_start = vals_len
+				frames[idx].arg_count = 0
+				frames[idx].state = 0
+				frames_len = frames_len + 1
+				continue
+			else
+				local sym = _intern_span(p, hoff, hlen)
+				if sym == abi.ID_NONE then
+					return abi.ID_NONE
+				end
+				_consume_tok(p)
+				local session = p.*.sess as *abi.SmtSession
+				local sd = sess.find_sort_decl(session, sym)
+				if (sd as u64) == 0 then
+					_err(p, ERR_UNKNOWN_SORT)
+					return abi.ID_NONE
+				end
+				local arity = sd.*.arity
+				local is_alias = sd.*.is_alias
+				local body_sort = sd.*.body_sort
+				if arity == 0 then
+					_err(p, ERR_ARITY)
+					return abi.ID_NONE
+				end
+				local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(SortFrame))
+				if (fp as u64) == 0 then
+					_err(p, ERR_INTERNAL)
+					return abi.ID_NONE
+				end
+				frames_ptr = fp
+				frames_cap = fc
+				local frames = frames_ptr as *SortFrame
+				local idx = frames_len
+				frames[idx].kind = SF_USER
+				frames[idx].sym = sym
+				frames[idx].is_alias = is_alias
+				frames[idx].body_sort = body_sort
+				frames[idx].expected = arity
+				frames[idx].arg_start = vals_len
+				frames[idx].arg_count = 0
+				frames[idx].state = 0
+				frames_len = frames_len + 1
+				continue
+			end
+		else
+			if tk == abi.TOK_EOF then
+				_err(p, ERR_UNEXPECTED_EOF)
+			else
+				_err(p, ERR_SYNTAX)
+			end
+			return abi.ID_NONE
+		end
+	end
+end
+
+// ============================================================================
+// Theory / Indexed Operator Classification
+// ============================================================================
+
+function _theory_kind(p: *const PState, off: usize, len: usize): u32
+	local s_pred1 = "bvult"
+	local s_pred2 = "bvule"
+	local s_pred3 = "bvugt"
+	local s_pred4 = "bvuge"
+	local s_pred5 = "bvslt"
+	local s_pred6 = "bvsle"
+	local s_pred7 = "bvsgt"
+	local s_pred8 = "bvsge"
+	local s_lt = "<"
+	local s_le = "<="
+	local s_gt = ">"
+	local s_ge = ">="
+	if _tok_eq_cstr(p, off, len, &s_pred1[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_pred2[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_pred3[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_pred4[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_pred5[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_pred6[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_pred7[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_pred8[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_lt[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_le[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_gt[0]) then
+		return THY_PRED
+	elseif _tok_eq_cstr(p, off, len, &s_ge[0]) then
+		return THY_PRED
+	end
+	local s_select = "select"
+	if _tok_eq_cstr(p, off, len, &s_select[0]) then
+		return THY_SELECT
+	end
+	local s_concat = "concat"
+	if _tok_eq_cstr(p, off, len, &s_concat[0]) then
+		return THY_CONCAT
+	end
+	local s_bvcomp = "bvcomp"
+	if _tok_eq_cstr(p, off, len, &s_bvcomp[0]) then
+		return THY_BVCOMP
+	end
+	local s_store = "store"
+	local s_bv1 = "bvnot"
+	local s_bv2 = "bvneg"
+	local s_bv3 = "bvadd"
+	local s_bv4 = "bvsub"
+	local s_bv5 = "bvmul"
+	local s_bv6 = "bvudiv"
+	local s_bv7 = "bvurem"
+	local s_bv8 = "bvsdiv"
+	local s_bv9 = "bvsrem"
+	local s_bv10 = "bvsmod"
+	local s_bv11 = "bvand"
+	local s_bv12 = "bvor"
+	local s_bv13 = "bvxor"
+	local s_bv14 = "bvshl"
+	local s_bv15 = "bvlshr"
+	local s_bv16 = "bvashr"
+	local s_add = "+"
+	local s_sub = "-"
+	local s_mul = "*"
+	local s_div = "/"
+	local s_idiv = "div"
+	local s_imod = "mod"
+	if _tok_eq_cstr(p, off, len, &s_store[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv1[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv2[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv3[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv4[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv5[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv6[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv7[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv8[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv9[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv10[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv11[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv12[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv13[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv14[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv15[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_bv16[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_add[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_sub[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_mul[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_div[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_idiv[0]) then
+		return THY_SAME
+	elseif _tok_eq_cstr(p, off, len, &s_imod[0]) then
+		return THY_SAME
+	end
+	return 0
+end
+
+function _indexed_kind(p: *const PState, off: usize, len: usize): u32
+	local s_extract = "extract"
+	local s_zext = "zero_extend"
+	local s_sext = "sign_extend"
+	local s_repeat = "repeat"
+	local s_rotl = "rotate_left"
+	local s_rotr = "rotate_right"
+	if _tok_eq_cstr(p, off, len, &s_extract[0]) then
+		return QIDX_EXTRACT
+	elseif _tok_eq_cstr(p, off, len, &s_zext[0]) then
+		return QIDX_ZEXT
+	elseif _tok_eq_cstr(p, off, len, &s_sext[0]) then
+		return QIDX_SEXT
+	elseif _tok_eq_cstr(p, off, len, &s_repeat[0]) then
+		return QIDX_REPEAT
+	elseif _tok_eq_cstr(p, off, len, &s_rotl[0]) then
+		return QIDX_ROT
+	elseif _tok_eq_cstr(p, off, len, &s_rotr[0]) then
+		return QIDX_ROT
+	end
+	return 0
+end
+
+function _is_bv_const_name(p: *const PState, off: usize, len: usize): bool
+	local coff, clen = _canon_span(p, off, len)
+	if clen < 3 then
+		return false
+	end
+	local src = p.*.src as *const u8
+	if (src[coff] ~= 98) or (src[coff + 1] ~= 118) then
+		return false
+	end
+	local i: usize = 2
+	while i < clen do
+		local ch = src[coff + i]
+		if (ch < 48) or (ch > 57) then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+// ============================================================================
+// Iterative Term Parser with Strict Sort Checking
+// ============================================================================
+
+function _all_bool(actx: *const abi.AstContext, vals: *const u32, start: u32, n: u32): bool
+	local bs = actx.*.bool_sort
+	local i: u32 = 0
+	while i < n do
+		if ast.sort_of(actx, vals[start + i]) ~= bs then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _all_same_sort(actx: *const abi.AstContext, vals: *const u32, start: u32, n: u32): bool
+	if n == 0 then
+		return false
+	end
+	local s0 = ast.sort_of(actx, vals[start])
+	local i: u32 = 1
+	while i < n do
+		if ast.sort_of(actx, vals[start + i]) ~= s0 then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _parse_term(p: *PState, top_assert: bool): u32
+	local actx = p.*.actx as *abi.AstContext
+	local session = p.*.sess as *abi.SmtSession
+	local a = p.*.alloc as *seg.SegAlloc
+	local src = p.*.src as *const u8
+
+	local s_let = "let"
+	local s_bang = "!"
+	local s_as = "as"
+	local s_us = "_"
+	local s_true = "true"
+	local s_false = "false"
+	local s_not = "not"
+	local s_and = "and"
+	local s_or = "or"
+	local s_xor = "xor"
+	local s_implies = "=>"
+	local s_eq = "="
+	local s_distinct = "distinct"
+	local s_ite = "ite"
+	local s_named_kw = ":named"
+
+	local frames_ptr: *u8 = 0 as *u8
+	local frames_cap: u32 = 0
+	local frames_len: u32 = 0
+	defer seg.seg_free(a, frames_ptr)
+	local vals_ptr: *u8 = 0 as *u8
+	local vals_cap: u32 = 0
+	local vals_len: u32 = 0
+	defer seg.seg_free(a, vals_ptr)
+	local syms_ptr: *u8 = 0 as *u8
+	local syms_cap: u32 = 0
+	local syms_len: u32 = 0
+	defer seg.seg_free(a, syms_ptr)
+
+	local have_val = false
+	local val: u32 = abi.ID_NONE
+
+	while true do
+		if have_val then
+			if frames_len == 0 then
+				return val
+			end
+			local vp, vc = _grow_bytes(a, vals_ptr, vals_cap, vals_len + 1, 4)
+			if (vp as u64) == 0 then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			vals_ptr = vp
+			vals_cap = vc
+			local vals = vals_ptr as *u32
+			vals[vals_len] = val
+			vals_len = vals_len + 1
+			local frames = frames_ptr as *TFrame
+			local fi = frames_len - 1
+			frames[fi].arg_count = frames[fi].arg_count + 1
+			local fk = frames[fi].kind
+			have_val = false
+			if fk == FK_LET then
+				if frames[fi].state == 3 then
+					frames[fi].state = 4
+				elseif frames[fi].state == 5 then
+					frames[fi].state = 6
+				end
+			elseif fk == FK_ANNOT then
+				frames[fi].state = 1
+			end
+			continue
+		end
+
+		if frames_len > 0 then
+			local frames = frames_ptr as *TFrame
+			local fi = frames_len - 1
+			local fk = frames[fi].kind
+			if fk == FK_APP then
+				if not _ensure_tok(p) then
+					return abi.ID_NONE
+				end
+				if p.*.tok.kind == abi.TOK_RPAREN then
+					_consume_tok(p)
+					local start = frames[fi].arg_start
+					local n = frames[fi].arg_count
+					local op = frames[fi].op
+					local f0 = frames[fi].f0
+					local f1 = frames[fi].f1
+					local f2 = frames[fi].f2
+					local f3 = frames[fi].f3
+					local f4 = frames[fi].f4
+					local f5 = frames[fi].f5
+					local vals = vals_ptr as *const u32
+					local args_ptr: *const u32 = 0 as *const u32
+					if n > 0 then
+						args_ptr = &vals[start]
+					end
+					local bs = actx.*.bool_sort
+					local res: u32 = abi.ID_NONE
+					if op == OP_NOT then
+						if n ~= 1 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						local arg0 = vals[start]
+						if ast.sort_of(actx, arg0) ~= bs then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						res = ast.mk_not(actx, arg0)
+					elseif op == OP_AND then
+						if n < 1 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if not _all_bool(actx, vals, start, n) then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						if n == 1 then
+							res = vals[start]
+						else
+							res = ast.mk_and(actx, args_ptr, n)
+						end
+					elseif op == OP_OR then
+						if n < 1 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if not _all_bool(actx, vals, start, n) then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						if n == 1 then
+							res = vals[start]
+						else
+							res = ast.mk_or(actx, args_ptr, n)
+						end
+					elseif op == OP_XOR then
+						if n < 2 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if not _all_bool(actx, vals, start, n) then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						local acc = vals[start]
+						local i: u32 = 1
+						while i < n do
+							acc = ast.mk_xor(actx, acc, vals[start + i])
+							if acc == abi.ID_NONE then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							i = i + 1
+						end
+						res = acc
+					elseif op == OP_IMPLIES then
+						if n < 2 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if not _all_bool(actx, vals, start, n) then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						local acc = vals[start + n - 1]
+						local i = n - 1
+						while i > 0 do
+							i = i - 1
+							acc = ast.mk_implies(actx, vals[start + i], acc)
+							if acc == abi.ID_NONE then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+						end
+						res = acc
+					elseif op == OP_EQ then
+						if n < 2 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if not _all_same_sort(actx, vals, start, n) then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						if n == 2 then
+							res = ast.mk_eq(actx, vals[start], vals[start + 1])
+						else
+							local pairs = n - 1
+							local eq_ptr = seg.seg_alloc(a, (pairs as usize) * 4)
+							if (eq_ptr as u64) == 0 then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							local eqs = eq_ptr as *u32
+							local i: u32 = 0
+							local eq_fail = false
+							while i < pairs do
+								eqs[i] = ast.mk_eq(actx, vals[start + i], vals[start + i + 1])
+								if eqs[i] == abi.ID_NONE then
+									eq_fail = true
+									break
+								end
+								i = i + 1
+							end
+							if eq_fail then
+								seg.seg_free(a, eq_ptr)
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							res = ast.mk_and(actx, eqs, pairs)
+							seg.seg_free(a, eq_ptr)
+						end
+					elseif op == OP_DISTINCT then
+						if n < 2 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if not _all_same_sort(actx, vals, start, n) then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						res = ast.mk_distinct(actx, args_ptr, n)
+					elseif op == OP_ITE then
+						if n ~= 3 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						local cond = vals[start]
+						local t_br = vals[start + 1]
+						local e_br = vals[start + 2]
+						if ast.sort_of(actx, cond) ~= bs then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						if ast.sort_of(actx, t_br) ~= ast.sort_of(actx, e_br) then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						res = ast.mk_ite(actx, cond, t_br, e_br)
+					elseif op == OP_USER then
+						if n ~= f5 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						local ps = session.*.fun_param_sorts as *const u32
+						local i: u32 = 0
+						while i < n do
+							if ast.sort_of(actx, vals[start + i]) ~= ps[f4 + i] then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							i = i + 1
+						end
+						if f1 ~= 0 then
+							res = ast.instantiate_term(actx, f2, args_ptr, n)
+						else
+							res = ast.mk_apply(actx, f0, f3, args_ptr, n)
+						end
+					elseif op == OP_AS then
+						if n < 1 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						res = ast.mk_apply(actx, f0, f1, args_ptr, n)
+					elseif op == OP_INDEXED then
+						if f1 == QIDX_EXTRACT then
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							if f2 < f3 then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+							if aw == 0 then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							local w64 = (f2 as u64) - (f3 as u64) + 1
+							if w64 > MAX_WIDTH then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local bvs = _mk_bv_sort(p, w64 as u32)
+							if bvs == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+						elseif (f1 == QIDX_ZEXT) or (f1 == QIDX_SEXT) then
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+							if aw == 0 then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							local nw = (aw as u64) + (f2 as u64)
+							if (nw < 1) or (nw > MAX_WIDTH) then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local bvs = _mk_bv_sort(p, nw as u32)
+							if bvs == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+						elseif f1 == QIDX_REPEAT then
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+							if aw == 0 then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							if f2 < 1 then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local nw = (aw as u64) * (f2 as u64)
+							if (nw < 1) or (nw > MAX_WIDTH) then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local bvs = _mk_bv_sort(p, nw as u32)
+							if bvs == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+						else
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							if _sort_bv_width(actx, ast.sort_of(actx, vals[start])) == 0 then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							res = ast.mk_apply(actx, f0, ast.sort_of(actx, vals[start]), args_ptr, n)
+						end
+					elseif op == OP_THEORY then
+						if n < 1 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if f1 == THY_PRED then
+							if n < 2 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							res = ast.mk_apply(actx, f0, bs, args_ptr, n)
+						elseif f1 == THY_SELECT then
+							if n ~= 2 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local vs = _sort_array_value(actx, ast.sort_of(actx, vals[start]))
+							if vs == abi.ID_NONE then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							res = ast.mk_apply(actx, f0, vs, args_ptr, n)
+						elseif f1 == THY_CONCAT then
+							if n ~= 2 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local w0 = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+							local w1 = _sort_bv_width(actx, ast.sort_of(actx, vals[start + 1]))
+							if (w0 == 0) or (w1 == 0) then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							local nw = (w0 as u64) + (w1 as u64)
+							if nw > MAX_WIDTH then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local bvs = _mk_bv_sort(p, nw as u32)
+							if bvs == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+						elseif f1 == THY_BVCOMP then
+							if n ~= 2 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local bvs = _mk_bv_sort(p, 1)
+							if bvs == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+						else
+							local s0 = ast.sort_of(actx, vals[start])
+							res = ast.mk_apply(actx, f0, s0, args_ptr, n)
+						end
+					else
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					if res == abi.ID_NONE then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					vals_len = start
+					frames_len = frames_len - 1
+					val = res
+					have_val = true
+					continue
+				end
+			elseif fk == FK_LET then
+				local st = frames[fi].state
+				if st == 0 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					if p.*.tok.kind ~= abi.TOK_LPAREN then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					_consume_tok(p)
+					frames[fi].state = 1
+					continue
+				elseif st == 1 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					local k2 = p.*.tok.kind
+					if k2 == abi.TOK_LPAREN then
+						_consume_tok(p)
+						frames[fi].state = 2
+						continue
+					elseif k2 == abi.TOK_RPAREN then
+						_consume_tok(p)
+						local sc = frames[fi].sym_count
+						if sc == 0 then
+							_err(p, ERR_SYNTAX)
+							return abi.ID_NONE
+						end
+						local start = frames[fi].arg_start
+						local sstart = frames[fi].sym_start
+						local syms = syms_ptr as *const u32
+						local vals = vals_ptr as *const u32
+						local i: u32 = 0
+						while i < sc do
+							if not _env_push(p, syms[sstart + i], vals[start + i]) then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							i = i + 1
+						end
+						syms_len = sstart
+						frames[fi].state = 5
+						continue
+					else
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+				elseif st == 2 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					if p.*.tok.kind ~= abi.TOK_SYMBOL then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					local boff = p.*.tok.offset as usize
+					local blen = p.*.tok.length as usize
+					_consume_tok(p)
+					local bsym = _intern_span(p, boff, blen)
+					if bsym == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local syms = syms_ptr as *const u32
+					local sstart = frames[fi].sym_start
+					local sc = frames[fi].sym_count
+					local i: u32 = 0
+					local dup = false
+					while i < sc do
+						if syms[sstart + i] == bsym then
+							dup = true
+							break
+						end
+						i = i + 1
+					end
+					if dup then
+						_err(p, ERR_DUPLICATE)
+						return abi.ID_NONE
+					end
+					local sp_new, sc2 = _grow_bytes(a, syms_ptr, syms_cap, syms_len + 1, 4)
+					if (sp_new as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					syms_ptr = sp_new
+					syms_cap = sc2
+					local syms_w = syms_ptr as *u32
+					syms_w[syms_len] = bsym
+					syms_len = syms_len + 1
+					frames[fi].sym_count = sc + 1
+					frames[fi].state = 3
+					continue
+				elseif st == 4 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					if p.*.tok.kind ~= abi.TOK_RPAREN then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					_consume_tok(p)
+					frames[fi].state = 1
+					continue
+				elseif st == 6 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					if p.*.tok.kind ~= abi.TOK_RPAREN then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					_consume_tok(p)
+					local start = frames[fi].arg_start
+					local sc = frames[fi].sym_count
+					local vals = vals_ptr as *const u32
+					local body = vals[start + sc]
+					p.*.env_len = frames[fi].env_mark
+					vals_len = start
+					frames_len = frames_len - 1
+					val = body
+					have_val = true
+					continue
+				end
+			elseif fk == FK_ANNOT then
+				local st = frames[fi].state
+				if st ~= 0 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					local k2 = p.*.tok.kind
+					if k2 == abi.TOK_RPAREN then
+						_consume_tok(p)
+						local start = frames[fi].arg_start
+						local vals = vals_ptr as *const u32
+						local term = vals[start]
+						local nsym = frames[fi].f0
+						local is_root = frames[fi].root
+						local ta = frames[fi].f1
+						vals_len = start
+						frames_len = frames_len - 1
+						if nsym ~= abi.ID_NONE then
+							if frames[fi].f2 == 0 then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							if p.*.env_len ~= 0 then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local tsort = ast.sort_of(actx, term)
+							if not sess.define_fun(session, nsym, 0 as *const u32, 0, tsort, term) then
+								_err(p, ERR_ALREADY_DECLARED)
+								return abi.ID_NONE
+							end
+							if (is_root ~= 0) and (ta ~= 0) then
+								p.*.named_sym = nsym
+							end
+						elseif frames[fi].f2 == 0 then
+							_err(p, ERR_SYNTAX)
+							return abi.ID_NONE
+						end
+						val = term
+						have_val = true
+						continue
+					elseif k2 == abi.TOK_KEYWORD then
+						frames[fi].f2 = frames[fi].f2 + 1
+						local koff = p.*.tok.offset as usize
+						local klen = p.*.tok.length as usize
+						_consume_tok(p)
+						if _tok_eq_cstr(p, koff, klen, &s_named_kw[0]) then
+							if not _ensure_tok(p) then
+								return abi.ID_NONE
+							end
+							if p.*.tok.kind ~= abi.TOK_SYMBOL then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local noff = p.*.tok.offset as usize
+							local nlen = p.*.tok.length as usize
+							_consume_tok(p)
+							local ns = _intern_span(p, noff, nlen)
+							if ns == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							if frames[fi].f0 ~= abi.ID_NONE then
+								_err(p, ERR_DUPLICATE)
+								return abi.ID_NONE
+							end
+							frames[fi].f0 = ns
+						else
+							if not _ensure_tok(p) then
+								return abi.ID_NONE
+							end
+							local k3 = p.*.tok.kind
+							if (k3 ~= abi.TOK_RPAREN) and (k3 ~= abi.TOK_KEYWORD) then
+								if not _skip_value(p) then
+									return abi.ID_NONE
+								end
+							end
+						end
+						continue
+					else
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+				end
+			end
+		end
+
+		// Shift: parse start of a term
+		if not _ensure_tok(p) then
+			return abi.ID_NONE
+		end
+		local tk = p.*.tok.kind
+		if tk == abi.TOK_LPAREN then
+			_consume_tok(p)
+			if not _ensure_tok(p) then
+				return abi.ID_NONE
+			end
+			local nk = p.*.tok.kind
+			if nk == abi.TOK_SYMBOL then
+				local hoff = p.*.tok.offset as usize
+				local hlen = p.*.tok.length as usize
+				if _tok_eq_cstr(p, hoff, hlen, &s_let[0]) then
+					_consume_tok(p)
+					local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
+					if (fp as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					frames_ptr = fp
+					frames_cap = fc
+					local frames = frames_ptr as *TFrame
+					local idx = frames_len
+					frames[idx].kind = FK_LET
+					frames[idx].op = 0
+					frames[idx].f0 = 0
+					frames[idx].f1 = 0
+					frames[idx].f2 = 0
+					frames[idx].f3 = 0
+					frames[idx].f4 = 0
+					frames[idx].f5 = 0
+					frames[idx].arg_start = vals_len
+					frames[idx].arg_count = 0
+					frames[idx].sym_start = syms_len
+					frames[idx].sym_count = 0
+					frames[idx].state = 0
+					frames[idx].env_mark = p.*.env_len
+					if frames_len == 0 then
+						frames[idx].root = 1
+					else
+						frames[idx].root = 0
+					end
+					frames[idx]._pad = 0
+					frames_len = frames_len + 1
+					continue
+				elseif _tok_eq_cstr(p, hoff, hlen, &s_bang[0]) then
+					_consume_tok(p)
+					local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
+					if (fp as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					frames_ptr = fp
+					frames_cap = fc
+					local frames = frames_ptr as *TFrame
+					local idx = frames_len
+					frames[idx].kind = FK_ANNOT
+					frames[idx].op = 0
+					frames[idx].f0 = abi.ID_NONE
+					if top_assert then
+						frames[idx].f1 = 1
+					else
+						frames[idx].f1 = 0
+					end
+					frames[idx].f2 = 0
+					frames[idx].f3 = 0
+					frames[idx].f4 = 0
+					frames[idx].f5 = 0
+					frames[idx].arg_start = vals_len
+					frames[idx].arg_count = 0
+					frames[idx].sym_start = 0
+					frames[idx].sym_count = 0
+					frames[idx].state = 0
+					frames[idx].env_mark = p.*.env_len
+					if frames_len == 0 then
+						frames[idx].root = 1
+					else
+						frames[idx].root = 0
+					end
+					frames[idx]._pad = 0
+					frames_len = frames_len + 1
+					continue
+				elseif _tok_eq_cstr(p, hoff, hlen, &s_as[0]) then
+					_consume_tok(p)
+					local idt: abi.Token
+					if not _expect_kind(p, abi.TOK_SYMBOL, &idt) then
+						return abi.ID_NONE
+					end
+					local qsym = _intern_span(p, idt.offset as usize, idt.length as usize)
+					if qsym == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local as_sort = _parse_sort(p, 0 as *const u32, 0)
+					if as_sort == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					if not _expect_rparen(p) then
+						return abi.ID_NONE
+					end
+					local qtid = ast.mk_apply(actx, qsym, as_sort, 0 as *const u32, 0)
+					if qtid == abi.ID_NONE then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					val = qtid
+					have_val = true
+					continue
+				elseif _tok_eq_cstr(p, hoff, hlen, &s_us[0]) then
+					_consume_tok(p)
+					local opt: abi.Token
+					if not _expect_kind(p, abi.TOK_SYMBOL, &opt) then
+						return abi.ID_NONE
+					end
+					local ooff = opt.offset as usize
+					local olen = opt.length as usize
+					local idx0: u64 = 0
+					local idx1: u64 = 0
+					local idx_count: u32 = 0
+					while true do
+						if not _ensure_tok(p) then
+							return abi.ID_NONE
+						end
+						local ik = p.*.tok.kind
+						if ik == abi.TOK_RPAREN then
+							_consume_tok(p)
+							break
+						elseif ik == abi.TOK_NUMERAL then
+							local ioff = p.*.tok.offset as usize
+							local ilen = p.*.tok.length as usize
+							_consume_tok(p)
+							if idx_count >= 2 then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local v, ok = sfmt.parse_u64(&src[ioff], ilen)
+							if not ok then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							if idx_count == 0 then
+								idx0 = v
+							else
+								idx1 = v
+							end
+							idx_count = idx_count + 1
+						else
+							_err(p, ERR_SYNTAX)
+							return abi.ID_NONE
+						end
+					end
+					if (idx_count == 1) and _is_bv_const_name(p, ooff, olen) then
+						if (idx0 < 1) or (idx0 > MAX_WIDTH) then
+							_err(p, ERR_SYNTAX)
+							return abi.ID_NONE
+						end
+						local bvs = _mk_bv_sort(p, idx0 as u32)
+						if bvs == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+						local osym = _intern_span(p, ooff, olen)
+						if osym == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+						local bt = ast.mk_term_aux(actx, abi.EXPR_BV_LIT, bvs, osym, idx0 as u32)
+						if bt == abi.ID_NONE then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						val = bt
+						have_val = true
+						continue
+					else
+						_err(p, ERR_UNKNOWN_SYMBOL)
+						return abi.ID_NONE
+					end
+				else
+					_consume_tok(p)
+					local hsym = _intern_span(p, hoff, hlen)
+					if hsym == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local op: u32 = 0
+					local f0: u32 = 0
+					local f1: u32 = 0
+					local f2: u32 = 0
+					local f3: u32 = 0
+					local f4: u32 = 0
+					local f5: u32 = 0
+					if _tok_eq_cstr(p, hoff, hlen, &s_not[0]) then
+						op = OP_NOT
+					elseif _tok_eq_cstr(p, hoff, hlen, &s_and[0]) then
+						op = OP_AND
+					elseif _tok_eq_cstr(p, hoff, hlen, &s_or[0]) then
+						op = OP_OR
+					elseif _tok_eq_cstr(p, hoff, hlen, &s_xor[0]) then
+						op = OP_XOR
+					elseif _tok_eq_cstr(p, hoff, hlen, &s_implies[0]) then
+						op = OP_IMPLIES
+					elseif _tok_eq_cstr(p, hoff, hlen, &s_eq[0]) then
+						op = OP_EQ
+					elseif _tok_eq_cstr(p, hoff, hlen, &s_distinct[0]) then
+						op = OP_DISTINCT
+					elseif _tok_eq_cstr(p, hoff, hlen, &s_ite[0]) then
+						op = OP_ITE
+					else
+						local fd = sess.find_fun_decl(session, hsym)
+						if (fd as u64) ~= 0 then
+							if fd.*.arity == 0 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							op = OP_USER
+							f0 = hsym
+							f1 = fd.*.is_defined
+							f2 = fd.*.body_term
+							f3 = fd.*.ret_sort
+							f4 = fd.*.params_off
+							f5 = fd.*.arity
+						else
+							local th = _theory_kind(p, hoff, hlen)
+							if th ~= 0 then
+								op = OP_THEORY
+								f0 = hsym
+								f1 = th
+							else
+								_err(p, ERR_UNKNOWN_SYMBOL)
+								return abi.ID_NONE
+							end
+						end
+					end
+					local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
+					if (fp as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					frames_ptr = fp
+					frames_cap = fc
+					local frames = frames_ptr as *TFrame
+					local idx = frames_len
+					frames[idx].kind = FK_APP
+					frames[idx].op = op
+					frames[idx].f0 = f0
+					frames[idx].f1 = f1
+					frames[idx].f2 = f2
+					frames[idx].f3 = f3
+					frames[idx].f4 = f4
+					frames[idx].f5 = f5
+					frames[idx].arg_start = vals_len
+					frames[idx].arg_count = 0
+					frames[idx].sym_start = 0
+					frames[idx].sym_count = 0
+					frames[idx].state = 0
+					frames[idx].env_mark = 0
+					frames[idx].root = 0
+					frames[idx]._pad = 0
+					frames_len = frames_len + 1
+					continue
+				end
+			elseif nk == abi.TOK_LPAREN then
+				_consume_tok(p)
+				local qt: abi.Token
+				if not _expect_kind(p, abi.TOK_SYMBOL, &qt) then
+					return abi.ID_NONE
+				end
+				local qoff = qt.offset as usize
+				local qlen = qt.length as usize
+				if _tok_eq_cstr(p, qoff, qlen, &s_as[0]) then
+					local idt: abi.Token
+					if not _expect_kind(p, abi.TOK_SYMBOL, &idt) then
+						return abi.ID_NONE
+					end
+					local qsym = _intern_span(p, idt.offset as usize, idt.length as usize)
+					if qsym == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local as_sort = _parse_sort(p, 0 as *const u32, 0)
+					if as_sort == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					if not _expect_rparen(p) then
+						return abi.ID_NONE
+					end
+					local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
+					if (fp as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					frames_ptr = fp
+					frames_cap = fc
+					local frames = frames_ptr as *TFrame
+					local idx = frames_len
+					frames[idx].kind = FK_APP
+					frames[idx].op = OP_AS
+					frames[idx].f0 = qsym
+					frames[idx].f1 = as_sort
+					frames[idx].f2 = 0
+					frames[idx].f3 = 0
+					frames[idx].f4 = 0
+					frames[idx].f5 = 0
+					frames[idx].arg_start = vals_len
+					frames[idx].arg_count = 0
+					frames[idx].sym_start = 0
+					frames[idx].sym_count = 0
+					frames[idx].state = 0
+					frames[idx].env_mark = 0
+					frames[idx].root = 0
+					frames[idx]._pad = 0
+					frames_len = frames_len + 1
+					continue
+				elseif _tok_eq_cstr(p, qoff, qlen, &s_us[0]) then
+					local opt: abi.Token
+					if not _expect_kind(p, abi.TOK_SYMBOL, &opt) then
+						return abi.ID_NONE
+					end
+					local ooff = opt.offset as usize
+					local olen = opt.length as usize
+					local qidx = _indexed_kind(p, ooff, olen)
+					if qidx == 0 then
+						_err(p, ERR_UNKNOWN_SYMBOL)
+						return abi.ID_NONE
+					end
+					local qsym = _intern_span(p, ooff, olen)
+					if qsym == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local idx0: u64 = 0
+					local idx1: u64 = 0
+					local idx_count: u32 = 0
+					while true do
+						if not _ensure_tok(p) then
+							return abi.ID_NONE
+						end
+						local ik = p.*.tok.kind
+						if ik == abi.TOK_RPAREN then
+							_consume_tok(p)
+							break
+						elseif ik == abi.TOK_NUMERAL then
+							local ioff = p.*.tok.offset as usize
+							local ilen = p.*.tok.length as usize
+							_consume_tok(p)
+							if idx_count >= 2 then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							local v, ok = sfmt.parse_u64(&src[ioff], ilen)
+							if not ok then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							if idx_count == 0 then
+								idx0 = v
+							else
+								idx1 = v
+							end
+							idx_count = idx_count + 1
+						else
+							_err(p, ERR_SYNTAX)
+							return abi.ID_NONE
+						end
+					end
+					if (qidx == QIDX_EXTRACT) and (idx_count ~= 2) then
+						_err(p, ERR_ARITY)
+						return abi.ID_NONE
+					end
+					if (qidx ~= QIDX_EXTRACT) and (idx_count ~= 1) then
+						_err(p, ERR_ARITY)
+						return abi.ID_NONE
+					end
+					if (idx0 > MAX_WIDTH) or (idx1 > MAX_WIDTH) then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
+					if (fp as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					frames_ptr = fp
+					frames_cap = fc
+					local frames = frames_ptr as *TFrame
+					local idx = frames_len
+					frames[idx].kind = FK_APP
+					frames[idx].op = OP_INDEXED
+					frames[idx].f0 = qsym
+					frames[idx].f1 = qidx
+					frames[idx].f2 = idx0 as u32
+					frames[idx].f3 = idx1 as u32
+					frames[idx].f4 = 0
+					frames[idx].f5 = 0
+					frames[idx].arg_start = vals_len
+					frames[idx].arg_count = 0
+					frames[idx].sym_start = 0
+					frames[idx].sym_count = 0
+					frames[idx].state = 0
+					frames[idx].env_mark = 0
+					frames[idx].root = 0
+					frames[idx]._pad = 0
+					frames_len = frames_len + 1
+					continue
+				else
+					_err(p, ERR_SYNTAX)
+					return abi.ID_NONE
+				end
+			else
+				_err(p, ERR_SYNTAX)
+				return abi.ID_NONE
+			end
+		elseif tk == abi.TOK_SYMBOL then
+			local off = p.*.tok.offset as usize
+			local len = p.*.tok.length as usize
+			if _tok_eq_cstr(p, off, len, &s_true[0]) then
+				_consume_tok(p)
+				val = actx.*.true_term
+				have_val = true
+				continue
+			elseif _tok_eq_cstr(p, off, len, &s_false[0]) then
+				_consume_tok(p)
+				val = actx.*.false_term
+				have_val = true
+				continue
+			else
+				_consume_tok(p)
+				local sym = _intern_span(p, off, len)
+				if sym == abi.ID_NONE then
+					return abi.ID_NONE
+				end
+				local lt = _env_lookup(p, sym)
+				if lt ~= abi.ID_NONE then
+					val = lt
+					have_val = true
+					continue
+				end
+				local fd = sess.find_fun_decl(session, sym)
+				if (fd as u64) ~= 0 then
+					if fd.*.arity ~= 0 then
+						_err(p, ERR_FUN_ARGS)
+						return abi.ID_NONE
+					end
+					local ct = fd.*.const_term
+					if ct == abi.ID_NONE then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					val = ct
+					have_val = true
+					continue
+				else
+					_err(p, ERR_UNKNOWN_SYMBOL)
+					return abi.ID_NONE
+				end
+			end
+		elseif tk == abi.TOK_NUMERAL then
+			local off = p.*.tok.offset as usize
+			local len = p.*.tok.length as usize
+			_consume_tok(p)
+			local sym = ast.intern_sym(actx, &src[off], len)
+			if sym == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			local ints = _mk_prim_sort(p, abi.SORT_INT, 0, 0)
+			if ints == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			local ntid = ast.mk_term(actx, abi.EXPR_NUMERAL, ints, sym, 0 as *const u32, 0)
+			if ntid == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			val = ntid
+			have_val = true
+			continue
+		elseif tk == abi.TOK_DECIMAL then
+			local off = p.*.tok.offset as usize
+			local len = p.*.tok.length as usize
+			_consume_tok(p)
+			local sym = ast.intern_sym(actx, &src[off], len)
+			if sym == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			local rs = _mk_prim_sort(p, abi.SORT_REAL, 0, 0)
+			if rs == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			local dtid = ast.mk_term(actx, abi.EXPR_DECIMAL, rs, sym, 0 as *const u32, 0)
+			if dtid == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			val = dtid
+			have_val = true
+			continue
+		elseif tk == abi.TOK_HEX then
+			local off = p.*.tok.offset as usize
+			local len = p.*.tok.length as usize
+			_consume_tok(p)
+			local w64 = ((len - 2) as u64) * 4
+			if (w64 < 1) or (w64 > MAX_WIDTH) then
+				_err(p, ERR_SYNTAX)
+				return abi.ID_NONE
+			end
+			local bvs = _mk_bv_sort(p, w64 as u32)
+			if bvs == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			local sym = ast.intern_sym(actx, &src[off], len)
+			if sym == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			local htid = ast.mk_term_aux(actx, abi.EXPR_BV_LIT, bvs, sym, w64 as u32)
+			if htid == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			val = htid
+			have_val = true
+			continue
+		elseif tk == abi.TOK_BIN then
+			local off = p.*.tok.offset as usize
+			local len = p.*.tok.length as usize
+			_consume_tok(p)
+			local w64 = (len - 2) as u64
+			if (w64 < 1) or (w64 > MAX_WIDTH) then
+				_err(p, ERR_SYNTAX)
+				return abi.ID_NONE
+			end
+			local bvs = _mk_bv_sort(p, w64 as u32)
+			if bvs == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			local sym = ast.intern_sym(actx, &src[off], len)
+			if sym == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			local btid = ast.mk_term_aux(actx, abi.EXPR_BV_LIT, bvs, sym, w64 as u32)
+			if btid == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			val = btid
+			have_val = true
+			continue
+		elseif tk == abi.TOK_STRING then
+			local off = p.*.tok.offset as usize
+			local len = p.*.tok.length as usize
+			_consume_tok(p)
+			local sym = ast.intern_sym(actx, &src[off], len)
+			if sym == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			local ss = _mk_prim_sort(p, abi.SORT_STRING, 0, 0)
+			if ss == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			local stid = ast.mk_term(actx, abi.EXPR_STRING_LIT, ss, sym, 0 as *const u32, 0)
+			if stid == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			val = stid
+			have_val = true
+			continue
+		else
+			if tk == abi.TOK_EOF then
+				_err(p, ERR_UNEXPECTED_EOF)
+			else
+				_err(p, ERR_SYNTAX)
+			end
+			return abi.ID_NONE
+		end
+	end
+end
+
+// ============================================================================
+// SMT-LIB 2.6 Command Handlers
+// ============================================================================
+
+function _cmd_set_logic(p: *PState): bool
+	local tk: abi.Token
+	if not _expect_kind(p, abi.TOK_SYMBOL, &tk) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	session.*.has_logic = 1
+	if not _expect_rparen(p) then
+		return false
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_set_option(p: *PState): bool
+	local kw: abi.Token
+	if not _expect_kind(p, abi.TOK_KEYWORD, &kw) then
+		return false
+	end
+	local ko = kw.offset as usize
+	local kl = kw.length as usize
+	local session = p.*.sess as *abi.SmtSession
+	local s_ps = ":print-success"
+	local s_pm = ":produce-models"
+	local s_pc = ":produce-unsat-cores"
+	local s_true = "true"
+	local s_false = "false"
+	if _tok_eq_cstr(p, ko, kl, &s_ps[0]) or _tok_eq_cstr(p, ko, kl, &s_pm[0]) or _tok_eq_cstr(p, ko, kl, &s_pc[0]) then
+		local vt: abi.Token
+		if not _expect_kind(p, abi.TOK_SYMBOL, &vt) then
+			return false
+		end
+		local vo = vt.offset as usize
+		local vl = vt.length as usize
+		local bval: u32 = 0
+		if _tok_eq_cstr(p, vo, vl, &s_true[0]) then
+			bval = 1
+		elseif _tok_eq_cstr(p, vo, vl, &s_false[0]) then
+			bval = 0
+		else
+			return _fail(p, ERR_SYNTAX)
+		end
+		if _tok_eq_cstr(p, ko, kl, &s_ps[0]) then
+			session.*.print_success = bval
+		elseif _tok_eq_cstr(p, ko, kl, &s_pm[0]) then
+			session.*.produce_models = bval
+		else
+			session.*.produce_cores = bval
+		end
+	else
+		if not _ensure_tok(p) then
+			return false
+		end
+		local k2 = p.*.tok.kind
+		if (k2 ~= abi.TOK_RPAREN) and (k2 ~= abi.TOK_EOF) then
+			if not _skip_value(p) then
+				return false
+			end
+		end
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_set_info(p: *PState): bool
+	local kw: abi.Token
+	if not _expect_kind(p, abi.TOK_KEYWORD, &kw) then
+		return false
+	end
+	if not _ensure_tok(p) then
+		return false
+	end
+	if p.*.tok.kind ~= abi.TOK_RPAREN then
+		if not _skip_value(p) then
+			return false
+		end
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_echo(p: *PState): bool
+	local tk: abi.Token
+	if not _expect_kind(p, abi.TOK_STRING, &tk) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	local out = session.*.out as *abi.OutBuf
+	local src = p.*.src as *const u8
+	local off = tk.offset as usize
+	local len = tk.length as usize
+	if len >= 2 then
+		local endi = len - 1
+		local i: usize = 1
+		while i < endi do
+			local ch = src[off + i]
+			if ch == 34 then
+				if not hsh.out_byte(out, 34) then
+					return _fail(p, ERR_INTERNAL)
+				end
+				if ((i + 1) < endi) and (src[off + i + 1] == 34) then
+					i = i + 2
+				else
+					i = i + 1
+				end
+			else
+				if not hsh.out_byte(out, ch) then
+					return _fail(p, ERR_INTERNAL)
+				end
+				i = i + 1
+			end
+		end
+	end
+	if not hsh.out_byte(out, 10) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	return _expect_rparen(p)
+end
+
+function _cmd_declare_sort(p: *PState): bool
+	local st: abi.Token
+	if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
+		return false
+	end
+	local sym = _intern_span(p, st.offset as usize, st.length as usize)
+	if sym == abi.ID_NONE then
+		return false
+	end
+	local nt: abi.Token
+	if not _expect_kind(p, abi.TOK_NUMERAL, &nt) then
+		return false
+	end
+	local v, ok = _num_from_tok(p, &nt)
+	if not ok then
+		return false
+	end
+	if v > (MAX_ITEMS as u64) then
+		return _fail(p, ERR_ARITY)
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.declare_sort(session, sym, v as u32) then
+		return _fail(p, ERR_ALREADY_DECLARED)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_define_sort(p: *PState): bool
+	local st: abi.Token
+	if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
+		return false
+	end
+	local sym = _intern_span(p, st.offset as usize, st.length as usize)
+	if sym == abi.ID_NONE then
+		return false
+	end
+	local lpt: abi.Token
+	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
+		return false
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local params_ptr: *u8 = 0 as *u8
+	local params_cap: u32 = 0
+	local nparams: u32 = 0
+	defer seg.seg_free(a, params_ptr)
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		local kk = p.*.tok.kind
+		if kk == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		if kk ~= abi.TOK_SYMBOL then
+			return _fail(p, ERR_SYNTAX)
+		end
+		local po = p.*.tok.offset as usize
+		local pl = p.*.tok.length as usize
+		_consume_tok(p)
+		local psym = _intern_span(p, po, pl)
+		if psym == abi.ID_NONE then
+			return false
+		end
+		local arr = params_ptr as *const u32
+		local j: u32 = 0
+		while j < nparams do
+			if arr[j] == psym then
+				return _fail(p, ERR_DUPLICATE)
+			end
+			j = j + 1
+		end
+		local np, nc = _grow_bytes(a, params_ptr, params_cap, nparams + 1, 4)
+		if (np as u64) == 0 then
+			return _fail(p, ERR_INTERNAL)
+		end
+		params_ptr = np
+		params_cap = nc
+		local arrw = params_ptr as *u32
+		arrw[nparams] = psym
+		nparams = nparams + 1
+	end
+	local body_sort = _parse_sort(p, params_ptr as *const u32, nparams)
+	if body_sort == abi.ID_NONE then
+		return false
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.define_sort(session, sym, nparams, body_sort) then
+		return _fail(p, ERR_ALREADY_DECLARED)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_declare_const(p: *PState): bool
+	local st: abi.Token
+	if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
+		return false
+	end
+	local sym = _intern_span(p, st.offset as usize, st.length as usize)
+	if sym == abi.ID_NONE then
+		return false
+	end
+	local srt = _parse_sort(p, 0 as *const u32, 0)
+	if srt == abi.ID_NONE then
+		return false
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.declare_fun(session, sym, 0 as *const u32, 0, srt) then
+		return _fail(p, ERR_ALREADY_DECLARED)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_declare_fun(p: *PState): bool
+	local st: abi.Token
+	if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
+		return false
+	end
+	local sym = _intern_span(p, st.offset as usize, st.length as usize)
+	if sym == abi.ID_NONE then
+		return false
+	end
+	local lpt: abi.Token
+	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
+		return false
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local psorts_ptr: *u8 = 0 as *u8
+	local psorts_cap: u32 = 0
+	local arity: u32 = 0
+	defer seg.seg_free(a, psorts_ptr)
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		if p.*.tok.kind == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		local srt = _parse_sort(p, 0 as *const u32, 0)
+		if srt == abi.ID_NONE then
+			return false
+		end
+		local np, nc = _grow_bytes(a, psorts_ptr, psorts_cap, arity + 1, 4)
+		if (np as u64) == 0 then
+			return _fail(p, ERR_INTERNAL)
+		end
+		psorts_ptr = np
+		psorts_cap = nc
+		local arr = psorts_ptr as *u32
+		arr[arity] = srt
+		arity = arity + 1
+	end
+	local ret_sort = _parse_sort(p, 0 as *const u32, 0)
+	if ret_sort == abi.ID_NONE then
+		return false
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.declare_fun(session, sym, psorts_ptr as *const u32, arity, ret_sort) then
+		return _fail(p, ERR_ALREADY_DECLARED)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_define_fun(p: *PState): bool
+	local st: abi.Token
+	if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
+		return false
+	end
+	local sym = _intern_span(p, st.offset as usize, st.length as usize)
+	if sym == abi.ID_NONE then
+		return false
+	end
+	local lpt: abi.Token
+	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
+		return false
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local psyms_ptr: *u8 = 0 as *u8
+	local psyms_cap: u32 = 0
+	defer seg.seg_free(a, psyms_ptr)
+	local psorts_ptr: *u8 = 0 as *u8
+	local psorts_cap: u32 = 0
+	defer seg.seg_free(a, psorts_ptr)
+	local nparams: u32 = 0
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		if p.*.tok.kind == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		local pair_open: abi.Token
+		if not _expect_kind(p, abi.TOK_LPAREN, &pair_open) then
+			return false
+		end
+		local pnt: abi.Token
+		if not _expect_kind(p, abi.TOK_SYMBOL, &pnt) then
+			return false
+		end
+		local psym = _intern_span(p, pnt.offset as usize, pnt.length as usize)
+		if psym == abi.ID_NONE then
+			return false
+		end
+		local existing = psyms_ptr as *const u32
+		local j: u32 = 0
+		while j < nparams do
+			if existing[j] == psym then
+				return _fail(p, ERR_DUPLICATE)
+			end
+			j = j + 1
+		end
+		local psort = _parse_sort(p, 0 as *const u32, 0)
+		if psort == abi.ID_NONE then
+			return false
+		end
+		local pair_close: abi.Token
+		if not _expect_kind(p, abi.TOK_RPAREN, &pair_close) then
+			return false
+		end
+		local np1, nc1 = _grow_bytes(a, psyms_ptr, psyms_cap, nparams + 1, 4)
+		if (np1 as u64) == 0 then
+			return _fail(p, ERR_INTERNAL)
+		end
+		psyms_ptr = np1
+		psyms_cap = nc1
+		local arr_s = psyms_ptr as *u32
+		arr_s[nparams] = psym
+		local np2, nc2 = _grow_bytes(a, psorts_ptr, psorts_cap, nparams + 1, 4)
+		if (np2 as u64) == 0 then
+			return _fail(p, ERR_INTERNAL)
+		end
+		psorts_ptr = np2
+		psorts_cap = nc2
+		local arr_t = psorts_ptr as *u32
+		arr_t[nparams] = psort
+		nparams = nparams + 1
+	end
+	local ret_sort = _parse_sort(p, 0 as *const u32, 0)
+	if ret_sort == abi.ID_NONE then
+		return false
+	end
+	local actx = p.*.actx as *abi.AstContext
+	local mark = p.*.env_len
+	local psorts = psorts_ptr as *const u32
+	local psyms = psyms_ptr as *const u32
+	local i: u32 = 0
+	while i < nparams do
+		local ptid = ast.mk_param(actx, i, psorts[i])
+		if ptid == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			return false
+		end
+		if not _env_push(p, psyms[i], ptid) then
+			_err(p, ERR_INTERNAL)
+			return false
+		end
+		i = i + 1
+	end
+	local body = _parse_term(p, false)
+	p.*.env_len = mark
+	if body == abi.ID_NONE then
+		return false
+	end
+	if ast.sort_of(actx, body) ~= ret_sort then
+		return _fail(p, ERR_SORT_MISMATCH)
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.define_fun(session, sym, psorts_ptr as *const u32, nparams, ret_sort, body) then
+		return _fail(p, ERR_ALREADY_DECLARED)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_assert(p: *PState): bool
+	p.*.named_sym = abi.ID_NONE
+	local term = _parse_term(p, true)
+	if term == abi.ID_NONE then
+		return false
+	end
+	local actx = p.*.actx as *abi.AstContext
+	if ast.sort_of(actx, term) ~= actx.*.bool_sort then
+		return _fail(p, ERR_SORT_MISMATCH)
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.add_assert(session, term, p.*.named_sym) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_push(p: *PState): bool
+	if not _ensure_tok(p) then
+		return false
+	end
+	local n: u32 = 1
+	if p.*.tok.kind ~= abi.TOK_RPAREN then
+		local nt: abi.Token
+		if not _expect_kind(p, abi.TOK_NUMERAL, &nt) then
+			return false
+		end
+		local v, ok = _num_from_tok(p, &nt)
+		if not ok then
+			return false
+		end
+		if v > 0xffffffff then
+			return _fail(p, ERR_SYNTAX)
+		end
+		n = v as u32
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.scope_push(session, n) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_pop(p: *PState): bool
+	if not _ensure_tok(p) then
+		return false
+	end
+	local n: u32 = 1
+	if p.*.tok.kind ~= abi.TOK_RPAREN then
+		local nt: abi.Token
+		if not _expect_kind(p, abi.TOK_NUMERAL, &nt) then
+			return false
+		end
+		local v, ok = _num_from_tok(p, &nt)
+		if not ok then
+			return false
+		end
+		if v > 0xffffffff then
+			return _fail(p, ERR_SYNTAX)
+		end
+		n = v as u32
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.scope_pop(session, n) then
+		return _fail(p, ERR_SCOPE)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_check_sat(p: *PState): bool
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	local status = sess.check_sat(session)
+	if status == abi.STATUS_ERR then
+		p.*.emitted = 1
+		return false
+	end
+	return true
+end
+
+function _cmd_check_sat_assuming(p: *PState): bool
+	local lpt: abi.Token
+	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
+		return false
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local terms_ptr: *u8 = 0 as *u8
+	local terms_cap: u32 = 0
+	local count: u32 = 0
+	defer seg.seg_free(a, terms_ptr)
+	local actx = p.*.actx as *abi.AstContext
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		if p.*.tok.kind == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		local tid = _parse_term(p, false)
+		if tid == abi.ID_NONE then
+			return false
+		end
+		if ast.sort_of(actx, tid) ~= actx.*.bool_sort then
+			return _fail(p, ERR_SORT_MISMATCH)
+		end
+		local np, nc = _grow_bytes(a, terms_ptr, terms_cap, count + 1, 4)
+		if (np as u64) == 0 then
+			return _fail(p, ERR_INTERNAL)
+		end
+		terms_ptr = np
+		terms_cap = nc
+		local arr = terms_ptr as *u32
+		arr[count] = tid
+		count = count + 1
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	local status = sess.check_sat_assuming(session, terms_ptr as *const u32, count)
+	if status == abi.STATUS_ERR then
+		p.*.emitted = 1
+		return false
+	end
+	return true
+end
+
+function _cmd_get_model(p: *PState): bool
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.cmd_get_model(session) then
+		p.*.emitted = 1
+		return false
+	end
+	return true
+end
+
+function _cmd_get_value(p: *PState): bool
+	local session = p.*.sess as *abi.SmtSession
+	if session.*.last_status ~= abi.STATUS_SAT then
+		return _fail(p, ERR_MODEL)
+	end
+	local lpt: abi.Token
+	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
+		return false
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local tids_ptr: *u8 = 0 as *u8
+	local tids_cap: u32 = 0
+	defer seg.seg_free(a, tids_ptr)
+	local spans_ptr: *u8 = 0 as *u8
+	local spans_cap: u32 = 0
+	defer seg.seg_free(a, spans_ptr)
+	local vals_ptr: *u8 = 0 as *u8
+	local vals_cap: u32 = 0
+	defer seg.seg_free(a, vals_ptr)
+	local count: u32 = 0
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		if p.*.tok.kind == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		local start_off = p.*.tok.offset
+		local tid = _parse_term(p, false)
+		if tid == abi.ID_NONE then
+			return false
+		end
+		local end_off = p.*.last_end
+		if end_off < start_off then
+			return _fail(p, ERR_INTERNAL)
+		end
+		local ev, eok = sess.eval_model_bool(session, tid)
+		if not eok then
+			return _fail(p, ERR_MODEL)
+		end
+		local np1, nc1 = _grow_bytes(a, tids_ptr, tids_cap, count + 1, 4)
+		if (np1 as u64) == 0 then
+			return _fail(p, ERR_INTERNAL)
+		end
+		tids_ptr = np1
+		tids_cap = nc1
+		local tarr = tids_ptr as *u32
+		tarr[count] = tid
+		local need_spans = (count * 2) + 2
+		if need_spans < count then
+			return _fail(p, ERR_INTERNAL)
+		end
+		local np2, nc2 = _grow_bytes(a, spans_ptr, spans_cap, need_spans, 8)
+		if (np2 as u64) == 0 then
+			return _fail(p, ERR_INTERNAL)
+		end
+		spans_ptr = np2
+		spans_cap = nc2
+		local sarr = spans_ptr as *u64
+		sarr[count * 2] = start_off
+		sarr[(count * 2) + 1] = end_off - start_off
+		local np3, nc3 = _grow_bytes(a, vals_ptr, vals_cap, count + 1, 1)
+		if (np3 as u64) == 0 then
+			return _fail(p, ERR_INTERNAL)
+		end
+		vals_ptr = np3
+		vals_cap = nc3
+		local varr = vals_ptr as *u8
+		varr[count] = ev
+		count = count + 1
+	end
+	if count == 0 then
+		return _fail(p, ERR_SYNTAX)
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local out = session.*.out as *abi.OutBuf
+	local src = p.*.src as *const u8
+	local s_true = " true)"
+	local s_false = " false)"
+	local s_end = ")\n"
+	if not hsh.out_byte(out, 40) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	local tids = tids_ptr as *const u32
+	local spans = spans_ptr as *const u64
+	local vs = vals_ptr as *const u8
+	local i: u32 = 0
+	while i < count do
+		if i > 0 then
+			if not hsh.out_byte(out, 32) then
+				return _fail(p, ERR_INTERNAL)
+			end
+		end
+		if not hsh.out_byte(out, 40) then
+			return _fail(p, ERR_INTERNAL)
+		end
+		local soff = spans[i * 2] as usize
+		local slen = spans[(i * 2) + 1] as usize
+		if not hsh.out_bytes(out, &src[soff], slen) then
+			return _fail(p, ERR_INTERNAL)
+		end
+		if vs[i] == abi.VAL_TRUE then
+			if not hsh.out_cstr(out, &s_true[0]) then
+				return _fail(p, ERR_INTERNAL)
+			end
+		else
+			if not hsh.out_cstr(out, &s_false[0]) then
+				return _fail(p, ERR_INTERNAL)
+			end
+		end
+		i = i + 1
+	end
+	if not hsh.out_cstr(out, &s_end[0]) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	return true
+end
+
+function _cmd_get_unsat_core(p: *PState): bool
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.cmd_get_unsat_core(session) then
+		p.*.emitted = 1
+		return false
+	end
+	return true
+end
+
+function _cmd_reset(p: *PState): bool
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.reset(session) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	p.*.actx = session.*.ast
+	p.*.env_len = 0
+	p.*.named_sym = abi.ID_NONE
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_reset_assertions(p: *PState): bool
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.reset_assertions(session) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_exit(p: *PState): bool
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	session.*.should_exit = 1
+	sess.emit_success(session)
+	return true
+end
+
+// ============================================================================
+// Command Loop & Script Execution
+// ============================================================================
+
+function _execute_script(p: *PState): bool
+	local s_set_logic = "set-logic"
+	local s_set_option = "set-option"
+	local s_set_info = "set-info"
+	local s_echo = "echo"
+	local s_declare_sort = "declare-sort"
+	local s_define_sort = "define-sort"
+	local s_declare_const = "declare-const"
+	local s_declare_fun = "declare-fun"
+	local s_define_fun = "define-fun"
+	local s_assert = "assert"
+	local s_push = "push"
+	local s_pop = "pop"
+	local s_check_sat = "check-sat"
+	local s_check_sat_assuming = "check-sat-assuming"
+	local s_get_model = "get-model"
+	local s_get_value = "get-value"
+	local s_get_unsat_core = "get-unsat-core"
+	local s_reset = "reset"
+	local s_reset_assertions = "reset-assertions"
+	local s_exit = "exit"
+	local session = p.*.sess as *abi.SmtSession
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		local k = p.*.tok.kind
+		if k == abi.TOK_EOF then
+			return true
+		end
+		if k ~= abi.TOK_LPAREN then
+			return _fail(p, ERR_SYNTAX)
+		end
+		_consume_tok(p)
+		if not _ensure_tok(p) then
+			return false
+		end
+		if p.*.tok.kind ~= abi.TOK_SYMBOL then
+			return _fail(p, ERR_SYNTAX)
+		end
+		local co = p.*.tok.offset as usize
+		local cl = p.*.tok.length as usize
+		_consume_tok(p)
+		local ok = false
+		if _tok_eq_cstr(p, co, cl, &s_set_logic[0]) then
+			ok = _cmd_set_logic(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_set_option[0]) then
+			ok = _cmd_set_option(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_set_info[0]) then
+			ok = _cmd_set_info(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_echo[0]) then
+			ok = _cmd_echo(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_declare_sort[0]) then
+			ok = _cmd_declare_sort(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_define_sort[0]) then
+			ok = _cmd_define_sort(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_declare_const[0]) then
+			ok = _cmd_declare_const(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_declare_fun[0]) then
+			ok = _cmd_declare_fun(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_define_fun[0]) then
+			ok = _cmd_define_fun(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_assert[0]) then
+			ok = _cmd_assert(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_push[0]) then
+			ok = _cmd_push(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_pop[0]) then
+			ok = _cmd_pop(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_check_sat[0]) then
+			ok = _cmd_check_sat(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_check_sat_assuming[0]) then
+			ok = _cmd_check_sat_assuming(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_get_model[0]) then
+			ok = _cmd_get_model(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_get_value[0]) then
+			ok = _cmd_get_value(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_get_unsat_core[0]) then
+			ok = _cmd_get_unsat_core(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_reset[0]) then
+			ok = _cmd_reset(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_reset_assertions[0]) then
+			ok = _cmd_reset_assertions(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_exit[0]) then
+			ok = _cmd_exit(p)
+		else
+			return _fail(p, ERR_UNKNOWN_CMD)
+		end
+		if not ok then
+			return false
+		end
+		if session.*.should_exit ~= 0 then
+			return true
+		end
+	end
+end
+
+function _emit_p_error(p: *PState)
+	local session = p.*.sess as *abi.SmtSession
+	local code = p.*.err_code
+	if code == ERR_LEX then
+		local m = "lexical error"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_UNKNOWN_SYMBOL then
+		local m = "unknown symbol"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_UNKNOWN_SORT then
+		local m = "unknown sort"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_SORT_MISMATCH then
+		local m = "sort mismatch"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_ARITY then
+		local m = "arity mismatch"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_DUPLICATE then
+		local m = "duplicate binding"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_UNEXPECTED_EOF then
+		local m = "unexpected end of input"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_INTERNAL then
+		local m = "internal error"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_MODEL then
+		local m = "model is not available"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_SCOPE then
+		local m = "pop exceeds scope depth"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_FUN_ARGS then
+		local m = "function requires arguments"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_ALREADY_DECLARED then
+		local m = "symbol already declared"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_UNKNOWN_CMD then
+		local m = "unknown command"
+		sess.emit_error(session, &m[0])
+	else
+		local m = "syntax error"
+		sess.emit_error(session, &m[0])
+	end
+end
+
+// ============================================================================
+// Public Entry Point
+// ============================================================================
+
+export function run_script(session: *abi.SmtSession, src: *const u8, len: usize): bool
+	if (session as u64) == 0 then
+		return false
+	end
+	if (len > 0) and ((src as u64) == 0) then
+		local em = "invalid source"
+		sess.emit_error(session, &em[0])
+		return false
+	end
+	local p: PState
+	_init_pstate(&p, session, src, len)
+	local ok = _execute_script(&p)
+	if not ok then
+		if p.emitted == 0 then
+			_emit_p_error(&p)
+		end
+	end
+	if p.env ~= 0 then
+		local a = session.*.alloc as *seg.SegAlloc
+		seg.seg_free(a, p.env as *u8)
+		p.env = 0
+	end
+	return ok
+end
+
+end

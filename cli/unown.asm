@@ -11,10 +11,15 @@ import "std/fmt.asm" as sfmt
 
 import "unown/host/os_bridge.asm" as host_os
 import "build/asm/unown/core/arena.asm" as arena
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/smt2/lexer.asm" as lexer
 import "build/asm/unown/proof/drat.asm" as drat
+import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/sat/cdcl.asm" as cdcl
 import "build/asm/unown/sat/dimacs.asm" as dimacs
+import "build/asm/unown/smt2/session.asm" as smtsess
+import "build/asm/unown/smt2/parser.asm" as smtparse
 import "build/asm/cli/main.asm" as climain
 
 org host.ORG_BASE
@@ -36,10 +41,17 @@ emit sfmt.text
 emit host_os.text
 
 emit arena.text
+emit hsh.text
+emit ast.text
 emit lexer.text
 emit drat.text
+emit mchk.text
 emit cdcl.text
 emit dimacs.text
+emit smtsess.text
+emit smtsess.rodata
+emit smtparse.text
+emit smtparse.rodata
 emit climain.text
 emit climain.rodata
 

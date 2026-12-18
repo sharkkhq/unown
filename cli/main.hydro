@@ -8,7 +8,11 @@ import "unown/host/os_bridge.asm" as host
 import "std/alloc/seg.asm" as seg
 import "std/fmt.asm" as sfmt
 import "build/asm/unown/core/arena.asm" as arena
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/smt2/lexer.asm" as lexer
+import "build/asm/unown/smt2/session.asm" as smtsess
+import "build/asm/unown/smt2/parser.asm" as smtparse
 import "build/asm/unown/sat/cdcl.asm" as sat
 import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/sat/dimacs.asm" as dimacs
@@ -51,7 +55,7 @@ function _write_u64(fd: i64, val: u64)
 end
 
 function _print_version()
-	local msg = "unown 0.1.0 (M1 — pure Sapphire/Hydro SMT/SAT solver)\n"
+	local msg = "unown 0.1.0 (M2 — pure Sapphire/Hydro SMT/SAT solver)\n"
 	_write_cstr(1, &msg[0])
 end
 
@@ -116,105 +120,34 @@ function _read_all_file(path: *const u8): (*u8, usize)
 	return ptr, got as usize
 end
 
-// Skip balanced S-expression tokens until matching ')' at depth 0.
-function _skip_rest_of_cmd(lex: *abi.Lexer, depth_in: u64): bool
-	local tok: abi.Token
-	local depth = depth_in
-	while depth > 0 do
-		local k = lexer.next_token(lex, &tok)
-		if k == abi.TOK_EOF then
-			return false
-		end
-		if k == abi.TOK_ERROR then
-			return false
-		end
-		if k == abi.TOK_LPAREN then
-			depth = depth + 1
-		elseif k == abi.TOK_RPAREN then
-			depth = depth - 1
-		end
-	end
-	return true
-end
-
-// Print an SMT-LIB2 string token unescaping "" -> "
-function _print_smt_string(src: *const u8, tok: *const abi.Token)
-	local off = tok.*.offset as usize
-	local len = tok.*.length as usize
-	if len < 2 then
-		return
-	end
-	local i: usize = 1
-	local end_i = len - 1
-	local nl: u8 = 10
-	while i < end_i do
-		local ch = src[off + i]
-		if (ch == 34) and ((i + 1) < end_i) and (src[off + i + 1] == 34) then
-			_write_str(1, &src[off + i], 1)
-			i = i + 2
-		else
-			_write_str(1, &src[off + i], 1)
-			i = i + 1
-		end
-	end
-	_write_str(1, &nl, 1)
-end
-
-// Execute SMT-LIB 2.6 command loop (strictly fail-closed until M2 parser/AST lands).
+// Execute full SMT-LIB 2.6 script via L1 freestanding parser + session + QF_BOOL CDCL + model_check.
 function _run_smt2(src: *const u8, len: usize): i64
-	local lex: abi.Lexer
-	local tok: abi.Token
-	lexer.init(&lex, src, len)
+	local alloc: seg.SegAlloc
+	if not host.host_seg_init(&alloc) then
+		local e0 = "error: allocator initialization failed\n"
+		_write_cstr(2, &e0[0])
+		return 1
+	end
+	defer seg.seg_destroy(&alloc)
 
-	local s_echo = "echo"
-	local s_exit = "exit"
-	local s_chksat = "check-sat"
-	local s_chkass = "check-sat-assuming"
-	local s_unk = "unknown\n"
-	local s_err_syn = "(error \"syntax error\")\n"
+	local out: abi.OutBuf
+	hsh.out_init(&out, &alloc)
+	defer hsh.out_free(&out)
 
-	while true do
-		local k = lexer.next_token(&lex, &tok)
-		if k == abi.TOK_EOF then
-			return 0
-		end
-		if k ~= abi.TOK_LPAREN then
-			_write_cstr(1, &s_err_syn[0])
-			return 1
-		end
-		local ck = lexer.next_token(&lex, &tok)
-		if ck ~= abi.TOK_SYMBOL then
-			_write_cstr(1, &s_err_syn[0])
-			return 1
-		end
+	local sess: abi.SmtSession
+	if not smtsess.init(&sess, &alloc, &out) then
+		local e1 = "error: SMT session initialization failed\n"
+		_write_cstr(2, &e1[0])
+		return 1
+	end
+	defer smtsess.destroy(&sess)
 
-		if lexer.token_eq(src, &tok, &s_exit[0], 4) then
-			local _ = _skip_rest_of_cmd(&lex, 1)
-			return 0
-		elseif lexer.token_eq(src, &tok, &s_echo[0], 4) then
-			local arg: abi.Token
-			local ak = lexer.next_token(&lex, &arg)
-			if ak ~= abi.TOK_STRING then
-				_write_cstr(1, &s_err_syn[0])
-				return 1
-			end
-			_print_smt_string(src, &arg)
-			if not _skip_rest_of_cmd(&lex, 1) then
-				_write_cstr(1, &s_err_syn[0])
-				return 1
-			end
-		elseif lexer.token_eq(src, &tok, &s_chksat[0], 9) or lexer.token_eq(src, &tok, &s_chkass[0], 18) then
-			if not _skip_rest_of_cmd(&lex, 1) then
-				_write_cstr(1, &s_err_syn[0])
-				return 1
-			end
-			_write_cstr(1, &s_unk[0])
-		else
-			if not _skip_rest_of_cmd(&lex, 1) then
-				_write_cstr(1, &s_err_syn[0])
-				return 1
-			end
-		end
+	local ok = smtparse.run_script(&sess, src, len)
+	if out.len > 0 then
+		_write_str(1, out.data as *const u8, out.len as usize)
+	end
+	if not ok then
+		return 1
 	end
 	return 0
 end
