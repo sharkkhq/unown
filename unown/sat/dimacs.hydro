@@ -1,0 +1,426 @@
+// unown/sat/dimacs.hydro — Layer 1: Uncapped DIMACS CNF Parser & Model Formatter
+// Zero OS syscalls, zero global mutable state, 0 bytes emitted on import.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/fmt.asm" as sfmt
+import "build/asm/unown/proof/drat.asm" as drat
+
+const MAX_CAP: u32 = 0x3fffffff
+const MAX_INT: u32 = 0x3fffffff
+const SIGN_BIT: u32 = 0x80000000
+
+struct Scratch
+	data: u64
+	len:  u32
+	cap:  u32
+end
+
+struct OutBuf
+	data: u64
+	len:  u64
+	cap:  u64
+end
+
+region text
+
+function _is_ws(ch: u8): bool
+	return (ch == 32) or (ch == 9) or (ch == 10) or (ch == 13)
+end
+
+function _is_digit(ch: u8): bool
+	return (ch >= 48) and (ch <= 57)
+end
+
+function _scratch_add(s: *Scratch, lit: u32, alloc: *seg.SegAlloc): bool
+	if s.*.len >= MAX_CAP then
+		return false
+	end
+	if (s.*.len + 1) > s.*.cap then
+		local ncap: u64 = s.*.cap as u64
+		if ncap == 0 then
+			ncap = 16
+		end
+		while ncap < ((s.*.len + 1) as u64) do
+			if ncap > (MAX_CAP as u64) then
+				return false
+			end
+			ncap = ncap * 2
+		end
+		if ncap > (MAX_CAP as u64) then
+			return false
+		end
+		local new_ptr = seg.seg_realloc(alloc, s.*.data as *u8, (ncap * 4) as usize)
+		if (new_ptr as u64) == 0 then
+			return false
+		end
+		s.*.data = new_ptr as u64
+		s.*.cap = ncap as u32
+	end
+	local arr = s.*.data as *u32
+	arr[s.*.len] = lit
+	s.*.len = s.*.len + 1
+	return true
+end
+
+function _scratch_free(s: *Scratch, alloc: *seg.SegAlloc)
+	if s.*.data ~= 0 then
+		seg.seg_free(alloc, s.*.data as *u8)
+		s.*.data = 0
+		s.*.len = 0
+		s.*.cap = 0
+	end
+end
+
+function _parse_uint(src: *const u8, len: usize, pos: *usize, limit: u32): (u32, bool)
+	local p = pos.*
+	local val: u64 = 0
+	local digits: u32 = 0
+	while p < len do
+		local ch = src[p]
+		if not _is_digit(ch) then
+			break
+		end
+		local d = (ch - 48) as u64
+		val = val * 10 + d
+		if val > (limit as u64) then
+			return 0, false
+		end
+		digits = digits + 1
+		p = p + 1
+	end
+	if digits == 0 then
+		return 0, false
+	end
+	pos.* = p
+	return val as u32, true
+end
+
+function _parse_int_token(src: *const u8, len: usize, pos: *usize): (u32, bool)
+	local p = pos.*
+	local neg = false
+	if p < len then
+		local c = src[p]
+		if c == 45 then
+			neg = true
+			p = p + 1
+		elseif c == 43 then
+			p = p + 1
+		end
+	end
+	if (p >= len) or (not _is_digit(src[p])) then
+		return 0, false
+	end
+	local val: u64 = 0
+	while p < len do
+		local ch = src[p]
+		if not _is_digit(ch) then
+			break
+		end
+		local d = (ch - 48) as u64
+		val = val * 10 + d
+		if val > (MAX_INT as u64) then
+			return 0, false
+		end
+		p = p + 1
+	end
+	if (p < len) and (not _is_ws(src[p])) then
+		return 0, false
+	end
+	pos.* = p
+	local out = val as u32
+	if neg then
+		out = out | SIGN_BIT
+	end
+	return out, true
+end
+
+function _skip_horiz(src: *const u8, len: usize, pos: *usize)
+	local p = pos.*
+	while p < len do
+		local c = src[p]
+		if (c == 32) or (c == 9) or (c == 13) then
+			p = p + 1
+		else
+			break
+		end
+	end
+	pos.* = p
+end
+
+function _parse_header(src: *const u8, len: usize, pos: *usize, max_vars: *u32): bool
+	local p = pos.*
+	// Skip 'p'
+	p = p + 1
+	// Require horizontal whitespace after p
+	if (p >= len) or ((src[p] ~= 32) and (src[p] ~= 9) and (src[p] ~= 13)) then
+		return false
+	end
+	pos.* = p
+	_skip_horiz(src, len, pos)
+	// Require literal "cnf"
+	p = pos.*
+	if (p > len) or ((len - p) < 3) then
+		return false
+	end
+	if (src[p] ~= 99) or (src[p + 1] ~= 110) or (src[p + 2] ~= 102) then
+		return false
+	end
+	p = p + 3
+	if (p < len) and (not _is_ws(src[p])) then
+		return false
+	end
+	pos.* = p
+	if (p >= len) or ((src[p] ~= 32) and (src[p] ~= 9) and (src[p] ~= 13)) then
+		return false
+	end
+	_skip_horiz(src, len, pos)
+	local nvars, ok1 = _parse_uint(src, len, pos, MAX_INT)
+	if not ok1 then
+		return false
+	end
+	p = pos.*
+	if (p >= len) or ((src[p] ~= 32) and (src[p] ~= 9) and (src[p] ~= 13)) then
+		return false
+	end
+	_skip_horiz(src, len, pos)
+	local nclauses, ok2 = _parse_uint(src, len, pos, MAX_INT)
+	if not ok2 then
+		return false
+	end
+	p = pos.*
+	if (p < len) and (not _is_ws(src[p])) then
+		return false
+	end
+	_skip_horiz(src, len, pos)
+	p = pos.*
+	if (p < len) and (src[p] ~= 10) then
+		return false
+	end
+	if (p < len) and (src[p] == 10) then
+		p = p + 1
+	end
+	pos.* = p
+	if nvars > max_vars.* then
+		max_vars.* = nvars
+	end
+	return true
+end
+
+export function parse_to_log(src: *const u8, len: usize, log: *abi.ClauseLog, alloc: *seg.SegAlloc): (u32, bool)
+	if ((src as u64) == 0) or ((log as u64) == 0) or ((alloc as u64) == 0) then
+		return 0, false
+	end
+	local max_vars: u32 = 0
+	local scratch: Scratch
+	scratch.data = 0
+	scratch.len = 0
+	scratch.cap = 0
+	local pos: usize = 0
+	local failed = false
+	while pos < len do
+		// Skip whitespace
+		while pos < len do
+			local c = src[pos]
+			if _is_ws(c) then
+				pos = pos + 1
+			else
+				break
+			end
+		end
+		if pos >= len then
+			break
+		end
+		local ch = src[pos]
+		if (ch == 99) and (scratch.len == 0) then
+			// Comment line: skip through newline
+			while pos < len do
+				local cc = src[pos]
+				pos = pos + 1
+				if cc == 10 then
+					break
+				end
+			end
+		elseif (ch == 112) and (scratch.len == 0) then
+			if not _parse_header(src, len, &pos, &max_vars) then
+				failed = true
+				break
+			end
+		elseif (ch == 37) and (scratch.len == 0) then
+			// '%' SATLIB EOF sentinel
+			break
+		elseif (ch == 45) or (ch == 43) or _is_digit(ch) then
+			local raw, ok = _parse_int_token(src, len, &pos)
+			if not ok then
+				failed = true
+				break
+			end
+			local mag = raw & (~SIGN_BIT)
+			if mag == 0 then
+				if not drat.log_add_clause(log, scratch.data as *const u32, scratch.len) then
+					failed = true
+					break
+				end
+				scratch.len = 0
+			else
+				if mag > max_vars then
+					max_vars = mag
+				end
+				local sign: u32 = 0
+				if (raw & SIGN_BIT) ~= 0 then
+					sign = 1
+				end
+				local lit = ((mag - 1) << 1) | sign
+				if not _scratch_add(&scratch, lit, alloc) then
+					failed = true
+					break
+				end
+			end
+		else
+			failed = true
+			break
+		end
+	end
+	if (not failed) and (scratch.len ~= 0) then
+		// Unterminated trailing clause without a terminating 0.
+		failed = true
+	end
+	_scratch_free(&scratch, alloc)
+	if failed then
+		return 0, false
+	end
+	return max_vars, true
+end
+
+function _out_grow(o: *OutBuf, need: u64, alloc: *seg.SegAlloc): bool
+	if need <= o.*.cap then
+		return true
+	end
+	local ncap = o.*.cap
+	if ncap < 64 then
+		ncap = 64
+	end
+	while ncap < need do
+		if ncap > 0x7fffffffffffffff then
+			return false
+		end
+		ncap = ncap * 2
+	end
+	local new_ptr = seg.seg_realloc(alloc, o.*.data as *u8, ncap as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	o.*.data = new_ptr as u64
+	o.*.cap = ncap
+	return true
+end
+
+function _out_byte(o: *OutBuf, b: u8, alloc: *seg.SegAlloc): bool
+	if (o.*.len >= 0x7fffffffffffffff) then
+		return false
+	end
+	if not _out_grow(o, o.*.len + 1, alloc) then
+		return false
+	end
+	local arr = o.*.data as *u8
+	arr[o.*.len as usize] = b
+	o.*.len = o.*.len + 1
+	return true
+end
+
+function _out_u64(o: *OutBuf, val: u64, alloc: *seg.SegAlloc): bool
+	local tmp: [24]u8
+	local n, ok = sfmt.u64_dec(&tmp[0], 24, val)
+	if not ok then
+		return false
+	end
+	if (o.*.len + (n as u64)) < o.*.len then
+		return false
+	end
+	if not _out_grow(o, o.*.len + (n as u64), alloc) then
+		return false
+	end
+	local arr = o.*.data as *u8
+	local base = o.*.len as usize
+	local i: usize = 0
+	while i < n do
+		arr[base + i] = tmp[i]
+		i = i + 1
+	end
+	o.*.len = o.*.len + (n as u64)
+	return true
+end
+
+function _out_free(o: *OutBuf, alloc: *seg.SegAlloc)
+	if o.*.data ~= 0 then
+		seg.seg_free(alloc, o.*.data as *u8)
+		o.*.data = 0
+		o.*.len = 0
+		o.*.cap = 0
+	end
+end
+
+export function format_model(vals: *const u8, num_vars: u32, alloc: *seg.SegAlloc): (*u8, usize)
+	if (alloc as u64) == 0 then
+		return 0 as *u8, 0
+	end
+	if (num_vars > 0) and ((vals as u64) == 0) then
+		return 0 as *u8, 0
+	end
+	local o: OutBuf
+	o.data = 0
+	o.len = 0
+	o.cap = 0
+	local failed = false
+	if not _out_byte(&o, 118, alloc) then
+		failed = true
+	end
+	if (not failed) and (not _out_byte(&o, 32, alloc)) then
+		failed = true
+	end
+	if not failed then
+		if num_vars == 0 then
+			if (not _out_byte(&o, 48, alloc)) or (not _out_byte(&o, 10, alloc)) then
+				failed = true
+			end
+		else
+			local i: u32 = 0
+			while i < num_vars do
+				if failed then
+					break
+				end
+				if i > 0 then
+					if not _out_byte(&o, 32, alloc) then
+						failed = true
+						break
+					end
+				end
+				if (vals[i] as u32) == abi.VAL_FALSE then
+					if not _out_byte(&o, 45, alloc) then
+						failed = true
+						break
+					end
+				end
+				if not _out_u64(&o, (i as u64) + 1, alloc) then
+					failed = true
+					break
+				end
+				i = i + 1
+			end
+			if not failed then
+				if (not _out_byte(&o, 32, alloc)) or (not _out_byte(&o, 48, alloc)) or (not _out_byte(&o, 10, alloc)) then
+					failed = true
+				end
+			end
+		end
+	end
+	if failed then
+		_out_free(&o, alloc)
+		return 0 as *u8, 0
+	end
+	return o.data as *u8, o.len as usize
+end
+
+end
