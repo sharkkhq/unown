@@ -1,12 +1,17 @@
-// cli/main.hydro — Layer 3: Unown Standalone SMT-LIB 2.6 CLI Driver
-// Zero libc; reads stdin or file into an uncapped dynamic VM buffer and runs SMT-LIB 2.6 commands.
+// cli/main.hydro — Layer 3: Unown Standalone SMT-LIB 2.6 & DIMACS SAT CLI Driver
+// Zero libc; reads stdin or file into an uncapped dynamic VM buffer and runs SMT-LIB 2.6 or DIMACS CNF.
 
 module_version 0, 1, 0
 
 import "unown/abi/types.asm" as abi
 import "unown/host/os_bridge.asm" as host
+import "std/alloc/seg.asm" as seg
+import "std/fmt.asm" as sfmt
 import "build/asm/unown/core/arena.asm" as arena
 import "build/asm/unown/smt2/lexer.asm" as lexer
+import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/proof/drat.asm" as drat
+import "build/asm/unown/sat/dimacs.asm" as dimacs
 
 region text
 
@@ -33,14 +38,26 @@ function _write_str(fd: i64, ptr: *const u8, len: usize)
 	local _ = host.write_all(fd, ptr, len)
 end
 
+function _write_cstr(fd: i64, ptr: *const u8)
+	_write_str(fd, ptr, _cstr_len(ptr))
+end
+
+function _write_u64(fd: i64, val: u64)
+	local num: [24]u8
+	local n, ok = sfmt.u64_dec(&num[0], 24, val)
+	if ok then
+		_write_str(fd, &num[0], n)
+	end
+end
+
 function _print_version()
-	local msg = "unown 0.1.0 (M0 — pure Sapphire/Hydro SMT solver)\n"
-	_write_str(1, &msg[0], 50)
+	local msg = "unown 0.1.0 (M1 — pure Sapphire/Hydro SMT/SAT solver)\n"
+	_write_cstr(1, &msg[0])
 end
 
 function _print_help()
-	local msg = "Unown — Pure-Sapphire / Hydro Total SMT Solver\nUsage:\n  unown [options] [<file.smt2>]\n\nOptions:\n  -h, --help      Show this help\n  -V, --version   Show version\n  -smt2           SMT-LIB 2.6 input mode (default)\n  -in             Read SMT-LIB 2.6 script from stdin\n"
-	_write_str(1, &msg[0], 269)
+	local msg = "Unown — Pure-Sapphire / Hydro Total SMT Solver\nUsage:\n  unown [options] [<file.smt2|file.cnf>]\n\nOptions:\n  -h, --help         Show this help\n  -V, --version      Show version\n  -smt2              SMT-LIB 2.6 input mode (default)\n  -dimacs, --dimacs  DIMACS CNF SAT mode\n  --check-drat       Record & independently verify DRAT proof on UNSAT\n  --drat <file>      Write ASCII DRAT proof to file on UNSAT\n  --stats            Print solver statistics\n  -in, -             Read input from stdin\n"
+	_write_cstr(1, &msg[0])
 end
 
 // Read all of stdin into a dynamically growing VM mapping (zero fixed cap).
@@ -139,7 +156,7 @@ function _print_smt_string(src: *const u8, tok: *const abi.Token)
 	_write_str(1, &nl, 1)
 end
 
-// Execute M0 SMT-LIB 2.6 command loop (strictly fail-closed: check-sat -> unknown).
+// Execute SMT-LIB 2.6 command loop (strictly fail-closed until M2 parser/AST lands).
 function _run_smt2(src: *const u8, len: usize): i64
 	local lex: abi.Lexer
 	local tok: abi.Token
@@ -158,12 +175,12 @@ function _run_smt2(src: *const u8, len: usize): i64
 			return 0
 		end
 		if k ~= abi.TOK_LPAREN then
-			_write_str(1, &s_err_syn[0], 23)
+			_write_cstr(1, &s_err_syn[0])
 			return 1
 		end
 		local ck = lexer.next_token(&lex, &tok)
 		if ck ~= abi.TOK_SYMBOL then
-			_write_str(1, &s_err_syn[0], 23)
+			_write_cstr(1, &s_err_syn[0])
 			return 1
 		end
 
@@ -174,24 +191,23 @@ function _run_smt2(src: *const u8, len: usize): i64
 			local arg: abi.Token
 			local ak = lexer.next_token(&lex, &arg)
 			if ak ~= abi.TOK_STRING then
-				_write_str(1, &s_err_syn[0], 23)
+				_write_cstr(1, &s_err_syn[0])
 				return 1
 			end
 			_print_smt_string(src, &arg)
 			if not _skip_rest_of_cmd(&lex, 1) then
-				_write_str(1, &s_err_syn[0], 23)
+				_write_cstr(1, &s_err_syn[0])
 				return 1
 			end
 		elseif lexer.token_eq(src, &tok, &s_chksat[0], 9) or lexer.token_eq(src, &tok, &s_chkass[0], 18) then
 			if not _skip_rest_of_cmd(&lex, 1) then
-				_write_str(1, &s_err_syn[0], 23)
+				_write_cstr(1, &s_err_syn[0])
 				return 1
 			end
-			// M0 fail-closed until M1+ CDCL/theories land
-			_write_str(1, &s_unk[0], 8)
+			_write_cstr(1, &s_unk[0])
 		else
 			if not _skip_rest_of_cmd(&lex, 1) then
-				_write_str(1, &s_err_syn[0], 23)
+				_write_cstr(1, &s_err_syn[0])
 				return 1
 			end
 		end
@@ -199,9 +215,142 @@ function _run_smt2(src: *const u8, len: usize): i64
 	return 0
 end
 
+function _print_sat_stats(s: *const abi.SatSolver)
+	local m1 = "c decisions="
+	local m2 = " propagations="
+	local m3 = " conflicts="
+	local m4 = " restarts="
+	local m5 = " reductions="
+	local nl = "\n"
+	_write_cstr(1, &m1[0])
+	_write_u64(1, s.*.decisions)
+	_write_cstr(1, &m2[0])
+	_write_u64(1, s.*.propagations)
+	_write_cstr(1, &m3[0])
+	_write_u64(1, s.*.conflicts)
+	_write_cstr(1, &m4[0])
+	_write_u64(1, s.*.restarts)
+	_write_cstr(1, &m5[0])
+	_write_u64(1, s.*.reductions)
+	_write_cstr(1, &nl[0])
+end
+
+// Execute DIMACS CNF SAT mode with mandatory independent model checking & optional DRAT verification.
+function _run_dimacs(src: *const u8, len: usize, check_drat: bool, drat_path: *const u8, show_stats: bool): i64
+	local alloc: seg.SegAlloc
+	if not host.host_seg_init(&alloc) then
+		local e0 = "error: allocator initialization failed\n"
+		_write_cstr(2, &e0[0])
+		return 1
+	end
+	defer seg.seg_destroy(&alloc)
+
+	local log: abi.ClauseLog
+	drat.log_init(&log, &alloc)
+	defer drat.log_free(&log)
+
+	local max_vars, ok = dimacs.parse_to_log(src, len, &log, &alloc)
+	if not ok then
+		local ep = "error: invalid DIMACS CNF input\n"
+		_write_cstr(2, &ep[0])
+		return 1
+	end
+
+	local record_drat = check_drat or ((drat_path as u64) ~= 0)
+	local proof: abi.DratProof
+	drat.proof_init(&proof, &alloc, record_drat)
+	defer drat.proof_free(&proof)
+
+	local solver: abi.SatSolver
+	sat.init(&solver, &alloc)
+	defer sat.destroy(&solver)
+	if record_drat then
+		sat.set_proof(&solver, &proof)
+	end
+
+	if not sat.ensure_vars(&solver, max_vars) then
+		local s_unk = "s UNKNOWN\n"
+		_write_cstr(1, &s_unk[0])
+		return 0
+	end
+
+	// Load every original clause from ClauseLog into CDCL solver
+	local total = log.words_len as usize
+	local words = log.words as *const u32
+	local pos: usize = 0
+	local ci: u64 = 0
+	while (ci < log.num_clauses) and (solver.unsat_permanent == 0) and (solver.oom == 0) do
+		local clen = words[pos]
+		pos = pos + 1
+		local lptr = (log.words + ((pos as u64) * 4)) as *const u32
+		local _ = sat.add_clause(&solver, lptr, clen)
+		pos = pos + (clen as usize)
+		ci = ci + 1
+	end
+
+	local status = sat.solve(&solver)
+	if show_stats then
+		_print_sat_stats(&solver)
+	end
+
+	if status == abi.STATUS_SAT then
+		// Ruthless soundness invariant: ZERO unchecked sat!
+		if not drat.check_model(&log, sat.model_ptr(&solver), solver.num_vars) then
+			local eb = "error: INTERNAL SOUNDNESS BUG: SAT model failed independent verification\n"
+			_write_cstr(2, &eb[0])
+			return 1
+		end
+		local mbuf, mlen = dimacs.format_model(sat.model_ptr(&solver), solver.num_vars, &alloc)
+		if (mbuf as u64) == 0 then
+			local em = "error: failed to format SAT model\n"
+			_write_cstr(2, &em[0])
+			return 1
+		end
+		local s_sat = "s SATISFIABLE\n"
+		_write_cstr(1, &s_sat[0])
+		_write_str(1, mbuf, mlen)
+		seg.seg_free(&alloc, mbuf)
+		return 0
+	elseif status == abi.STATUS_UNSAT then
+		if check_drat then
+			if not drat.verify(&log, &proof, &alloc) then
+				local ed = "error: INTERNAL SOUNDNESS BUG: DRAT proof verification failed\n"
+				_write_cstr(2, &ed[0])
+				return 1
+			end
+		end
+		if (drat_path as u64) ~= 0 then
+			local pbuf, plen = drat.format_ascii(&proof, &alloc)
+			if (pbuf as u64) == 0 then
+				local ef = "error: failed to format DRAT proof\n"
+				_write_cstr(2, &ef[0])
+				return 1
+			end
+			local wrc = host.write_file(drat_path, pbuf, plen)
+			seg.seg_free(&alloc, pbuf)
+			if wrc < 0 then
+				local ew = "error: failed to write DRAT proof file\n"
+				_write_cstr(2, &ew[0])
+				return 1
+			end
+		end
+		local s_unsat = "s UNSATISFIABLE\n"
+		_write_cstr(1, &s_unsat[0])
+		return 0
+	end
+
+	local s_unk2 = "s UNKNOWN\n"
+	_write_cstr(1, &s_unk2[0])
+	return 0
+end
+
 export function unown_main(argc: i64, argv: **const u8): i64
 	local in_file: *const u8 = 0 as *const u8
+	local drat_path: *const u8 = 0 as *const u8
 	local use_stdin = false
+	local dimacs_mode = false
+	local check_drat = false
+	local show_stats = false
 	local i: i64 = 1
 
 	local f_h = "-h"
@@ -209,6 +358,11 @@ export function unown_main(argc: i64, argv: **const u8): i64
 	local f_v = "-V"
 	local f_ver = "--version"
 	local f_smt2 = "-smt2"
+	local f_dim1 = "-dimacs"
+	local f_dim2 = "--dimacs"
+	local f_cdrat = "--check-drat"
+	local f_drat = "--drat"
+	local f_stats = "--stats"
 	local f_in = "-in"
 	local f_dash = "-"
 
@@ -221,7 +375,21 @@ export function unown_main(argc: i64, argv: **const u8): i64
 			_print_version()
 			return 0
 		elseif _cstr_eq(arg, &f_smt2[0], 5) then
-			// SMT-LIB 2.6 is default
+			dimacs_mode = false
+		elseif _cstr_eq(arg, &f_dim1[0], 7) or _cstr_eq(arg, &f_dim2[0], 8) then
+			dimacs_mode = true
+		elseif _cstr_eq(arg, &f_cdrat[0], 12) then
+			check_drat = true
+		elseif _cstr_eq(arg, &f_drat[0], 6) then
+			if (i + 1) >= argc then
+				local em = "error: --drat requires a file path\n"
+				_write_cstr(2, &em[0])
+				return 1
+			end
+			i = i + 1
+			drat_path = argv[i]
+		elseif _cstr_eq(arg, &f_stats[0], 7) then
+			show_stats = true
 		elseif _cstr_eq(arg, &f_in[0], 3) or _cstr_eq(arg, &f_dash[0], 1) then
 			use_stdin = true
 		else
@@ -236,21 +404,30 @@ export function unown_main(argc: i64, argv: **const u8): i64
 	arena.init(&a, &scratch[0], 64)
 	local _ = arena.alloc_zeroed(&a, 16, 8)
 
+	local src: *u8 = 0 as *u8
+	local slen: usize = 0
 	if ((in_file as u64) == 0) or use_stdin then
-		local src, slen = _read_all_stdin()
-		if (src as u64) == 0 then
+		local p, n = _read_all_stdin()
+		if (p as u64) == 0 then
 			local err_m = "error: failed to read stdin\n"
-			_write_str(2, &err_m[0], 28)
+			_write_cstr(2, &err_m[0])
 			return 1
 		end
-		return _run_smt2(src, slen)
+		src = p
+		slen = n
+	else
+		local p, n = _read_all_file(in_file)
+		if (p as u64) == 0 then
+			local err_f = "error: cannot read input file\n"
+			_write_cstr(2, &err_f[0])
+			return 1
+		end
+		src = p
+		slen = n
 	end
 
-	local src, slen = _read_all_file(in_file)
-	if (src as u64) == 0 then
-		local err_f = "error: cannot read input file\n"
-		_write_str(2, &err_f[0], 30)
-		return 1
+	if dimacs_mode then
+		return _run_dimacs(src, slen, check_drat, drat_path, show_stats)
 	end
 	return _run_smt2(src, slen)
 end

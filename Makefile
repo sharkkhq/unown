@@ -32,15 +32,28 @@ L2_ASM := \
 HYDRO_SRCS := \
 	unown/core/arena.hydro \
 	unown/smt2/lexer.hydro \
+	unown/proof/drat.hydro \
+	unown/sat/cdcl.hydro \
+	unown/sat/dimacs.hydro \
 	cli/main.hydro
 
 HYDRO_ASM := $(patsubst %.hydro,$(BUILD_DIR)/asm/%.asm,$(HYDRO_SRCS))
 
-.PHONY: all build check test vapor clean
+.PHONY: all build check test vapor vapor-sat clean
 
 all: build
 
-$(BUILD_DIR)/asm/cli/main.asm: cli/main.hydro $(BUILD_DIR)/asm/unown/core/arena.asm $(BUILD_DIR)/asm/unown/smt2/lexer.asm $(HYDRO)
+$(BUILD_DIR)/asm/unown/sat/dimacs.asm: unown/sat/dimacs.hydro $(BUILD_DIR)/asm/unown/proof/drat.asm $(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
+$(BUILD_DIR)/asm/cli/main.asm: cli/main.hydro \
+		$(BUILD_DIR)/asm/unown/core/arena.asm \
+		$(BUILD_DIR)/asm/unown/smt2/lexer.asm \
+		$(BUILD_DIR)/asm/unown/proof/drat.asm \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/sat/dimacs.asm \
+		$(HYDRO)
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
@@ -66,9 +79,14 @@ check: $(HYDRO_ASM)
 
 test: build check
 	bash tests/test_m0.sh
+	bash tests/test_m1.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown
+	python3 tools/vapor_diff.py --mode sat --unown $(BUILD_DIR)/unown --count 500
+
+vapor-sat: build
+	python3 tools/vapor_diff.py --mode sat --unown $(BUILD_DIR)/unown --count 10000
 
 clean:
 	rm -rf $(BUILD_DIR)

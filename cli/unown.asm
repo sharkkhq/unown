@@ -6,10 +6,15 @@ import "std/os/io.asm" as osio
 import "std/os/fs.asm" as osfs
 import "std/os/vm.asm" as osvm
 import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "std/fmt.asm" as sfmt
 
 import "unown/host/os_bridge.asm" as host_os
 import "build/asm/unown/core/arena.asm" as arena
 import "build/asm/unown/smt2/lexer.asm" as lexer
+import "build/asm/unown/proof/drat.asm" as drat
+import "build/asm/unown/sat/cdcl.asm" as cdcl
+import "build/asm/unown/sat/dimacs.asm" as dimacs
 import "build/asm/cli/main.asm" as climain
 
 org host.ORG_BASE
@@ -26,10 +31,15 @@ emit osio.text
 emit osfs.text
 emit osvm.text
 emit seg.text
+emit smem.text
+emit sfmt.text
 emit host_os.text
 
 emit arena.text
 emit lexer.text
+emit drat.text
+emit cdcl.text
+emit dimacs.text
 emit climain.text
 emit climain.rodata
 
