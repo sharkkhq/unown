@@ -60,6 +60,7 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/core/ast.asm \
 		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/proof/drat.asm \
 		$(BUILD_DIR)/asm/unown/proof/model_check.asm \
 		$(HYDRO)
 	@mkdir -p $(dir $@)

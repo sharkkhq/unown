@@ -482,7 +482,7 @@ struct ScopeFrame, layout=c
 end
 assert ScopeFrame.SIZE == 32
 
-// Freestanding incremental SMT-LIB 2.6 session (232 bytes)
+// Freestanding incremental SMT-LIB 2.6 session (248 bytes)
 struct SmtSession, layout=c
 	alloc:               u64
 	ast:                 u64
@@ -527,5 +527,7 @@ struct SmtSession, layout=c
 	last_assumps_cap:    u32
 	check_drat:          u32
 	_pad_end:            u32
+	drat_log:            u64
+	drat_proof:          u64
 end
-assert SmtSession.SIZE == 232
+assert SmtSession.SIZE == 248

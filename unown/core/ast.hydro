@@ -616,9 +616,22 @@ function _compute_term_flags(ctx: *const abi.AstContext, kind: u32, sort: u32, a
 		return 0
 	end
 	if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) or (kind == abi.EXPR_CONST) then
-		return abi.TERM_PURE_BOOL
+		if args_len == 0 then
+			return abi.TERM_PURE_BOOL
+		end
+		return 0
 	end
-	if (kind == abi.EXPR_NOT) or (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) or (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) or (kind == abi.EXPR_ITE) then
+	local ok_arity = false
+	if kind == abi.EXPR_NOT then
+		ok_arity = (args_len == 1)
+	elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+		ok_arity = (args_len >= 1)
+	elseif (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+		ok_arity = (args_len >= 2)
+	elseif kind == abi.EXPR_ITE then
+		ok_arity = (args_len == 3)
+	end
+	if ok_arity then
 		local terms = ctx.*.terms as *const abi.TermNode
 		local i: u32 = 0
 		while i < args_len do
@@ -892,9 +905,6 @@ end
 export function instantiate_term(ctx: *abi.AstContext, root: u32, param_vals: *const u32, num_params: u32): u32
 	if (ctx.*.oom ~= 0) or (root >= ctx.*.terms_len) then
 		return abi.ID_NONE
-	end
-	if num_params == 0 then
-		return root
 	end
 	local orig_n = ctx.*.terms_len
 	local a = ctx.*.alloc as *seg.SegAlloc

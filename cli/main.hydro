@@ -121,7 +121,7 @@ function _read_all_file(path: *const u8): (*u8, usize)
 end
 
 // Execute full SMT-LIB 2.6 script via L1 freestanding parser + session + QF_BOOL CDCL + model_check.
-function _run_smt2(src: *const u8, len: usize): i64
+function _run_smt2(src: *const u8, len: usize, check_drat: bool): i64
 	local alloc: seg.SegAlloc
 	if not host.host_seg_init(&alloc) then
 		local e0 = "error: allocator initialization failed\n"
@@ -141,6 +141,14 @@ function _run_smt2(src: *const u8, len: usize): i64
 		return 1
 	end
 	defer smtsess.destroy(&sess)
+
+	if check_drat then
+		if not smtsess.set_check_drat(&sess, true) then
+			local e2 = "error: DRAT initialization failed\n"
+			_write_cstr(2, &e2[0])
+			return 1
+		end
+	end
 
 	local ok = smtparse.run_script(&sess, src, len)
 	if out.len > 0 then
@@ -370,7 +378,7 @@ export function unown_main(argc: i64, argv: **const u8): i64
 	if dimacs_mode then
 		return _run_dimacs(src, slen, check_drat, drat_path, show_stats)
 	end
-	return _run_smt2(src, slen)
+	return _run_smt2(src, slen, check_drat)
 end
 
 end

@@ -15,6 +15,7 @@ import "std/mem.asm" as smem
 import "build/asm/unown/core/hash.asm" as hsh
 import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/proof/model_check.asm" as mchk
 
 const MAX_ITEMS: u32 = 0x1fffffff
@@ -29,14 +30,76 @@ function _zero(dst: *u8, len: usize)
 	end
 end
 
-function _init_sat_const(s: *abi.SatSolver): bool
+function _sat_add(sess: *abi.SmtSession, lits: *const u32, len: u32): bool
+	local sctx = sess.*.sat as *abi.SatSolver
+	if (sess.*.check_drat ~= 0) and (sess.*.drat_log ~= 0) and (sess.*.scopes_len == 0) then
+		local log = sess.*.drat_log as *abi.ClauseLog
+		if not drat.log_add_clause(log, lits, len) then
+			if sess.*.drat_proof ~= 0 then
+				(sess.*.drat_proof as *abi.DratProof).*.oom = 1
+			end
+			sess.*.oom = 1
+			return false
+		end
+	end
+	local _ = sat.add_clause(sctx, lits, len)
+	if sctx.*.oom ~= 0 then
+		sess.*.oom = 1
+		return false
+	end
+	return true
+end
+
+function _init_sat_const(sess: *abi.SmtSession): bool
+	local s = sess.*.sat as *abi.SatSolver
 	local v = sat.new_var(s)
 	if v == abi.LIT_NONE then
 		return false
 	end
 	local u: [1]u32
 	u[0] = v << 1
-	return sat.add_clause(s, &u[0], 1)
+	return _sat_add(sess, &u[0], 1)
+end
+
+function _init_drat(sess: *abi.SmtSession): bool
+	if sess.*.check_drat == 0 then
+		return true
+	end
+	local a = sess.*.alloc as *seg.SegAlloc
+	local log_ptr = seg.seg_alloc(a, sizeof(abi.ClauseLog))
+	if (log_ptr as u64) == 0 then
+		sess.*.oom = 1
+		return false
+	end
+	local prf_ptr = seg.seg_alloc(a, sizeof(abi.DratProof))
+	if (prf_ptr as u64) == 0 then
+		seg.seg_free(a, log_ptr)
+		sess.*.oom = 1
+		return false
+	end
+	drat.log_init(log_ptr as *abi.ClauseLog, a)
+	drat.proof_init(prf_ptr as *abi.DratProof, a, true)
+	sess.*.drat_log = log_ptr as u64
+	sess.*.drat_proof = prf_ptr as u64
+	sat.set_proof(sess.*.sat as *abi.SatSolver, prf_ptr as *abi.DratProof)
+	return true
+end
+
+function _free_drat(sess: *abi.SmtSession)
+	local a = sess.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	if sess.*.drat_proof ~= 0 then
+		drat.proof_free(sess.*.drat_proof as *abi.DratProof)
+		seg.seg_free(a, sess.*.drat_proof as *u8)
+		sess.*.drat_proof = 0
+	end
+	if sess.*.drat_log ~= 0 then
+		drat.log_free(sess.*.drat_log as *abi.ClauseLog)
+		seg.seg_free(a, sess.*.drat_log as *u8)
+		sess.*.drat_log = 0
+	end
 end
 
 // ============================================================================
@@ -64,19 +127,42 @@ export function init(sess: *abi.SmtSession, alloc: *seg.SegAlloc, out: *abi.OutB
 		sess.*.oom = 1
 		return false
 	end
-	sess.*.ast = ast_ptr as u64
-	sess.*.sat = sat_ptr as u64
-
 	local actx = ast_ptr as *abi.AstContext
 	local sctx = sat_ptr as *abi.SatSolver
+	// Initialize SatSolver BEFORE storing pointers so destroy() never sees uninitialized memory!
+	sat.init(sctx, alloc)
+	sess.*.sat = sat_ptr as u64
 	if not ast.init(actx, alloc) then
+		seg.seg_free(alloc, ast_ptr)
 		destroy(sess)
 		return false
 	end
-	sat.init(sctx, alloc)
-	if not _init_sat_const(sctx) then
+	sess.*.ast = ast_ptr as u64
+	if not _init_sat_const(sess) then
 		destroy(sess)
 		return false
+	end
+	return true
+end
+
+export function set_check_drat(sess: *abi.SmtSession, enabled: bool): bool
+	if not enabled then
+		sess.*.check_drat = 0
+		return true
+	end
+	sess.*.check_drat = 1
+	if sess.*.drat_log == 0 then
+		if not _init_drat(sess) then
+			return false
+		end
+		// Log the constant-true unit [0] already asserted in sat.init!
+		local u: [1]u32
+		u[0] = SAT_TRUE_LIT
+		local log = sess.*.drat_log as *abi.ClauseLog
+		if not drat.log_add_clause(log, &u[0], 1) then
+			sess.*.oom = 1
+			return false
+		end
 	end
 	return true
 end
@@ -89,6 +175,7 @@ export function destroy(sess: *abi.SmtSession)
 	if (a as u64) == 0 then
 		return
 	end
+	_free_drat(sess)
 	if sess.*.ast ~= 0 then
 		ast.destroy(sess.*.ast as *abi.AstContext)
 		seg.seg_free(a, sess.*.ast as *u8)
@@ -115,8 +202,8 @@ export function reset(sess: *abi.SmtSession): bool
 	local cdrat = sess.*.check_drat
 	destroy(sess)
 	local ok = init(sess, a, out)
-	if ok then
-		sess.*.check_drat = cdrat
+	if ok and (cdrat ~= 0) then
+		return set_check_drat(sess, true)
 	end
 	return ok
 end
@@ -125,7 +212,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	if sess.*.oom ~= 0 then
 		return false
 	end
-	// Pop declarations added at scope > 0 back to scope 0 watermark (SMT-LIB 2.6 spec)
+	// Pop declarations added at scope > 0 back to scope 0 watermark
 	if sess.*.scopes_len > 0 then
 		local sc = sess.*.scopes as *const abi.ScopeFrame
 		sess.*.sort_decls_len = sc[0].sort_decls_len
@@ -151,9 +238,15 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 
 	local a = sess.*.alloc as *seg.SegAlloc
 	local sctx = sess.*.sat as *abi.SatSolver
+	_free_drat(sess)
 	sat.destroy(sctx)
 	sat.init(sctx, a)
-	if not _init_sat_const(sctx) then
+	if sess.*.check_drat ~= 0 then
+		if not _init_drat(sess) then
+			return false
+		end
+	end
+	if not _init_sat_const(sess) then
 		sess.*.oom = 1
 		return false
 	end
@@ -289,6 +382,7 @@ export function declare_sort(sess: *abi.SmtSession, sym: u32, arity: u32): bool
 	arr[idx].scope_lvl = sess.*.scopes_len
 	arr[idx]._pad = 0
 	sess.*.sort_decls_len = idx + 1
+	sess.*.last_status = abi.STATUS_UNKNOWN
 	return true
 end
 
@@ -313,6 +407,7 @@ export function define_sort(sess: *abi.SmtSession, sym: u32, arity: u32, body_so
 	arr[idx].scope_lvl = sess.*.scopes_len
 	arr[idx]._pad = 0
 	sess.*.sort_decls_len = idx + 1
+	sess.*.last_status = abi.STATUS_UNKNOWN
 	return true
 end
 
@@ -438,32 +533,42 @@ end
 // Iterative Tseitin Boolean Encoder (zero stack recursion, memoized DAG)
 // ============================================================================
 
-function _add_c2(s: *abi.SatSolver, a: u32, b: u32)
+function _add_c2(sess: *abi.SmtSession, a: u32, b: u32): bool
 	local cl: [2]u32
 	cl[0] = a
 	cl[1] = b
-	local _ = sat.add_clause(s, &cl[0], 2)
+	return _sat_add(sess, &cl[0], 2)
 end
 
-function _add_c3(s: *abi.SatSolver, a: u32, b: u32, c: u32)
+function _add_c3(sess: *abi.SmtSession, a: u32, b: u32, c: u32): bool
 	local cl: [3]u32
 	cl[0] = a
 	cl[1] = b
 	cl[2] = c
-	local _ = sat.add_clause(s, &cl[0], 3)
+	return _sat_add(sess, &cl[0], 3)
 end
 
-function _encode_xor_pair(s: *abi.SatSolver, la: u32, lb: u32): u32
+function _encode_xor_pair(sess: *abi.SmtSession, la: u32, lb: u32): u32
+	local s = sess.*.sat as *abi.SatSolver
 	local v = sat.new_var(s)
 	if v == abi.LIT_NONE then
+		sess.*.oom = 1
 		return abi.LIT_NONE
 	end
 	local g = v << 1
 	// g <=> (la xor lb)
-	_add_c3(s, g ^ 1, la, lb)
-	_add_c3(s, g ^ 1, la ^ 1, lb ^ 1)
-	_add_c3(s, g, la ^ 1, lb)
-	_add_c3(s, g, la, lb ^ 1)
+	if not _add_c3(sess, g ^ 1, la, lb) then
+		return abi.LIT_NONE
+	end
+	if not _add_c3(sess, g ^ 1, la ^ 1, lb ^ 1) then
+		return abi.LIT_NONE
+	end
+	if not _add_c3(sess, g, la ^ 1, lb) then
+		return abi.LIT_NONE
+	end
+	if not _add_c3(sess, g, la, lb ^ 1) then
+		return abi.LIT_NONE
+	end
 	return g
 end
 
@@ -578,9 +683,15 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 		// stage == 1: all children are encoded in term_to_lit!
 		local lit_out: u32 = abi.LIT_NONE
 		if kind == abi.EXPR_NOT then
+			if nd.args_len ~= 1 then
+				return abi.LIT_NONE
+			end
 			local lc = ttl[targs[nd.args_off]]
 			lit_out = lc ^ 1
 		elseif kind == abi.EXPR_AND then
+			if nd.args_len < 1 then
+				return abi.LIT_NONE
+			end
 			if nd.args_len == 1 then
 				lit_out = ttl[targs[nd.args_off]]
 			else
@@ -613,14 +724,21 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				local k: u32 = 0
 				while k < nd.args_len do
 					local lc = ttl[targs[nd.args_off + k]]
-					_add_c2(sctx, g ^ 1, lc)
+					if not _add_c2(sess, g ^ 1, lc) then
+						return abi.LIT_NONE
+					end
 					big[k + 1] = lc ^ 1
 					k = k + 1
 				end
-				local _ = sat.add_clause(sctx, big, need_big)
+				if not _sat_add(sess, big, need_big) then
+					return abi.LIT_NONE
+				end
 				lit_out = g
 			end
 		elseif kind == abi.EXPR_OR then
+			if nd.args_len < 1 then
+				return abi.LIT_NONE
+			end
 			if nd.args_len == 1 then
 				lit_out = ttl[targs[nd.args_off]]
 			else
@@ -653,14 +771,21 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				local k: u32 = 0
 				while k < nd.args_len do
 					local lc = ttl[targs[nd.args_off + k]]
-					_add_c2(sctx, g, lc ^ 1)
+					if not _add_c2(sess, g, lc ^ 1) then
+						return abi.LIT_NONE
+					end
 					big[k + 1] = lc
 					k = k + 1
 				end
-				local _ = sat.add_clause(sctx, big, need_big)
+				if not _sat_add(sess, big, need_big) then
+					return abi.LIT_NONE
+				end
 				lit_out = g
 			end
 		elseif kind == abi.EXPR_IMPLIES then
+			if nd.args_len < 2 then
+				return abi.LIT_NONE
+			end
 			// Right-associative a0 => (a1 => ... => a_{n-1}) == (!a0) || ... || (!a_{n-2}) || a_{n-1}
 			local v = sat.new_var(sctx)
 			if v == abi.LIT_NONE then
@@ -693,33 +818,43 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 			while k < nd.args_len do
 				local lc = ttl[targs[nd.args_off + k]]
 				if k < last_i then
-					_add_c2(sctx, g, lc)
+					if not _add_c2(sess, g, lc) then
+						return abi.LIT_NONE
+					end
 					big[k + 1] = lc ^ 1
 				else
-					_add_c2(sctx, g, lc ^ 1)
+					if not _add_c2(sess, g, lc ^ 1) then
+						return abi.LIT_NONE
+					end
 					big[k + 1] = lc
 				end
 				k = k + 1
 			end
-			local _ = sat.add_clause(sctx, big, need_big)
+			if not _sat_add(sess, big, need_big) then
+				return abi.LIT_NONE
+			end
 			lit_out = g
 		elseif kind == abi.EXPR_XOR then
+			if nd.args_len < 1 then
+				return abi.LIT_NONE
+			end
 			local acc = ttl[targs[nd.args_off]]
 			local k: u32 = 1
 			while k < nd.args_len do
-				acc = _encode_xor_pair(sctx, acc, ttl[targs[nd.args_off + k]])
+				acc = _encode_xor_pair(sess, acc, ttl[targs[nd.args_off + k]])
 				if acc == abi.LIT_NONE then
-					sess.*.oom = 1
 					return abi.LIT_NONE
 				end
 				k = k + 1
 			end
 			lit_out = acc
 		elseif kind == abi.EXPR_EQ then
+			if nd.args_len < 2 then
+				return abi.LIT_NONE
+			end
 			if nd.args_len == 2 then
-				local xg = _encode_xor_pair(sctx, ttl[targs[nd.args_off]], ttl[targs[nd.args_off + 1]])
+				local xg = _encode_xor_pair(sess, ttl[targs[nd.args_off]], ttl[targs[nd.args_off + 1]])
 				if xg == abi.LIT_NONE then
-					sess.*.oom = 1
 					return abi.LIT_NONE
 				end
 				lit_out = xg ^ 1
@@ -754,32 +889,40 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				big[0] = g
 				local k: u32 = 0
 				while k < pairs do
-					local xg = _encode_xor_pair(sctx, ttl[targs[nd.args_off + k]], ttl[targs[nd.args_off + k + 1]])
+					local xg = _encode_xor_pair(sess, ttl[targs[nd.args_off + k]], ttl[targs[nd.args_off + k + 1]])
 					if xg == abi.LIT_NONE then
-						sess.*.oom = 1
 						return abi.LIT_NONE
 					end
 					local eq_l = xg ^ 1
-					_add_c2(sctx, g ^ 1, eq_l)
+					if not _add_c2(sess, g ^ 1, eq_l) then
+						return abi.LIT_NONE
+					end
 					big[k + 1] = xg
 					k = k + 1
 				end
-				local _ = sat.add_clause(sctx, big, need_big)
+				if not _sat_add(sess, big, need_big) then
+					return abi.LIT_NONE
+				end
 				lit_out = g
 			end
 		elseif kind == abi.EXPR_DISTINCT then
+			if nd.args_len < 2 then
+				return abi.LIT_NONE
+			end
 			if nd.args_len >= 3 then
 				// By pigeonhole principle, >= 3 distinct Bool values is unsatisfiable
 				lit_out = SAT_FALSE_LIT
 			else
-				local xg = _encode_xor_pair(sctx, ttl[targs[nd.args_off]], ttl[targs[nd.args_off + 1]])
+				local xg = _encode_xor_pair(sess, ttl[targs[nd.args_off]], ttl[targs[nd.args_off + 1]])
 				if xg == abi.LIT_NONE then
-					sess.*.oom = 1
 					return abi.LIT_NONE
 				end
 				lit_out = xg
 			end
 		elseif kind == abi.EXPR_ITE then
+			if nd.args_len ~= 3 then
+				return abi.LIT_NONE
+			end
 			local lc = ttl[targs[nd.args_off]]
 			local lt = ttl[targs[nd.args_off + 1]]
 			local le = ttl[targs[nd.args_off + 2]]
@@ -790,12 +933,24 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 			end
 			local g = v << 1
 			// g <=> (lc ? lt : le) + consensus clauses for stronger unit propagation
-			_add_c3(sctx, lc ^ 1, lt ^ 1, g)
-			_add_c3(sctx, lc ^ 1, lt, g ^ 1)
-			_add_c3(sctx, lc, le ^ 1, g)
-			_add_c3(sctx, lc, le, g ^ 1)
-			_add_c3(sctx, lt ^ 1, le ^ 1, g)
-			_add_c3(sctx, lt, le, g ^ 1)
+			if not _add_c3(sess, lc ^ 1, lt ^ 1, g) then
+				return abi.LIT_NONE
+			end
+			if not _add_c3(sess, lc ^ 1, lt, g ^ 1) then
+				return abi.LIT_NONE
+			end
+			if not _add_c3(sess, lc, le ^ 1, g) then
+				return abi.LIT_NONE
+			end
+			if not _add_c3(sess, lc, le, g ^ 1) then
+				return abi.LIT_NONE
+			end
+			if not _add_c3(sess, lt ^ 1, le ^ 1, g) then
+				return abi.LIT_NONE
+			end
+			if not _add_c3(sess, lt, le, g ^ 1) then
+				return abi.LIT_NONE
+			end
 			lit_out = g
 		else
 			return abi.LIT_NONE
@@ -821,6 +976,11 @@ end
 export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 	if sess.*.oom ~= 0 then
 		return false
+	end
+	if levels > 0 then
+		// Unconditional DRAT only applies to scope-0 non-incremental refutations.
+		_free_drat(sess)
+		sat.set_proof(sess.*.sat as *abi.SatSolver, 0 as *abi.DratProof)
 	end
 	local a = sess.*.alloc as *seg.SegAlloc
 	local sctx = sess.*.sat as *abi.SatSolver
@@ -932,7 +1092,9 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 		end
 		local alit = av << 1
 		// (act_lit => lit)
-		_add_c2(sctx, alit ^ 1, lit)
+		if not _add_c2(sess, alit ^ 1, lit) then
+			return false
+		end
 		local narr = sess.*.named as *abi.NamedAssert
 		local nidx = sess.*.named_len
 		narr[nidx].sym = name_sym
@@ -943,9 +1105,11 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	else
 		local u: [1]u32
 		u[0] = lit
-		local _ = sat.add_clause(sctx, &u[0], 1)
+		if not _sat_add(sess, &u[0], 1) then
+			return false
+		end
 	end
-	return sctx.*.oom == 0
+	return true
 end
 
 // ============================================================================
@@ -1056,6 +1220,16 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		local _ = hsh.out_cstr(out, &s_sat[0])
 		return abi.STATUS_SAT
 	elseif status == abi.STATUS_UNSAT then
+		if (sess.*.check_drat ~= 0) and (sess.*.scopes_len == 0) and (total_a == 0) and (sess.*.drat_log ~= 0) and (sess.*.drat_proof ~= 0) then
+			local log = sess.*.drat_log as *const abi.ClauseLog
+			local prf = sess.*.drat_proof as *const abi.DratProof
+			if not drat.verify(log, prf, a) then
+				sess.*.last_status = abi.STATUS_ERR
+				local ed = "internal soundness bug: DRAT proof verification failed"
+				emit_error(sess, &ed[0])
+				return abi.STATUS_ERR
+			end
+		end
 		sess.*.last_status = abi.STATUS_UNSAT
 		local _ = hsh.out_cstr(out, &s_unsat[0])
 		return abi.STATUS_UNSAT
@@ -1075,6 +1249,11 @@ end
 // ============================================================================
 
 export function cmd_get_model(sess: *abi.SmtSession): bool
+	if sess.*.produce_models == 0 then
+		local em0 = "model generation is not enabled"
+		emit_error(sess, &em0[0])
+		return false
+	end
 	if sess.*.last_status ~= abi.STATUS_SAT then
 		local em = "model is not available"
 		emit_error(sess, &em[0])
@@ -1083,13 +1262,10 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 	local out = sess.*.out as *abi.OutBuf
 	local actx = sess.*.ast as *const abi.AstContext
 	local sctx = sess.*.sat as *const abi.SatSolver
-	local a = sess.*.alloc as *seg.SegAlloc
-
-	local mv: abi.ModelView
-	mv.term_to_lit = sess.*.term_to_lit
-	mv.sat_vals = sat.model_ptr(sctx) as u64
-	mv.map_len = sess.*.term_to_lit_cap
-	mv.num_sat_vars = sctx.*.num_vars
+	local ttl = sess.*.term_to_lit as *const u32
+	local ttl_cap = sess.*.term_to_lit_cap
+	local svals = sat.model_ptr(sctx)
+	local nsv = sctx.*.num_vars
 
 	local s_open = "(\n"
 	local s_df = "  (define-fun "
@@ -1107,14 +1283,24 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 		local fd = fds[i]
 		if (fd.is_defined == 0) and (fd.arity == 0) and (fd.ret_sort == actx.*.bool_sort) then
 			local sptr, slen = ast.sym_bytes(actx, fd.sym)
-			local val, ok = mchk.eval_bool(actx, &mv, fd.const_term, a)
-			if not ok then
-				val = abi.VAL_FALSE
+			// Direct O(1) leaf constant lookup (matches model_check._eval_const with zero allocation!)
+			local is_t = false
+			local ctid = fd.const_term
+			if (ctid < ttl_cap) and ((ttl as u64) ~= 0) then
+				local lit = ttl[ctid]
+				if lit ~= abi.LIT_NONE then
+					local sv = lit >> 1
+					if (sv < nsv) and ((svals as u64) ~= 0) then
+						if svals[sv] == ((1 + (lit & 1)) as u8) then
+							is_t = true
+						end
+					end
+				end
 			end
 			local _ = hsh.out_cstr(out, &s_df[0])
 			local _2 = hsh.out_smt_sym(out, sptr, slen)
 			local _3 = hsh.out_cstr(out, &s_mid[0])
-			if val == abi.VAL_TRUE then
+			if is_t then
 				local _4 = hsh.out_cstr(out, &s_true[0])
 			else
 				local _5 = hsh.out_cstr(out, &s_false[0])
@@ -1126,7 +1312,7 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 end
 
 export function eval_model_bool(sess: *const abi.SmtSession, tid: u32): (u8, bool)
-	if sess.*.last_status ~= abi.STATUS_SAT then
+	if (sess.*.produce_models == 0) or (sess.*.last_status ~= abi.STATUS_SAT) then
 		return abi.VAL_UNDEF, false
 	end
 	local actx = sess.*.ast as *const abi.AstContext
@@ -1142,6 +1328,11 @@ export function eval_model_bool(sess: *const abi.SmtSession, tid: u32): (u8, boo
 end
 
 export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
+	if sess.*.produce_cores == 0 then
+		local em0 = "unsat core generation is not enabled"
+		emit_error(sess, &em0[0])
+		return false
+	end
 	if sess.*.last_status ~= abi.STATUS_UNSAT then
 		local em = "unsat core is not available"
 		emit_error(sess, &em[0])

@@ -13,6 +13,7 @@ OUT1="$("$UNOWN" -smt2 -in <<'EOF'
 (declare-const p Bool)
 (declare-const q Bool)
 (declare-const |r 1| Bool)
+(declare-const |let| Bool)
 ; (=> false true false) == (=> false (=> true false)) == true!
 (assert (=> false true false))
 ; chainable (= p q |r 1|)
@@ -20,6 +21,7 @@ OUT1="$("$UNOWN" -smt2 -in <<'EOF'
 ; (ite p q (not |r 1|))
 (assert (ite p q (not |r 1|)))
 (assert p)
+(assert |let|)
 (check-sat)
 (get-value (p q |r 1| (and p q) (distinct p q |r 1|) (xor p q)))
 (get-model)
@@ -29,7 +31,8 @@ printf '%s\n' "$OUT1"
 printf '%s\n' "$OUT1" | grep -q '^sat$'
 printf '%s\n' "$OUT1" | grep -qF '((p true) (q true) (|r 1| true) ((and p q) true) ((distinct p q |r 1|) false) ((xor p q) false))'
 printf '%s\n' "$OUT1" | grep -q '(define-fun |r 1| () Bool true)'
-echo "  PASS: core Bool operators, right-assoc =>, chainable =, distinct>=3, get-value & get-model"
+printf '%s\n' "$OUT1" | grep -q '(define-fun |let| () Bool true)'
+echo "  PASS: core Bool operators, right-assoc =>, chainable =, distinct>=3, reserved-word quoting, get-value & get-model"
 
 echo "=== 2. Parallel let Shadowing, define-fun & Parametric define-sort ==="
 OUT2="$("$UNOWN" -smt2 -in <<'EOF'
@@ -104,7 +107,10 @@ for bad in \
 	'(declare-const p Bool) (declare-const n Int) (assert (= p n))' \
 	'(declare-const p Bool) (assert undeclared_var)' \
 	'(declare-const p Bool) (pop 1)' \
-	'(declare-const p Bool) (assert (let ((x p) (x (not p))) x))'
+	'(declare-const p Bool) (assert (let ((x p) (x (not p))) x))' \
+	'(declare-const p Bool) (assert (p))' \
+	'(declare-const p Bool) (assert (! p))' \
+	'(set-option :produce-models false) (declare-const p Bool) (assert p) (check-sat) (get-model)'
 do
 	if printf '%s\n' "$bad" | "$UNOWN" -smt2 -in > "$TMP/err.out" 2>&1; then
 		echo "FAIL: expected error on: $bad"

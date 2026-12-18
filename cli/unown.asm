@@ -42,6 +42,7 @@ emit host_os.text
 
 emit arena.text
 emit hsh.text
+emit hsh.rodata
 emit ast.text
 emit lexer.text
 emit drat.text

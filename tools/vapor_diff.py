@@ -510,6 +510,8 @@ def run_bool_mode(args: argparse.Namespace, z3_path: str) -> int:
     rng = random.Random(args.seed)
     cases = [gen_bool_script(rng, i) for i in range(args.count)]
     unown_cmd = [args.unown, "-smt2", "-in"]
+    if args.check_drat:
+        unown_cmd.insert(2, "--check-drat")
     z3_cmd = [z3_path, "-smt2", "-in"]
 
     sat_cnt = 0
