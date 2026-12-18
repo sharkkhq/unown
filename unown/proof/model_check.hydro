@@ -1206,4 +1206,1725 @@ export function verify_uf_assertions(ast: *const abi.AstContext, model: *const a
 	return result
 end
 
+// ============================================================================
+// QF_BV Independent Direct AST Model Evaluator (arbitrary width)
+// ============================================================================
+
+// Explicit iterative DFS work entry (16 bytes)
+struct BvWorkEntry
+	tid:  u32
+	mode: u32
+	next: u32
+	_pad: u32
+end
+
+// Shared QF_BV evaluator state (caller-owned, zero globals)
+struct BvState
+	ast:           u64
+	model:         u64
+	alloc:         u64
+	terms:         u64
+	term_args:     u64
+	sorts:         u64
+	str_bytes:     u64
+	syms:          u64
+	memo_state:    u64
+	memo_off:      u64
+	limb_pool:     u64
+	work:          u64
+	str_len:       u64
+	terms_len:     u32
+	term_args_len: u32
+	bool_sort:     u32
+	sorts_len:     u32
+	syms_len:      u32
+	work_len:      u32
+	work_cap:      u32
+	pool_len:      u32
+	pool_cap:      u32
+	_pad:          u32
+end
+
+function _bv_state_init(st: *BvState, ast: *const abi.AstContext, model: *const abi.BvModelView, alloc: *seg.SegAlloc)
+	local _ = smem.zero(st as *u8, sizeof(BvState) as usize)
+	st.*.ast = ast as u64
+	st.*.model = model as u64
+	st.*.alloc = alloc as u64
+	st.*.terms = ast.*.terms
+	st.*.term_args = ast.*.term_args
+	st.*.sorts = ast.*.sorts
+	st.*.str_bytes = ast.*.str_bytes
+	st.*.syms = ast.*.syms
+	st.*.str_len = ast.*.str_len
+	st.*.terms_len = ast.*.terms_len
+	st.*.term_args_len = ast.*.term_args_len
+	st.*.bool_sort = ast.*.bool_sort
+	st.*.sorts_len = ast.*.sorts_len
+	st.*.syms_len = ast.*.syms_len
+end
+
+function _bv_state_destroy(st: *BvState)
+	local alloc = st.*.alloc as *seg.SegAlloc
+	if (alloc as u64) == 0 then
+		return
+	end
+	if st.*.memo_state ~= 0 then
+		seg.seg_free(alloc, st.*.memo_state as *u8)
+		st.*.memo_state = 0
+	end
+	if st.*.memo_off ~= 0 then
+		seg.seg_free(alloc, st.*.memo_off as *u8)
+		st.*.memo_off = 0
+	end
+	if st.*.limb_pool ~= 0 then
+		seg.seg_free(alloc, st.*.limb_pool as *u8)
+		st.*.limb_pool = 0
+	end
+	if st.*.work ~= 0 then
+		seg.seg_free(alloc, st.*.work as *u8)
+		st.*.work = 0
+	end
+	st.*.work_len = 0
+	st.*.work_cap = 0
+	st.*.pool_len = 0
+	st.*.pool_cap = 0
+end
+
+function _bv_ensure_buffers(st: *BvState): bool
+	if st.*.terms == 0 then
+		return false
+	end
+	if st.*.terms_len == 0 then
+		return false
+	end
+	local state_bytes = st.*.terms_len as u64
+	local state_ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, state_bytes as usize)
+	if (state_ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.zero(state_ptr, state_bytes as usize)
+	st.*.memo_state = state_ptr as u64
+	local off_bytes = state_bytes * 4
+	local off_ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, off_bytes as usize)
+	if (off_ptr as u64) == 0 then
+		return false
+	end
+	local _z = smem.zero(off_ptr, off_bytes as usize)
+	st.*.memo_off = off_ptr as u64
+	return true
+end
+
+function _bv_reserve_work(st: *BvState, need: u32): bool
+	if need <= st.*.work_cap then
+		return true
+	end
+	if need > MAX_FRAMES then
+		return false
+	end
+	local cap: u64 = st.*.work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+	end
+	if cap > (MAX_FRAMES as u64) then
+		cap = need as u64
+	end
+	local bytes = cap * (sizeof(BvWorkEntry) as u64)
+	local new_ptr = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.work as *u8, bytes as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	st.*.work = new_ptr as u64
+	st.*.work_cap = cap as u32
+	return true
+end
+
+function _bv_push_entry(st: *BvState, tid: u32): bool
+	local need = st.*.work_len + 1
+	if not _bv_reserve_work(st, need) then
+		return false
+	end
+	local entries = st.*.work as *BvWorkEntry
+	local idx = st.*.work_len as usize
+	entries[idx].tid = tid
+	entries[idx].mode = 0
+	entries[idx].next = 0
+	entries[idx]._pad = 0
+	st.*.work_len = need
+	return true
+end
+
+function _bv_reserve_pool(st: *BvState, need: u32): bool
+	if need <= st.*.pool_cap then
+		return true
+	end
+	local cap: u64 = st.*.pool_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+		if cap > 0xffffffff then
+			cap = need as u64
+		end
+	end
+	local bytes = cap * 8
+	local new_ptr = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.limb_pool as *u8, bytes as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	st.*.limb_pool = new_ptr as u64
+	st.*.pool_cap = cap as u32
+	return true
+end
+
+function _bv_alloc_result(st: *BvState, nlimbs: u32): u32
+	local need = (st.*.pool_len as u64) + (nlimbs as u64)
+	if need > 0xffffffff then
+		return abi.ID_NONE
+	end
+	if not _bv_reserve_pool(st, need as u32) then
+		return abi.ID_NONE
+	end
+	local off = st.*.pool_len
+	local pool = st.*.limb_pool as *u64
+	local i: u32 = 0
+	while i < nlimbs do
+		pool[(off + i) as usize] = 0
+		i = i + 1
+	end
+	st.*.pool_len = need as u32
+	return off
+end
+
+// ============================================================================
+// Sort helpers
+// ============================================================================
+
+function _bv_sort_bv_width(st: *const BvState, sort: u32): u32
+	if sort >= st.*.sorts_len then
+		return 0
+	end
+	if st.*.sorts == 0 then
+		return 0
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	local nd = sorts[sort]
+	if nd.kind ~= abi.SORT_BITVEC then
+		return 0
+	end
+	if nd.param0 < 1 then
+		return 0
+	end
+	return nd.param0
+end
+
+function _bv_sort_allowed(st: *const BvState, sort: u32): bool
+	if sort == st.*.bool_sort then
+		return true
+	end
+	return _bv_sort_bv_width(st, sort) > 0
+end
+
+function _bv_same_value_sort(st: *const BvState, s1: u32, s2: u32): bool
+	if s1 == s2 then
+		return _bv_sort_allowed(st, s1)
+	end
+	local w1 = _bv_sort_bv_width(st, s1)
+	local w2 = _bv_sort_bv_width(st, s2)
+	return (w1 > 0) and (w1 == w2)
+end
+
+// ============================================================================
+// Arbitrary-width limb helpers (LSB-first)
+// ============================================================================
+
+function _bv_nlimbs(w: u32): u32
+	local n = ((w as u64) + 63) >> 6
+	return n as u32
+end
+
+function _bv_top_mask(w: u32): u64
+	local r = w & 63
+	if r == 0 then
+		return 0xffffffffffffffff
+	end
+	return ((1 as u64) << (r as u64)) - 1
+end
+
+function _bv_mask_top_ptr(p: *u64, nlimbs: u32, w: u32)
+	local m = _bv_top_mask(w)
+	local idx = (nlimbs - 1) as usize
+	p[idx] = p[idx] & m
+end
+
+function _bv_zero_limbs(p: *u64, nlimbs: u32)
+	local i: u32 = 0
+	while i < nlimbs do
+		p[i as usize] = 0
+		i = i + 1
+	end
+end
+
+function _bv_copy_limbs(dst: *u64, src: *const u64, nlimbs: u32)
+	local i: u32 = 0
+	while i < nlimbs do
+		dst[i as usize] = src[i as usize]
+		i = i + 1
+	end
+end
+
+function _bv_bit(p: *const u64, bit: u64): u32
+	local idx = (bit >> 6) as usize
+	local sh = bit & 63
+	return ((p[idx] >> sh) & 1) as u32
+end
+
+function _bv_set_bit(p: *u64, bit: u64, val: u32)
+	local idx = (bit >> 6) as usize
+	local sh = bit & 63
+	local mask = (1 as u64) << sh
+	if val ~= 0 then
+		p[idx] = p[idx] | mask
+	else
+		p[idx] = p[idx] & (~mask)
+	end
+end
+
+function _bv_copy_bits(dst: *u64, dst_off: u64, src: *const u64, src_off: u64, count: u64)
+	local i: u64 = 0
+	while i < count do
+		local b = _bv_bit(src, src_off + i)
+		_bv_set_bit(dst, dst_off + i, b)
+		i = i + 1
+	end
+end
+
+function _bv_is_zero(p: *const u64, nlimbs: u32): bool
+	local i: u32 = 0
+	while i < nlimbs do
+		if p[i as usize] ~= 0 then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+// 0 = equal, 1 = a < b, 2 = a > b
+function _bv_cmp_unsigned(a: *const u64, b: *const u64, nlimbs: u32): u32
+	local i: u32 = nlimbs
+	while i > 0 do
+		i = i - 1
+		local av = a[i as usize]
+		local bv = b[i as usize]
+		if av < bv then
+			return 1
+		end
+		if av > bv then
+			return 2
+		end
+	end
+	return 0
+end
+
+function _bv_limbs_equal(a: *const u64, b: *const u64, nlimbs: u32): bool
+	local i: u32 = 0
+	while i < nlimbs do
+		if a[i as usize] ~= b[i as usize] then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _bv_msb(p: *const u64, w: u32): u32
+	local bit = (w as u64) - 1
+	return _bv_bit(p, bit)
+end
+
+// kind: 0=AND, 1=OR, 2=XOR
+function _bv_bin_bitwise(dst: *u64, a: *const u64, b: *const u64, nlimbs: u32, kind: u32)
+	local i: u32 = 0
+	while i < nlimbs do
+		local av = a[i as usize]
+		local bv = b[i as usize]
+		local rv: u64 = 0
+		if kind == 0 then
+			rv = av & bv
+		elseif kind == 1 then
+			rv = av | bv
+		else
+			rv = av ^ bv
+		end
+		dst[i as usize] = rv
+		i = i + 1
+	end
+end
+
+function _bv_not_into(dst: *u64, a: *const u64, nlimbs: u32, w: u32)
+	local i: u32 = 0
+	while i < nlimbs do
+		dst[i as usize] = ~a[i as usize]
+		i = i + 1
+	end
+	_bv_mask_top_ptr(dst, nlimbs, w)
+end
+
+function _bv_neg_into(dst: *u64, a: *const u64, nlimbs: u32, w: u32)
+	local carry: u64 = 1
+	local i: u32 = 0
+	while i < nlimbs do
+		local x = ~a[i as usize]
+		local s = x + carry
+		if s < x then
+			carry = 1
+		else
+			carry = 0
+		end
+		dst[i as usize] = s
+		i = i + 1
+	end
+	_bv_mask_top_ptr(dst, nlimbs, w)
+end
+
+function _bv_add_limbs(dst: *u64, a: *const u64, b: *const u64, nlimbs: u32, w: u32)
+	local carry: u64 = 0
+	local i: u32 = 0
+	while i < nlimbs do
+		local av = a[i as usize]
+		local bv = b[i as usize]
+		local s = av + bv
+		local c: u64 = 0
+		if s < av then
+			c = 1
+		end
+		local s2 = s + carry
+		if s2 < s then
+			c = c + 1
+		end
+		dst[i as usize] = s2
+		carry = c
+		i = i + 1
+	end
+	_bv_mask_top_ptr(dst, nlimbs, w)
+end
+
+function _bv_sub_limbs(dst: *u64, a: *const u64, b: *const u64, nlimbs: u32, w: u32)
+	local borrow: u64 = 0
+	local i: u32 = 0
+	while i < nlimbs do
+		local av = a[i as usize]
+		local bv = b[i as usize]
+		local d = av - bv
+		local br: u64 = 0
+		if av < bv then
+			br = 1
+		end
+		local d2 = d - borrow
+		if d < borrow then
+			br = br + 1
+		end
+		dst[i as usize] = d2
+		borrow = br
+		i = i + 1
+	end
+	_bv_mask_top_ptr(dst, nlimbs, w)
+end
+
+function _bv_mul64_hi(a: u64, b: u64): u64
+	local a0 = a & 0xffffffff
+	local a1 = a >> 32
+	local b0 = b & 0xffffffff
+	local b1 = b >> 32
+	local p00 = a0 * b0
+	local p01 = a0 * b1
+	local p10 = a1 * b0
+	local p11 = a1 * b1
+	local mid = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff)
+	return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+end
+
+function _bv_mul_into(dst: *u64, a: *const u64, b: *const u64, nlimbs: u32, w: u32)
+	_bv_zero_limbs(dst, nlimbs)
+	local i: u32 = 0
+	while i < nlimbs do
+		local ai = a[i as usize]
+		if ai ~= 0 then
+			local carry: u64 = 0
+			local j: u32 = 0
+			local maxj = nlimbs - i
+			while j < maxj do
+				local idx = (i + j) as usize
+				local bj = b[j as usize]
+				local lo = ai * bj
+				local hi = _bv_mul64_hi(ai, bj)
+				local cur = dst[idx]
+				local s = cur + lo
+				local c: u64 = 0
+				if s < cur then
+					c = 1
+				end
+				local s2 = s + carry
+				if s2 < s then
+					c = c + 1
+				end
+				dst[idx] = s2
+				carry = hi + c
+				j = j + 1
+			end
+		end
+		i = i + 1
+	end
+	_bv_mask_top_ptr(dst, nlimbs, w)
+end
+
+// Exact arbitrary-width restoring binary long division.
+function _bv_udivrem(a: *const u64, b: *const u64, nlimbs: u32, w: u32, q: *u64, r: *u64)
+	_bv_zero_limbs(q, nlimbs)
+	_bv_zero_limbs(r, nlimbs)
+	local bit: u32 = w
+	while bit > 0 do
+		bit = bit - 1
+		local carry: u64 = (r[(nlimbs - 1) as usize] >> 63) & 1
+		local i: u32 = nlimbs - 1
+		while i > 0 do
+			local prev = r[(i - 1) as usize]
+			r[i as usize] = (r[i as usize] << 1) | (prev >> 63)
+			i = i - 1
+		end
+		local abit = _bv_bit(a, bit as u64) as u64
+		r[0] = (r[0] << 1) | abit
+		local ge = false
+		if carry ~= 0 then
+			ge = true
+		else
+			local cmp = _bv_cmp_unsigned(r, b, nlimbs)
+			if cmp ~= 1 then
+				ge = true
+			end
+		end
+		if ge then
+			_bv_sub_limbs(r, r, b, nlimbs, w)
+			local qidx = (bit >> 6) as usize
+			local qsh = bit & 63
+			q[qidx] = q[qidx] | ((1 as u64) << (qsh as u64))
+		end
+	end
+end
+
+// Returns (value, in_range) where in_range is true iff unsigned value < w.
+function _bv_shift_in_range(p: *const u64, nlimbs: u32, w: u32): (u64, bool)
+	local i: u32 = 1
+	while i < nlimbs do
+		if p[i as usize] ~= 0 then
+			return 0, false
+		end
+		i = i + 1
+	end
+	local v = p[0]
+	if v < (w as u64) then
+		return v, true
+	end
+	return 0, false
+end
+
+// ============================================================================
+// Leaf evaluation (model view is read ONLY on EXPR_CONST)
+// ============================================================================
+
+function _bv_eval_bool_const(st: *BvState, tid: u32): (u32, bool)
+	local model = st.*.model as *const abi.BvModelView
+	if tid >= model.*.lit_map_len then
+		return 0, true
+	end
+	local map = model.*.term_to_lit as *const u32
+	if (map as u64) == 0 then
+		return 0, false
+	end
+	local lit = map[tid]
+	if lit == abi.LIT_NONE then
+		return 0, true
+	end
+	local var = lit >> 1
+	if var >= model.*.num_sat_vars then
+		return 0, true
+	end
+	local sat_vals = model.*.sat_vals as *const u8
+	if (sat_vals as u64) == 0 then
+		return 0, false
+	end
+	if sat_vals[var] == ((1 + (lit & 1)) as u8) then
+		return 1, true
+	end
+	return 0, true
+end
+
+function _bv_load_bv_const(st: *BvState, tid: u32, dst: *u64, w: u32): bool
+	local model = st.*.model as *const abi.BvModelView
+	if tid >= model.*.bv_map_len then
+		return true
+	end
+	local offp = model.*.term_bits_off as *const u32
+	if (offp as u64) == 0 then
+		return false
+	end
+	local off = offp[tid]
+	if off == abi.ID_NONE then
+		return true
+	end
+	if ((off as u64) + (w as u64)) > (model.*.bits_pool_len as u64) then
+		return false
+	end
+	local bits = model.*.bits_pool as *const u32
+	if (bits as u64) == 0 then
+		return false
+	end
+	local sat_vals = model.*.sat_vals as *const u8
+	if (sat_vals as u64) == 0 then
+		return false
+	end
+	local k: u32 = 0
+	while k < w do
+		local lit = bits[(off + k) as usize]
+		local var = lit >> 1
+		local bitval: u32 = 0
+		if (lit ~= abi.LIT_NONE) and (var < model.*.num_sat_vars) then
+			if sat_vals[var] == ((1 + (lit & 1)) as u8) then
+				bitval = 1
+			end
+		end
+		if bitval ~= 0 then
+			local li = (k >> 6) as usize
+			local sh = k & 63
+			dst[li] = dst[li] | ((1 as u64) << (sh as u64))
+		end
+		k = k + 1
+	end
+	return true
+end
+
+function _bv_parse_lit(st: *BvState, tid: u32, dst: *u64, w: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local sym = node.sym
+	if sym >= st.*.syms_len then
+		return false
+	end
+	if (st.*.syms as u64) == 0 then
+		return false
+	end
+	if (st.*.str_bytes as u64) == 0 then
+		return false
+	end
+	local syms = st.*.syms as *const abi.SymSpan
+	local span = syms[sym]
+	local endoff = span.off + (span.len as u64)
+	if endoff > st.*.str_len then
+		return false
+	end
+	local sbuf = st.*.str_bytes as *const u8
+	local base = span.off as usize
+	local len = span.len
+	if len < 3 then
+		return false
+	end
+	local c0 = sbuf[base]
+	local c1 = sbuf[base + 1]
+	if c0 == 35 then
+		if c1 == 98 then
+			local bits = len - 2
+			if (bits as u64) ~= (w as u64) then
+				return false
+			end
+			local j: u32 = 0
+			while j < bits do
+				local ch = sbuf[base + 2 + (j as usize)]
+				if ch == 49 then
+					local bitpos = ((bits - 1 - j) as u64)
+					local idx = (bitpos >> 6) as usize
+					local sh = bitpos & 63
+					dst[idx] = dst[idx] | ((1 as u64) << sh)
+				elseif ch ~= 48 then
+					return false
+				end
+				j = j + 1
+			end
+			return true
+		elseif c1 == 120 then
+			local digits = len - 2
+			local bits = (digits as u64) * 4
+			if bits ~= (w as u64) then
+				return false
+			end
+			local j: u32 = 0
+			while j < digits do
+				local ch = sbuf[base + 2 + (j as usize)]
+				local d: u32 = 0
+				if (ch >= 48) and (ch <= 57) then
+					d = (ch - 48) as u32
+				elseif (ch >= 97) and (ch <= 102) then
+					d = (ch - 87) as u32
+				elseif (ch >= 65) and (ch <= 70) then
+					d = (ch - 55) as u32
+				else
+					return false
+				end
+				local bitpos = ((digits - 1 - j) as u64) * 4
+				local idx = (bitpos >> 6) as usize
+				local sh = bitpos & 63
+				dst[idx] = dst[idx] | ((d as u64) << sh)
+				j = j + 1
+			end
+			return true
+		else
+			return false
+		end
+	end
+	if (c0 == 98) and (c1 == 118) then
+		local nlimbs = _bv_nlimbs(w)
+		local j: u32 = 2
+		while j < len do
+			local ch = sbuf[base + (j as usize)]
+			if (ch < 48) or (ch > 57) then
+				return false
+			end
+			local carry: u64 = (ch - 48) as u64
+			local i: u32 = 0
+			while i < nlimbs do
+				local x = dst[i as usize]
+				local lo = x * (10 as u64)
+				local hi = _bv_mul64_hi(x, 10 as u64)
+				local s = lo + carry
+				if s < lo then
+					hi = hi + 1
+				end
+				dst[i as usize] = s
+				carry = hi
+				i = i + 1
+			end
+			j = j + 1
+		end
+		_bv_mask_top_ptr(dst, nlimbs, w)
+		return true
+	end
+	return false
+end
+
+// ============================================================================
+// Shape validation
+// ============================================================================
+
+function _bv_validate_apply(st: *const BvState, tid: u32, args_off: u32, args_len: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local op = node.aux
+	local argp = st.*.term_args as *const u32
+	local sort = node.sort
+	if (op == abi.BV_OP_NOT) or (op == abi.BV_OP_NEG) then
+		if args_len ~= 1 then
+			return false
+		end
+		local w = _bv_sort_bv_width(st, sort)
+		if w == 0 then
+			return false
+		end
+		local wc = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		return wc == w
+	end
+	if (op >= abi.BV_OP_AND) and (op <= abi.BV_OP_ASHR) then
+		if args_len ~= 2 then
+			return false
+		end
+		local w = _bv_sort_bv_width(st, sort)
+		if w == 0 then
+			return false
+		end
+		local w0 = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		local w1 = _bv_sort_bv_width(st, nodes[argp[args_off + 1]].sort)
+		return (w0 == w) and (w1 == w)
+	end
+	if op == abi.BV_OP_CONCAT then
+		if args_len ~= 2 then
+			return false
+		end
+		local w = _bv_sort_bv_width(st, sort)
+		if w == 0 then
+			return false
+		end
+		local w0 = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		local w1 = _bv_sort_bv_width(st, nodes[argp[args_off + 1]].sort)
+		if (w0 == 0) or (w1 == 0) then
+			return false
+		end
+		return ((w0 as u64) + (w1 as u64)) == (w as u64)
+	end
+	if op == abi.BV_OP_COMP then
+		if args_len ~= 2 then
+			return false
+		end
+		if _bv_sort_bv_width(st, sort) ~= 1 then
+			return false
+		end
+		local w0 = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		local w1 = _bv_sort_bv_width(st, nodes[argp[args_off + 1]].sort)
+		return (w0 > 0) and (w0 == w1)
+	end
+	if (op >= abi.BV_OP_ULT) and (op <= abi.BV_OP_SGE) then
+		if args_len ~= 2 then
+			return false
+		end
+		if sort ~= st.*.bool_sort then
+			return false
+		end
+		local w0 = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		local w1 = _bv_sort_bv_width(st, nodes[argp[args_off + 1]].sort)
+		return (w0 > 0) and (w0 == w1)
+	end
+	if op == abi.BV_OP_EXTRACT then
+		if args_len ~= 1 then
+			return false
+		end
+		local wr = _bv_sort_bv_width(st, sort)
+		if wr == 0 then
+			return false
+		end
+		local wc = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		if wc == 0 then
+			return false
+		end
+		local lo = node.aux2 as u64
+		if lo >= (wc as u64) then
+			return false
+		end
+		return (lo + (wr as u64)) <= (wc as u64)
+	end
+	if (op == abi.BV_OP_ZEXT) or (op == abi.BV_OP_SEXT) then
+		if args_len ~= 1 then
+			return false
+		end
+		local wr = _bv_sort_bv_width(st, sort)
+		if wr == 0 then
+			return false
+		end
+		local wc = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		if wc == 0 then
+			return false
+		end
+		local ext = node.aux2 as u64
+		return ((wc as u64) + ext) == (wr as u64)
+	end
+	if op == abi.BV_OP_REPEAT then
+		if args_len ~= 1 then
+			return false
+		end
+		local wr = _bv_sort_bv_width(st, sort)
+		if wr == 0 then
+			return false
+		end
+		local wc = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		if wc == 0 then
+			return false
+		end
+		local rep = node.aux2 as u64
+		if rep < 1 then
+			return false
+		end
+		return ((wc as u64) * rep) == (wr as u64)
+	end
+	if (op == abi.BV_OP_ROTL) or (op == abi.BV_OP_ROTR) then
+		if args_len ~= 1 then
+			return false
+		end
+		local wr = _bv_sort_bv_width(st, sort)
+		if wr == 0 then
+			return false
+		end
+		local wc = _bv_sort_bv_width(st, nodes[argp[args_off]].sort)
+		return wc == wr
+	end
+	return false
+end
+
+function _bv_validate_compound(st: *const BvState, tid: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local kind = node.kind
+	local args_len = node.args_len
+	local args_off = node.args_off
+	if kind == abi.EXPR_NOT then
+		if (args_len ~= 1) or (node.sort ~= st.*.bool_sort) then
+			return false
+		end
+	elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+		if (args_len < 1) or (node.sort ~= st.*.bool_sort) then
+			return false
+		end
+	elseif kind == abi.EXPR_IMPLIES then
+		if (args_len < 2) or (node.sort ~= st.*.bool_sort) then
+			return false
+		end
+	elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+		if (args_len < 2) or (node.sort ~= st.*.bool_sort) then
+			return false
+		end
+	elseif kind == abi.EXPR_ITE then
+		if args_len ~= 3 then
+			return false
+		end
+		if not _bv_sort_allowed(st, node.sort) then
+			return false
+		end
+	elseif kind == abi.EXPR_APPLY then
+		if (node.aux < abi.BV_OP_MIN) or (node.aux > abi.BV_OP_MAX) then
+			return false
+		end
+	else
+		return false
+	end
+	if args_len == 0 then
+		return false
+	end
+	if ((args_off as u64) + (args_len as u64)) > (st.*.term_args_len as u64) then
+		return false
+	end
+	if st.*.term_args == 0 then
+		return false
+	end
+	local argp = st.*.term_args as *const u32
+	local j: u32 = 0
+	while j < args_len do
+		local cid = argp[args_off + j]
+		if cid >= st.*.terms_len then
+			return false
+		end
+		j = j + 1
+	end
+	if kind == abi.EXPR_APPLY then
+		return _bv_validate_apply(st, tid, args_off, args_len)
+	end
+	if kind == abi.EXPR_ITE then
+		local c0 = argp[args_off]
+		if nodes[c0].sort ~= st.*.bool_sort then
+			return false
+		end
+		local c1 = argp[args_off + 1]
+		local c2 = argp[args_off + 2]
+		if not _bv_same_value_sort(st, node.sort, nodes[c1].sort) then
+			return false
+		end
+		return _bv_same_value_sort(st, node.sort, nodes[c2].sort)
+	end
+	if (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+		local s0 = nodes[argp[args_off]].sort
+		if not _bv_sort_allowed(st, s0) then
+			return false
+		end
+		local j2: u32 = 1
+		while j2 < args_len do
+			local cid = argp[args_off + j2]
+			if not _bv_same_value_sort(st, s0, nodes[cid].sort) then
+				return false
+			end
+			j2 = j2 + 1
+		end
+		return true
+	end
+	// NOT / AND / OR / XOR / IMPLIES: all children Bool
+	local j3: u32 = 0
+	while j3 < args_len do
+		local cid = argp[args_off + j3]
+		if nodes[cid].sort ~= st.*.bool_sort then
+			return false
+		end
+		j3 = j3 + 1
+	end
+	return true
+end
+
+// ============================================================================
+// Compound evaluation (never consults the model view)
+// ============================================================================
+
+function _bv_compute_compound(st: *BvState, tid: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local kind = node.kind
+	local args_off = node.args_off
+	local args_len = node.args_len
+	local argp = st.*.term_args as *const u32
+	local memo_off = st.*.memo_off as *const u32
+
+	local is_bool_res = false
+	local rw: u32 = 0
+	if kind == abi.EXPR_APPLY then
+		local op = node.aux
+		if (op >= abi.BV_OP_ULT) and (op <= abi.BV_OP_SGE) then
+			is_bool_res = true
+		else
+			rw = _bv_sort_bv_width(st, node.sort)
+			if rw == 0 then
+				return false
+			end
+		end
+	elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) or (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_NOT) or (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+		is_bool_res = true
+	elseif kind == abi.EXPR_ITE then
+		if node.sort == st.*.bool_sort then
+			is_bool_res = true
+		else
+			rw = _bv_sort_bv_width(st, node.sort)
+			if rw == 0 then
+				return false
+			end
+		end
+	end
+
+	local nlimbs: u32 = 1
+	if not is_bool_res then
+		nlimbs = _bv_nlimbs(rw)
+	end
+
+	local scratch: u32 = 0
+	if kind == abi.EXPR_APPLY then
+		local op = node.aux
+		if (op == abi.BV_OP_UDIV) or (op == abi.BV_OP_UREM) then
+			scratch = nlimbs
+		elseif (op == abi.BV_OP_SDIV) or (op == abi.BV_OP_SREM) or (op == abi.BV_OP_SMOD) then
+			local total_s = (nlimbs as u64) * 4
+			if total_s > 0xffffffff then
+				return false
+			end
+			scratch = total_s as u32
+		end
+	end
+
+	local old_len = st.*.pool_len as u64
+	local total = old_len + (nlimbs as u64) + (scratch as u64)
+	if total > 0xffffffff then
+		return false
+	end
+	if not _bv_reserve_pool(st, total as u32) then
+		return false
+	end
+	local off = st.*.pool_len
+	local pool = st.*.limb_pool as *u64
+	local i4: u32 = 0
+	while i4 < nlimbs do
+		pool[(off + i4) as usize] = 0
+		i4 = i4 + 1
+	end
+	st.*.pool_len = total as u32
+	local offp = st.*.memo_off as *u32
+	offp[tid] = off
+	local dst = &pool[off as usize]
+	local scratch_off = off + nlimbs
+
+	if kind == abi.EXPR_NOT then
+		local c0 = argp[args_off]
+		local a = &pool[memo_off[c0] as usize]
+		if a[0] == 0 then
+			dst[0] = 1
+		else
+			dst[0] = 0
+		end
+	elseif kind == abi.EXPR_AND then
+		local res: u64 = 1
+		local k: u32 = 0
+		while k < args_len do
+			local ck = argp[args_off + k]
+			local a = &pool[memo_off[ck] as usize]
+			if a[0] == 0 then
+				res = 0
+				break
+			end
+			k = k + 1
+		end
+		dst[0] = res
+	elseif kind == abi.EXPR_OR then
+		local res: u64 = 0
+		local k: u32 = 0
+		while k < args_len do
+			local ck = argp[args_off + k]
+			local a = &pool[memo_off[ck] as usize]
+			if a[0] ~= 0 then
+				res = 1
+				break
+			end
+			k = k + 1
+		end
+		dst[0] = res
+	elseif kind == abi.EXPR_XOR then
+		local res: u64 = 0
+		local k: u32 = 0
+		while k < args_len do
+			local ck = argp[args_off + k]
+			local a = &pool[memo_off[ck] as usize]
+			if a[0] ~= 0 then
+				res = res ^ 1
+			end
+			k = k + 1
+		end
+		dst[0] = res
+	elseif kind == abi.EXPR_IMPLIES then
+		local res: u64 = 0
+		local k: u32 = 0
+		while k < args_len do
+			local ck = argp[args_off + k]
+			local a = &pool[memo_off[ck] as usize]
+			if k < (args_len - 1) then
+				if a[0] == 0 then
+					res = 1
+					break
+				end
+			else
+				if a[0] ~= 0 then
+					res = 1
+				end
+			end
+			k = k + 1
+		end
+		dst[0] = res
+	elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+		local cfirst = argp[args_off]
+		local first_sort = nodes[cfirst].sort
+		local cnlimbs: u32 = 1
+		if first_sort ~= st.*.bool_sort then
+			local cw = _bv_sort_bv_width(st, first_sort)
+			if cw == 0 then
+				return false
+			end
+			cnlimbs = _bv_nlimbs(cw)
+		end
+		local first = &pool[memo_off[cfirst] as usize]
+		local res: u64 = 1
+		if kind == abi.EXPR_EQ then
+			local k: u32 = 1
+			while k < args_len do
+				local ck = argp[args_off + k]
+				local other = &pool[memo_off[ck] as usize]
+				if not _bv_limbs_equal(first, other, cnlimbs) then
+					res = 0
+					break
+				end
+				k = k + 1
+			end
+		else
+			local k: u32 = 0
+			while k < args_len do
+				local ck = argp[args_off + k]
+				local va = &pool[memo_off[ck] as usize]
+				local m: u32 = k + 1
+				while m < args_len do
+					local cm = argp[args_off + m]
+					local vb = &pool[memo_off[cm] as usize]
+					if _bv_limbs_equal(va, vb, cnlimbs) then
+						res = 0
+						break
+					end
+					m = m + 1
+				end
+				if res == 0 then
+					break
+				end
+				k = k + 1
+			end
+		end
+		dst[0] = res
+	elseif kind == abi.EXPR_ITE then
+		local c0 = argp[args_off]
+		local cond = &pool[memo_off[c0] as usize]
+		local csel = argp[args_off + 2]
+		if cond[0] ~= 0 then
+			csel = argp[args_off + 1]
+		end
+		local src = &pool[memo_off[csel] as usize]
+		_bv_copy_limbs(dst, src, nlimbs)
+	else
+		// EXPR_APPLY with BV_OP_*
+		local op = node.aux
+		if (op == abi.BV_OP_NOT) or (op == abi.BV_OP_NEG) then
+			local c0 = argp[args_off]
+			local a = &pool[memo_off[c0] as usize]
+			if op == abi.BV_OP_NOT then
+				_bv_not_into(dst, a, nlimbs, rw)
+			else
+				_bv_neg_into(dst, a, nlimbs, rw)
+			end
+		elseif (op >= abi.BV_OP_AND) and (op <= abi.BV_OP_ASHR) then
+			local c0 = argp[args_off]
+			local c1 = argp[args_off + 1]
+			local a = &pool[memo_off[c0] as usize]
+			local b = &pool[memo_off[c1] as usize]
+			if op == abi.BV_OP_AND then
+				_bv_bin_bitwise(dst, a, b, nlimbs, 0)
+			elseif op == abi.BV_OP_OR then
+				_bv_bin_bitwise(dst, a, b, nlimbs, 1)
+			elseif op == abi.BV_OP_XOR then
+				_bv_bin_bitwise(dst, a, b, nlimbs, 2)
+			elseif (op == abi.BV_OP_NAND) or (op == abi.BV_OP_NOR) or (op == abi.BV_OP_XNOR) then
+				local bkind: u32 = 0
+				if op == abi.BV_OP_NOR then
+					bkind = 1
+				elseif op == abi.BV_OP_XNOR then
+					bkind = 2
+				end
+				_bv_bin_bitwise(dst, a, b, nlimbs, bkind)
+				local k: u32 = 0
+				while k < nlimbs do
+					dst[k as usize] = ~dst[k as usize]
+					k = k + 1
+				end
+				_bv_mask_top_ptr(dst, nlimbs, rw)
+			elseif op == abi.BV_OP_ADD then
+				_bv_add_limbs(dst, a, b, nlimbs, rw)
+			elseif op == abi.BV_OP_SUB then
+				_bv_sub_limbs(dst, a, b, nlimbs, rw)
+			elseif op == abi.BV_OP_MUL then
+				_bv_mul_into(dst, a, b, nlimbs, rw)
+			elseif (op == abi.BV_OP_UDIV) or (op == abi.BV_OP_UREM) then
+				local sp = &pool[scratch_off as usize]
+				if op == abi.BV_OP_UDIV then
+					_bv_udivrem(a, b, nlimbs, rw, dst, sp)
+				else
+					_bv_udivrem(a, b, nlimbs, rw, sp, dst)
+				end
+				_bv_mask_top_ptr(dst, nlimbs, rw)
+			elseif (op == abi.BV_OP_SDIV) or (op == abi.BV_OP_SREM) or (op == abi.BV_OP_SMOD) then
+				local sp = &pool[scratch_off as usize]
+				local abs_a = sp
+				local abs_b = &sp[nlimbs as usize]
+				local qbuf = &sp[((nlimbs as u64) * 2) as usize]
+				local rbuf = &sp[((nlimbs as u64) * 3) as usize]
+				local ma = _bv_msb(a, rw)
+				local mb = _bv_msb(b, rw)
+				if ma ~= 0 then
+					_bv_neg_into(abs_a, a, nlimbs, rw)
+				else
+					_bv_copy_limbs(abs_a, a, nlimbs)
+				end
+				if mb ~= 0 then
+					_bv_neg_into(abs_b, b, nlimbs, rw)
+				else
+					_bv_copy_limbs(abs_b, b, nlimbs)
+				end
+				_bv_udivrem(abs_a, abs_b, nlimbs, rw, qbuf, rbuf)
+				if op == abi.BV_OP_SDIV then
+					if ma == mb then
+						_bv_copy_limbs(dst, qbuf, nlimbs)
+					else
+						_bv_neg_into(dst, qbuf, nlimbs, rw)
+					end
+				elseif op == abi.BV_OP_SREM then
+					if ma ~= 0 then
+						_bv_neg_into(dst, rbuf, nlimbs, rw)
+					else
+						_bv_copy_limbs(dst, rbuf, nlimbs)
+					end
+				else
+					if not _bv_is_zero(rbuf, nlimbs) then
+						if (ma == 0) and (mb == 0) then
+							_bv_copy_limbs(dst, rbuf, nlimbs)
+						elseif (ma ~= 0) and (mb == 0) then
+							_bv_neg_into(dst, rbuf, nlimbs, rw)
+							_bv_add_limbs(dst, dst, b, nlimbs, rw)
+						elseif (ma == 0) and (mb ~= 0) then
+							_bv_add_limbs(dst, rbuf, b, nlimbs, rw)
+						else
+							_bv_neg_into(dst, rbuf, nlimbs, rw)
+						end
+					end
+				end
+				_bv_mask_top_ptr(dst, nlimbs, rw)
+			elseif (op == abi.BV_OP_SHL) or (op == abi.BV_OP_LSHR) or (op == abi.BV_OP_ASHR) then
+				local bval, in_range = _bv_shift_in_range(b, nlimbs, rw)
+				if not in_range then
+					if op == abi.BV_OP_ASHR then
+						local ma = _bv_msb(a, rw)
+						if ma ~= 0 then
+							local k: u32 = 0
+							while k < nlimbs do
+								dst[k as usize] = 0xffffffffffffffff
+								k = k + 1
+							end
+							_bv_mask_top_ptr(dst, nlimbs, rw)
+						end
+					end
+				else
+					local wk = rw as u64
+					local k: u64 = 0
+					if op == abi.BV_OP_SHL then
+						while k < wk do
+							if k >= bval then
+								local bit = _bv_bit(a, k - bval)
+								_bv_set_bit(dst, k, bit)
+							end
+							k = k + 1
+						end
+					elseif op == abi.BV_OP_LSHR then
+						while k < wk do
+							if (k + bval) < wk then
+								local bit = _bv_bit(a, k + bval)
+								_bv_set_bit(dst, k, bit)
+							end
+							k = k + 1
+						end
+					else
+						local ma = _bv_msb(a, rw)
+						while k < wk do
+							local bit: u32 = ma
+							if (k + bval) < wk then
+								bit = _bv_bit(a, k + bval)
+							end
+							_bv_set_bit(dst, k, bit)
+							k = k + 1
+						end
+					end
+				end
+			end
+		elseif op == abi.BV_OP_CONCAT then
+			local c0 = argp[args_off]
+			local c1 = argp[args_off + 1]
+			local hi = &pool[memo_off[c0] as usize]
+			local lo = &pool[memo_off[c1] as usize]
+			local wlo = _bv_sort_bv_width(st, nodes[c1].sort)
+			local whi = _bv_sort_bv_width(st, nodes[c0].sort)
+			if (wlo == 0) or (whi == 0) then
+				return false
+			end
+			_bv_copy_bits(dst, 0, lo, 0, wlo as u64)
+			_bv_copy_bits(dst, wlo as u64, hi, 0, whi as u64)
+			_bv_mask_top_ptr(dst, nlimbs, rw)
+		elseif op == abi.BV_OP_COMP then
+			local c0 = argp[args_off]
+			local c1 = argp[args_off + 1]
+			local a = &pool[memo_off[c0] as usize]
+			local b = &pool[memo_off[c1] as usize]
+			local w = _bv_sort_bv_width(st, nodes[c0].sort)
+			if w == 0 then
+				return false
+			end
+			local cn = _bv_nlimbs(w)
+			if _bv_limbs_equal(a, b, cn) then
+				dst[0] = 1
+			else
+				dst[0] = 0
+			end
+		elseif (op >= abi.BV_OP_ULT) and (op <= abi.BV_OP_SGE) then
+			local c0 = argp[args_off]
+			local c1 = argp[args_off + 1]
+			local a = &pool[memo_off[c0] as usize]
+			local b = &pool[memo_off[c1] as usize]
+			local w = _bv_sort_bv_width(st, nodes[c0].sort)
+			if w == 0 then
+				return false
+			end
+			local cn = _bv_nlimbs(w)
+			local cmp = _bv_cmp_unsigned(a, b, cn)
+			if (op >= abi.BV_OP_SLT) and (op <= abi.BV_OP_SGE) then
+				local ma = _bv_msb(a, w)
+				local mb = _bv_msb(b, w)
+				if ma ~= mb then
+					if ma ~= 0 then
+						cmp = 1
+					else
+						cmp = 2
+					end
+				end
+			end
+			local pred = false
+			if (op == abi.BV_OP_ULT) or (op == abi.BV_OP_SLT) then
+				pred = cmp == 1
+			elseif (op == abi.BV_OP_ULE) or (op == abi.BV_OP_SLE) then
+				pred = cmp ~= 2
+			elseif (op == abi.BV_OP_UGT) or (op == abi.BV_OP_SGT) then
+				pred = cmp == 2
+			else
+				pred = cmp ~= 1
+			end
+			if pred then
+				dst[0] = 1
+			else
+				dst[0] = 0
+			end
+		elseif op == abi.BV_OP_EXTRACT then
+			local c0 = argp[args_off]
+			local a = &pool[memo_off[c0] as usize]
+			local lo = node.aux2 as u64
+			_bv_copy_bits(dst, 0, a, lo, rw as u64)
+			_bv_mask_top_ptr(dst, nlimbs, rw)
+		elseif (op == abi.BV_OP_ZEXT) or (op == abi.BV_OP_SEXT) then
+			local c0 = argp[args_off]
+			local a = &pool[memo_off[c0] as usize]
+			local wc = _bv_sort_bv_width(st, nodes[c0].sort)
+			if wc == 0 then
+				return false
+			end
+			_bv_copy_bits(dst, 0, a, 0, wc as u64)
+			if op == abi.BV_OP_SEXT then
+				local msb = _bv_msb(a, wc)
+				if msb ~= 0 then
+					local k: u64 = wc as u64
+					local wr64 = rw as u64
+					while k < wr64 do
+						_bv_set_bit(dst, k, 1)
+						k = k + 1
+					end
+				end
+			end
+			_bv_mask_top_ptr(dst, nlimbs, rw)
+		elseif op == abi.BV_OP_REPEAT then
+			local c0 = argp[args_off]
+			local a = &pool[memo_off[c0] as usize]
+			local wc = _bv_sort_bv_width(st, nodes[c0].sort)
+			if wc == 0 then
+				return false
+			end
+			local rep = node.aux2
+			local k: u32 = 0
+			while k < rep do
+				local dstoff = (k as u64) * (wc as u64)
+				_bv_copy_bits(dst, dstoff, a, 0, wc as u64)
+				k = k + 1
+			end
+			_bv_mask_top_ptr(dst, nlimbs, rw)
+		elseif (op == abi.BV_OP_ROTL) or (op == abi.BV_OP_ROTR) then
+			local c0 = argp[args_off]
+			local a = &pool[memo_off[c0] as usize]
+			local wr64 = rw as u64
+			local r = (node.aux2 as u64) % wr64
+			local k: u64 = 0
+			if op == abi.BV_OP_ROTL then
+				while k < wr64 do
+					local srcpos = (k + wr64 - r) % wr64
+					local bit = _bv_bit(a, srcpos)
+					_bv_set_bit(dst, k, bit)
+					k = k + 1
+				end
+			else
+				while k < wr64 do
+					local srcpos = (k + r) % wr64
+					local bit = _bv_bit(a, srcpos)
+					_bv_set_bit(dst, k, bit)
+					k = k + 1
+				end
+			end
+			_bv_mask_top_ptr(dst, nlimbs, rw)
+		else
+			return false
+		end
+	end
+
+	local mstate = st.*.memo_state as *u8
+	mstate[tid] = 2
+	return true
+end
+
+// ============================================================================
+// Iterative DFS driver
+// ============================================================================
+
+function _bv_run(st: *BvState, root: u32): bool
+	if st.*.memo_state == 0 then
+		return false
+	end
+	if st.*.memo_off == 0 then
+		return false
+	end
+	if st.*.terms == 0 then
+		return false
+	end
+	if root >= st.*.terms_len then
+		return false
+	end
+	st.*.work_len = 0
+	if not _bv_push_entry(st, root) then
+		return false
+	end
+	local memo_state = st.*.memo_state as *u8
+	local nodes = st.*.terms as *const abi.TermNode
+	while st.*.work_len > 0 do
+		local top_idx = st.*.work_len - 1
+		local entries = st.*.work as *BvWorkEntry
+		local tid = entries[top_idx].tid
+		if entries[top_idx].mode == 0 then
+			local cached = memo_state[tid]
+			if cached == 2 then
+				st.*.work_len = top_idx
+				continue
+			end
+			if cached ~= 0 then
+				st.*.work_len = 0
+				return false
+			end
+			local node = nodes[tid]
+			local kind = node.kind
+			if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) then
+				if node.sort ~= st.*.bool_sort then
+					st.*.work_len = 0
+					return false
+				end
+				local off = _bv_alloc_result(st, 1)
+				if off == abi.ID_NONE then
+					st.*.work_len = 0
+					return false
+				end
+				local pool = st.*.limb_pool as *u64
+				if kind == abi.EXPR_TRUE then
+					pool[off as usize] = 1
+				else
+					pool[off as usize] = 0
+				end
+				local offp = st.*.memo_off as *u32
+				offp[tid] = off
+				memo_state[tid] = 2
+				st.*.work_len = top_idx
+				continue
+			end
+			if kind == abi.EXPR_CONST then
+				local w = _bv_sort_bv_width(st, node.sort)
+				if node.sort == st.*.bool_sort then
+					local cv, cok = _bv_eval_bool_const(st, tid)
+					if not cok then
+						st.*.work_len = 0
+						return false
+					end
+					local off = _bv_alloc_result(st, 1)
+					if off == abi.ID_NONE then
+						st.*.work_len = 0
+						return false
+					end
+					local pool = st.*.limb_pool as *u64
+					pool[off as usize] = cv as u64
+					local offp = st.*.memo_off as *u32
+					offp[tid] = off
+					memo_state[tid] = 2
+					st.*.work_len = top_idx
+					continue
+				elseif w > 0 then
+					local nlimbs = _bv_nlimbs(w)
+					local off = _bv_alloc_result(st, nlimbs)
+					if off == abi.ID_NONE then
+						st.*.work_len = 0
+						return false
+					end
+					local pool = st.*.limb_pool as *u64
+					local dst = &pool[off as usize]
+					if not _bv_load_bv_const(st, tid, dst, w) then
+						st.*.work_len = 0
+						return false
+					end
+					local offp = st.*.memo_off as *u32
+					offp[tid] = off
+					memo_state[tid] = 2
+					st.*.work_len = top_idx
+					continue
+				else
+					st.*.work_len = 0
+					return false
+				end
+			end
+			if kind == abi.EXPR_BV_LIT then
+				local w = _bv_sort_bv_width(st, node.sort)
+				if w == 0 then
+					st.*.work_len = 0
+					return false
+				end
+				local nlimbs = _bv_nlimbs(w)
+				local off = _bv_alloc_result(st, nlimbs)
+				if off == abi.ID_NONE then
+					st.*.work_len = 0
+					return false
+				end
+				local pool = st.*.limb_pool as *u64
+				local dst = &pool[off as usize]
+				if not _bv_parse_lit(st, tid, dst, w) then
+					st.*.work_len = 0
+					return false
+				end
+				_bv_mask_top_ptr(dst, nlimbs, w)
+				local offp = st.*.memo_off as *u32
+				offp[tid] = off
+				memo_state[tid] = 2
+				st.*.work_len = top_idx
+				continue
+			end
+			if not _bv_validate_compound(st, tid) then
+				st.*.work_len = 0
+				return false
+			end
+			memo_state[tid] = 1
+			entries[top_idx].mode = 1
+			entries[top_idx].next = 1
+			local argp = st.*.term_args as *const u32
+			local first_child = argp[node.args_off]
+			if not _bv_push_entry(st, first_child) then
+				st.*.work_len = 0
+				return false
+			end
+			continue
+		end
+		// mode == 1: wait for all children
+		local node = nodes[tid]
+		local args_len = node.args_len
+		local args_off = node.args_off
+		local next_idx = entries[top_idx].next
+		if next_idx < args_len then
+			local argp = st.*.term_args as *const u32
+			local cid = argp[args_off + next_idx]
+			entries[top_idx].next = next_idx + 1
+			local cs = memo_state[cid]
+			if cs == 2 then
+				continue
+			end
+			if cs ~= 0 then
+				st.*.work_len = 0
+				return false
+			end
+			if not _bv_push_entry(st, cid) then
+				st.*.work_len = 0
+				return false
+			end
+			continue
+		end
+		if not _bv_compute_compound(st, tid) then
+			st.*.work_len = 0
+			return false
+		end
+		st.*.work_len = top_idx
+	end
+	if memo_state[root] ~= 2 then
+		return false
+	end
+	return true
+end
+
+// ============================================================================
+// Public QF_BV exports
+// ============================================================================
+
+export function eval_bv_term(ast: *const abi.AstContext, model: *const abi.BvModelView, root: u32, out_limbs: *u64, out_limbs_cap: u32, alloc: *seg.SegAlloc): (u32, bool)
+	if ((ast as u64) == 0) or ((model as u64) == 0) or ((alloc as u64) == 0) then
+		return 0, false
+	end
+	if root >= ast.*.terms_len then
+		return 0, false
+	end
+	if ast.*.terms == 0 then
+		return 0, false
+	end
+	local st: BvState
+	_bv_state_init(&st, ast, model, alloc)
+	if not _bv_ensure_buffers(&st) then
+		_bv_state_destroy(&st)
+		return 0, false
+	end
+	local nodes = ast.*.terms as *const abi.TermNode
+	local rsort = nodes[root].sort
+	local is_bool = rsort == st.bool_sort
+	local w: u32 = 0
+	local nlimbs: u32 = 1
+	if is_bool then
+		if ((out_limbs as u64) ~= 0) and (out_limbs_cap < 1) then
+			_bv_state_destroy(&st)
+			return 0, false
+		end
+	else
+		w = _bv_sort_bv_width(&st, rsort)
+		if w == 0 then
+			_bv_state_destroy(&st)
+			return 0, false
+		end
+		nlimbs = _bv_nlimbs(w)
+		if ((out_limbs as u64) == 0) or (out_limbs_cap < nlimbs) then
+			_bv_state_destroy(&st)
+			return 0, false
+		end
+	end
+	if not _bv_run(&st, root) then
+		_bv_state_destroy(&st)
+		return 0, false
+	end
+	local offp = st.memo_off as *const u32
+	local off = offp[root]
+	local pool = st.limb_pool as *const u64
+	local val: u32 = 0
+	if is_bool then
+		local bv = pool[off as usize] & 1
+		val = bv as u32
+		if (out_limbs as u64) ~= 0 then
+			out_limbs[0] = bv
+		end
+	else
+		local i: u32 = 0
+		while i < nlimbs do
+			out_limbs[i as usize] = pool[(off + i) as usize]
+			i = i + 1
+		end
+		if (w & 63) ~= 0 then
+			out_limbs[(nlimbs - 1) as usize] = out_limbs[(nlimbs - 1) as usize] & _bv_top_mask(w)
+		end
+		val = w
+	end
+	_bv_state_destroy(&st)
+	return val, true
+end
+
+export function verify_bv_assertions(ast: *const abi.AstContext, model: *const abi.BvModelView, asserts: *const u32, num_asserts: u32, alloc: *seg.SegAlloc): bool
+	if ((ast as u64) == 0) or ((model as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	if num_asserts == 0 then
+		return true
+	end
+	if (asserts as u64) == 0 then
+		return false
+	end
+	if ast.*.terms_len == 0 then
+		return false
+	end
+	local st: BvState
+	_bv_state_init(&st, ast, model, alloc)
+	if not _bv_ensure_buffers(&st) then
+		_bv_state_destroy(&st)
+		return false
+	end
+	local nodes = ast.*.terms as *const abi.TermNode
+	local memo_state = st.memo_state as *const u8
+	local result = true
+	local i: u32 = 0
+	while i < num_asserts do
+		local root = asserts[i]
+		if root >= st.terms_len then
+			result = false
+			break
+		end
+		if nodes[root].sort ~= st.bool_sort then
+			result = false
+			break
+		end
+		if not _bv_run(&st, root) then
+			result = false
+			break
+		end
+		if memo_state[root] ~= 2 then
+			result = false
+			break
+		end
+		local offp = st.memo_off as *const u32
+		local off = offp[root]
+		local pool = st.limb_pool as *const u64
+		if (pool[off as usize] & 1) ~= 1 then
+			result = false
+			break
+		end
+		i = i + 1
+	end
+	_bv_state_destroy(&st)
+	return result
+end
+
 end

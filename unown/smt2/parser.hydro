@@ -2961,15 +2961,13 @@ function _cmd_get_value(p: *PState): bool
 		return false
 	end
 	local a = p.*.alloc as *seg.SegAlloc
-	local tids_ptr: *u8 = 0 as *u8
-	local tids_cap: u32 = 0
-	defer seg.seg_free(a, tids_ptr)
-	local spans_ptr: *u8 = 0 as *u8
-	local spans_cap: u32 = 0
-	defer seg.seg_free(a, spans_ptr)
-	local vals_ptr: *u8 = 0 as *u8
-	local vals_cap: u32 = 0
-	defer seg.seg_free(a, vals_ptr)
+	local src = p.*.src as *const u8
+	local tmp_out: abi.OutBuf
+	hsh.out_init(&tmp_out, a)
+	defer hsh.out_free(&tmp_out)
+	if not hsh.out_byte(&tmp_out, 40) then
+		return _fail(p, ERR_INTERNAL)
+	end
 	local count: u32 = 0
 	while true do
 		if not _ensure_tok(p) then
@@ -2988,39 +2986,26 @@ function _cmd_get_value(p: *PState): bool
 		if end_off < start_off then
 			return _fail(p, ERR_INTERNAL)
 		end
-		local ev, eok = sess.eval_model_value(session, tid)
-		if not eok then
+		if count > 0 then
+			if not hsh.out_byte(&tmp_out, 32) then
+				return _fail(p, ERR_INTERNAL)
+			end
+		end
+		if not hsh.out_byte(&tmp_out, 40) then
+			return _fail(p, ERR_INTERNAL)
+		end
+		if not hsh.out_bytes(&tmp_out, &src[start_off as usize], (end_off - start_off) as usize) then
+			return _fail(p, ERR_INTERNAL)
+		end
+		if not hsh.out_byte(&tmp_out, 32) then
+			return _fail(p, ERR_INTERNAL)
+		end
+		if not sess.eval_format_value(session, tid, &tmp_out) then
 			return _fail(p, ERR_MODEL)
 		end
-		local np1, nc1 = _grow_bytes(a, tids_ptr, tids_cap, count + 1, 4)
-		if (np1 as u64) == 0 then
+		if not hsh.out_byte(&tmp_out, 41) then
 			return _fail(p, ERR_INTERNAL)
 		end
-		tids_ptr = np1
-		tids_cap = nc1
-		local tarr = tids_ptr as *u32
-		tarr[count] = tid
-		local need_spans = (count * 2) + 2
-		if need_spans < count then
-			return _fail(p, ERR_INTERNAL)
-		end
-		local np2, nc2 = _grow_bytes(a, spans_ptr, spans_cap, need_spans, 8)
-		if (np2 as u64) == 0 then
-			return _fail(p, ERR_INTERNAL)
-		end
-		spans_ptr = np2
-		spans_cap = nc2
-		local sarr = spans_ptr as *u64
-		sarr[count * 2] = start_off
-		sarr[(count * 2) + 1] = end_off - start_off
-		local np3, nc3 = _grow_bytes(a, vals_ptr, vals_cap, count + 1, 8)
-		if (np3 as u64) == 0 then
-			return _fail(p, ERR_INTERNAL)
-		end
-		vals_ptr = np3
-		vals_cap = nc3
-		local varr = vals_ptr as *u64
-		varr[count] = ev
 		count = count + 1
 	end
 	if count == 0 then
@@ -3029,42 +3014,12 @@ function _cmd_get_value(p: *PState): bool
 	if not _expect_rparen(p) then
 		return false
 	end
-	local out = session.*.out as *abi.OutBuf
-	local src = p.*.src as *const u8
 	local s_end = ")\n"
-	if not hsh.out_byte(out, 40) then
+	if not hsh.out_cstr(&tmp_out, &s_end[0]) then
 		return _fail(p, ERR_INTERNAL)
 	end
-	local tids = tids_ptr as *const u32
-	local spans = spans_ptr as *const u64
-	local vs = vals_ptr as *const u64
-	local i: u32 = 0
-	while i < count do
-		if i > 0 then
-			if not hsh.out_byte(out, 32) then
-				return _fail(p, ERR_INTERNAL)
-			end
-		end
-		if not hsh.out_byte(out, 40) then
-			return _fail(p, ERR_INTERNAL)
-		end
-		local soff = spans[i * 2] as usize
-		local slen = spans[(i * 2) + 1] as usize
-		if not hsh.out_bytes(out, &src[soff], slen) then
-			return _fail(p, ERR_INTERNAL)
-		end
-		if not hsh.out_byte(out, 32) then
-			return _fail(p, ERR_INTERNAL)
-		end
-		if not sess.format_model_value(session, tids[i], vs[i], out) then
-			return _fail(p, ERR_INTERNAL)
-		end
-		if not hsh.out_byte(out, 41) then
-			return _fail(p, ERR_INTERNAL)
-		end
-		i = i + 1
-	end
-	if not hsh.out_cstr(out, &s_end[0]) then
+	local out = session.*.out as *abi.OutBuf
+	if not hsh.out_bytes(out, tmp_out.data as *const u8, tmp_out.len as usize) then
 		return _fail(p, ERR_INTERNAL)
 	end
 	return true

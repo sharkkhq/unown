@@ -138,12 +138,14 @@ test: build check
 	bash tests/test_m1.sh
 	bash tests/test_m2.sh
 	bash tests/test_m3.sh
+	bash tests/test_m4.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown
 	python3 tools/vapor_diff.py --mode sat --unown $(BUILD_DIR)/unown --count 500
 	python3 tools/vapor_diff.py --mode bool --unown $(BUILD_DIR)/unown --count 500
 	python3 tools/vapor_diff.py --mode uf --unown $(BUILD_DIR)/unown --count 500
+	python3 tools/vapor_diff.py --mode bv --unown $(BUILD_DIR)/unown --count 500
 
 vapor-sat: build
 	python3 tools/vapor_diff.py --mode sat --unown $(BUILD_DIR)/unown --count 10000

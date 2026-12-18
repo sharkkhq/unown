@@ -8,6 +8,8 @@ Compares Unown against Z3 (and optionally Bitwuzla/cvc5) on:
           push/pop/check-sat-assuming/get-model/get-value/get-unsat-core) vs Z3
   - uf:   Randomized incremental SMT-LIB 2.6 QF_UF scripts (sorts/UF/equality/ite/let/
           define-fun/define-sort/parametric sorts/push/pop/unsat cores/model check) vs Z3
+  - bv:   Randomized incremental SMT-LIB 2.6 QF_BV scripts (widths 1..128, all 34+ BV
+          operators, literals/edge division/shifts/identities/push-pop/model check) vs Z3
 
 Any sat vs unsat disagreement, invalid model, or invalid unsat core is a CRITICAL
 SOUNDNESS BUG (exit code 1).
@@ -886,6 +888,720 @@ def gen_uf_script(rng: random.Random, idx: int) -> Tuple[str, str, bool]:
     return gen.build_script(mode)
 
 
+# ============================================================================
+# M4: Randomized SMT-LIB 2.6 QF_BV Differential Generator
+# ============================================================================
+
+BV_WIDTHS = [1, 3, 4, 7, 8, 16, 32, 64, 128]
+BV_BITWISE_BINARY = ["bvand", "bvor", "bvxor", "bvnand", "bvnor", "bvxnor"]
+BV_CMP_OPS = [
+    "bvult", "bvule", "bvugt", "bvuge",
+    "bvslt", "bvsle", "bvsgt", "bvsge",
+]
+BV_DIV_OPS = ["bvudiv", "bvurem", "bvsdiv", "bvsrem", "bvsmod"]
+
+
+def bv_lit(rng: random.Random, w: int, edge: bool = False) -> str:
+    """Emit a width-w bitvector literal in #b, #x (when w%4==0), or (_ bvD w) form."""
+    if edge or rng.random() < 0.35:
+        pool = [0, 1, (1 << w) - 1, 1 << (w - 1), (1 << (w - 1)) - 1]
+        if w >= 4:
+            pool.extend([2, (1 << w) - 2, 5 & ((1 << w) - 1), 10 & ((1 << w) - 1)])
+        v = rng.choice(pool) & ((1 << w) - 1)
+    else:
+        v = rng.getrandbits(w)
+    forms = ["bin", "dec"]
+    if w % 4 == 0:
+        forms.append("hex")
+    form = rng.choice(forms)
+    if form == "bin":
+        return "#b" + format(v, f"0{w}b")
+    if form == "hex":
+        return "#x" + format(v, f"0{w // 4}x")
+    return f"(_ bv{v} {w})"
+
+
+class _BVGen:
+    """Type-directed QF_BV term/script generator across widths 1..128."""
+
+    def __init__(self, rng: random.Random, idx: int):
+        self.rng = rng
+        self.idx = idx
+        self.ctr = 0
+        self.main_w = rng.choice(
+            [1, 1, 3, 4, 4, 7, 8, 8, 8, 16, 16, 16, 32, 32, 64, 64, 128, 128]
+        )
+        extra = {rng.choice([8, 16, 32, 64, 128])}
+        if rng.random() < 0.65:
+            extra.add(rng.choice([1, 3, 4, 7, 8, 16, 32, 64, 128]))
+        self.widths = sorted(set([self.main_w] + list(extra)))
+        self.has_alias = (idx % 4 == 0) or (idx % 8 == 7)
+        self.alias = "BVW"
+        self.bool_consts = [f"p{i}" for i in range(rng.randint(2, 5))]
+        self.bv_names_by_w: Dict[int, List[str]] = {w: [] for w in self.widths}
+        self.env: Dict[str, object] = {}
+        for nm in self.bool_consts:
+            self.env[nm] = "Bool"
+        for w in self.widths:
+            cnt = 3 if w == self.main_w else 2
+            for i in range(cnt):
+                nm = f"x{w}_{i}"
+                self.env[nm] = w
+                self.bv_names_by_w[w].append(nm)
+        if idx % 5 == 0:
+            nm = "|quoted bv 0|"
+            self.env[nm] = self.main_w
+            self.bv_names_by_w[self.main_w].append(nm)
+        self.bv_fns: List[Tuple[str, Tuple[int, ...], int]] = []
+        self.bool_fns: List[Tuple[str, Tuple[int, ...]]] = []
+
+    # -- literal / leaf helpers ------------------------------------------------
+
+    @staticmethod
+    def _lit(w: int, v: int) -> str:
+        return f"(_ bv{v & ((1 << w) - 1)} {w})"
+
+    def _leaf_bv(self, w: int, env: Dict[str, object]) -> str:
+        names = [nm for nm, c in env.items() if c == w]
+        if names and self.rng.random() < 0.75:
+            return self.rng.choice(names)
+        return bv_lit(self.rng, w, edge=(self.rng.random() < 0.4))
+
+    def _fresh(self, used: set) -> str:
+        while True:
+            nm = f"l{self.ctr}"
+            self.ctr += 1
+            if nm not in used:
+                return nm
+
+    # -- let binders with parallel semantics + shadowing ----------------------
+
+    def _gen_bv_let(
+        self, w: int, depth: int, env: Dict[str, object], allow_heavy: bool
+    ) -> str:
+        rng = self.rng
+        k = rng.randint(1, 2)
+        bindings: List[Tuple[str, int, str]] = []
+        used: set = set()
+        for _ in range(k):
+            bw = w if rng.random() < 0.6 else rng.choice(self.widths)
+            same = [nm for nm, c in env.items() if c == bw and nm not in used]
+            if same and rng.random() < 0.45:
+                nm = rng.choice(same)
+            else:
+                nm = self._fresh(used)
+            used.add(nm)
+            val = self.gen_bv(bw, depth - 1, env, allow_heavy=False)
+            bindings.append((nm, bw, val))
+        inner = dict(env)
+        for nm, bw, _ in bindings:
+            inner[nm] = bw
+        body = self.gen_bv(w, depth - 1, inner, allow_heavy=allow_heavy)
+        binds = " ".join(f"({nm} {val})" for nm, _, val in bindings)
+        return f"(let ({binds}) {body})"
+
+    def _gen_bool_let(self, depth: int, env: Dict[str, object]) -> str:
+        rng = self.rng
+        k = rng.randint(1, 2)
+        bindings: List[Tuple[str, object, str]] = []
+        used: set = set()
+        for _ in range(k):
+            cat: object = rng.choice(["Bool", "Bool"] + self.widths)
+            same = [nm for nm, c in env.items() if c == cat and nm not in used]
+            if same and rng.random() < 0.4:
+                nm = rng.choice(same)
+            else:
+                nm = self._fresh(used)
+            used.add(nm)
+            if cat == "Bool":
+                val = self.gen_bool(depth - 1, env)
+            else:
+                val = self.gen_bv(int(cat), depth - 1, env, allow_heavy=False)
+            bindings.append((nm, cat, val))
+        inner = dict(env)
+        for nm, cat, _ in bindings:
+            inner[nm] = cat
+        body = self.gen_bool(depth - 1, inner)
+        binds = " ".join(f"({nm} {val})" for nm, _, val in bindings)
+        return f"(let ({binds}) {body})"
+
+    # -- bitvector terms ------------------------------------------------------
+
+    def gen_bv(
+        self, w: int, depth: int, env: Dict[str, object], allow_heavy: bool = True
+    ) -> str:
+        rng = self.rng
+        if depth <= 0 or rng.random() < 0.30:
+            return self._leaf_bv(w, env)
+
+        ops = [
+            "bvnot", "bvneg", "bvand", "bvor", "bvxor", "bvnand",
+            "bvnor", "bvxnor", "bvadd", "bvsub", "shl", "lshr",
+            "ashr", "ite", "let", "let",
+        ]
+        if w > 1:
+            ops += ["concat", "zext", "sext", "repeat"]
+        if w < max(BV_WIDTHS):
+            ops += ["extract"]
+        ops += ["rotate", "rotate"]
+        if w == 1:
+            ops += ["bvcomp", "bvcomp"]
+        if w <= 16 and allow_heavy:
+            ops += ["bvmul", "bvudiv", "bvurem", "bvsdiv", "bvsrem", "bvsmod"]
+        elif w <= 64 and allow_heavy:
+            ops += ["bvmul_const"]
+        cand_fns = [(nm, ps) for nm, ps, rw in self.bv_fns if rw == w]
+        if cand_fns:
+            ops += ["fn", "fn"]
+        op = rng.choice(ops)
+
+        if op in ("bvnot", "bvneg"):
+            return f"({op} {self.gen_bv(w, depth - 1, env, allow_heavy)})"
+        if op in ("bvand", "bvor", "bvxor", "bvadd"):
+            k = rng.choice([2, 2, 3, 4])
+            args = [self.gen_bv(w, depth - 1, env, allow_heavy) for _ in range(k)]
+            return f"({op} {' '.join(args)})"
+        if op in ("bvnand", "bvnor", "bvxnor", "bvsub"):
+            a = self.gen_bv(w, depth - 1, env, allow_heavy)
+            b = self.gen_bv(w, depth - 1, env, allow_heavy)
+            return f"({op} {a} {b})"
+        if op in ("shl", "lshr", "ashr"):
+            name = {"shl": "bvshl", "lshr": "bvlshr", "ashr": "bvashr"}[op]
+            lhs = self.gen_bv(w, depth - 1, env, allow_heavy)
+            if rng.random() < 0.55:
+                raw = rng.choice([0, 1, max(0, w - 1), w, w + 1, 2 * w, rng.randint(0, 2 * w + 2)])
+                amt = min(raw, (1 << w) - 1)
+                rhs = self._lit(w, amt)
+            else:
+                rhs = self._leaf_bv(w, env)
+            return f"({name} {lhs} {rhs})"
+        if op == "concat":
+            wa = rng.randint(1, w - 1)
+            a = self.gen_bv(wa, depth - 1, env, allow_heavy)
+            b = self.gen_bv(w - wa, depth - 1, env, allow_heavy)
+            return f"(concat {a} {b})"
+        if op == "extract":
+            cands = [src for src in BV_WIDTHS if src > w]
+            if w + 1 <= 128:
+                cands.append(w + 1)
+            src = rng.choice(sorted(set(cands)))
+            lo = rng.randint(0, src - w)
+            hi = lo + w - 1
+            t = self.gen_bv(src, depth - 1, env, allow_heavy=False)
+            return f"((_ extract {hi} {lo}) {t})"
+        if op in ("zext", "sext"):
+            i = rng.choice([1, w - 1, rng.randint(1, w - 1)])
+            name = "zero_extend" if op == "zext" else "sign_extend"
+            t = self.gen_bv(w - i, depth - 1, env, allow_heavy=False)
+            return f"((_ {name} {i}) {t})"
+        if op == "repeat":
+            divs = [k for k in range(2, w + 1) if w % k == 0]
+            k = rng.choice(divs)
+            t = self.gen_bv(w // k, depth - 1, env, allow_heavy=False)
+            return f"((_ repeat {k}) {t})"
+        if op == "rotate":
+            name = rng.choice(["rotate_left", "rotate_right"])
+            i = rng.choice([0, 1, max(0, w - 1), w, w + 1, 2 * w + 1, rng.randint(0, 2 * w + 2)])
+            t = self.gen_bv(w, depth - 1, env, allow_heavy=False)
+            return f"((_ {name} {i}) {t})"
+        if op == "bvcomp":
+            wc = rng.choice(self.widths)
+            a = self.gen_bv(wc, depth - 1, env, allow_heavy=False)
+            b = self.gen_bv(wc, depth - 1, env, allow_heavy=False)
+            return f"(bvcomp {a} {b})"
+        if op == "ite":
+            c = self.gen_bool(depth - 1, env)
+            t = self.gen_bv(w, depth - 1, env, allow_heavy)
+            e = self.gen_bv(w, depth - 1, env, allow_heavy)
+            return f"(ite {c} {t} {e})"
+        if op == "let":
+            return self._gen_bv_let(w, depth, env, allow_heavy)
+        if op == "bvmul":
+            k = rng.choice([2, 2, 3])
+            args = [self.gen_bv(w, depth - 1, env, allow_heavy=False) for _ in range(k)]
+            return f"(bvmul {' '.join(args)})"
+        if op == "bvmul_const":
+            leaf = self._leaf_bv(w, env)
+            c = rng.choice([0, 1, 2, 3, 5, (1 << w) - 1])
+            lit = self._lit(w, c)
+            return f"(bvmul {leaf} {lit})" if rng.getrandbits(1) else f"(bvmul {lit} {leaf})"
+        if op in BV_DIV_OPS:
+            num = self.gen_bv(w, depth - 1, env, allow_heavy=False)
+            if rng.random() < 0.60:
+                den = bv_lit(rng, w, edge=True)
+            else:
+                den = self._leaf_bv(w, env)
+            return f"({op} {num} {den})"
+        # define-fun macro call
+        nm, ps = rng.choice(cand_fns)
+        if not ps:
+            return nm
+        args = [self.gen_bv(pw, depth - 1, env, allow_heavy=False) for pw in ps]
+        return f"({nm} {' '.join(args)})"
+
+    # -- Boolean terms --------------------------------------------------------
+
+    def gen_bool(self, depth: int, env: Dict[str, object]) -> str:
+        rng = self.rng
+        if depth <= 0 or rng.random() < 0.28:
+            r = rng.random()
+            names = [nm for nm, c in env.items() if c == "Bool"]
+            if r < 0.16:
+                return "true"
+            if r < 0.32:
+                return "false"
+            if names:
+                return rng.choice(names)
+            return "true"
+
+        ops = [
+            "not", "and", "or", "xor", "=>", "eq", "eq", "eq",
+            "distinct", "ite", "let", "let", "cmp", "cmp", "cmp",
+        ]
+        if self.bool_fns:
+            ops += ["bfn"]
+        op = rng.choice(ops)
+        if op == "not":
+            return f"(not {self.gen_bool(depth - 1, env)})"
+        if op in ("and", "or", "xor", "=>"):
+            k = rng.randint(2, 4)
+            args = [self.gen_bool(depth - 1, env) for _ in range(k)]
+            return f"({op} {' '.join(args)})"
+        if op == "eq":
+            cat: object = rng.choice(["Bool"] + self.widths)
+            k = rng.choice([2, 2, 3, 4])
+            if cat == "Bool":
+                args = [self.gen_bool(depth - 1, env) for _ in range(k)]
+            else:
+                args = [self.gen_bv(int(cat), depth - 1, env) for _ in range(k)]
+            return f"(= {' '.join(args)})"
+        if op == "distinct":
+            cat = rng.choice(["Bool"] + self.widths)
+            k = rng.choice([2, 2, 3, 4])
+            if cat == "Bool":
+                args = [self.gen_bool(depth - 1, env) for _ in range(k)]
+            else:
+                args = [self.gen_bv(int(cat), depth - 1, env) for _ in range(k)]
+            return f"(distinct {' '.join(args)})"
+        if op == "ite":
+            c = self.gen_bool(depth - 1, env)
+            t = self.gen_bool(depth - 1, env)
+            e = self.gen_bool(depth - 1, env)
+            return f"(ite {c} {t} {e})"
+        if op == "let":
+            return self._gen_bool_let(depth, env)
+        if op == "cmp":
+            w = rng.choice(self.widths)
+            cop = rng.choice(BV_CMP_OPS)
+            a = self.gen_bv(w, depth - 1, env)
+            b = self.gen_bv(w, depth - 1, env)
+            return f"({cop} {a} {b})"
+        nm, ps = rng.choice(self.bool_fns)
+        args = [self.gen_bv(pw, depth - 1, env) for pw in ps]
+        return f"({nm} {' '.join(args)})"
+
+    # -- prefix, macros & targeted edge families ------------------------------
+
+    def _build_prefix_and_macros(self) -> List[str]:
+        rng = self.rng
+        lines = ["(set-logic QF_BV)"]
+        if self.has_alias:
+            lines.append(f"(define-sort {self.alias} () (_ BitVec {self.main_w}))")
+        for nm in self.bool_consts:
+            lines.append(f"(declare-const {nm} Bool)")
+        for w in self.widths:
+            sort = (
+                self.alias
+                if (self.has_alias and w == self.main_w)
+                else f"(_ BitVec {w})"
+            )
+            for nm in self.bv_names_by_w[w]:
+                lines.append(f"(declare-const {nm} {sort})")
+        if self.idx % 3 == 0:
+            w = self.main_w
+            env0 = dict(self.env)
+            env0["m_a"] = w
+            env0["m_b"] = w
+            body = self.gen_bv(w, 2, env0, allow_heavy=False)
+            self.bv_fns.append(("bv_macro", (w, w), w))
+            lines.append(
+                f"(define-fun bv_macro ((m_a (_ BitVec {w})) (m_b (_ BitVec {w}))) "
+                f"(_ BitVec {w}) {body})"
+            )
+            envp = dict(self.env)
+            envp["m_p"] = w
+            bbody = self.gen_bool(2, envp)
+            self.bool_fns.append(("bool_macro", (w,)))
+            lines.append(
+                f"(define-fun bool_macro ((m_p (_ BitVec {w}))) Bool {bbody})"
+            )
+            if rng.random() < 0.5:
+                cval = bv_lit(rng, w, edge=True)
+                lines.append(f"(define-fun bv_const () (_ BitVec {w}) {cval})")
+                self.bv_fns.append(("bv_const", (), w))
+        return lines
+
+    def _emit_sampled(
+        self,
+        lines: List[str],
+        asserts: List[str],
+        kmin: int,
+        kmax: int,
+        unsat_prob: float = 0.35,
+    ) -> None:
+        rng = self.rng
+        if not asserts:
+            return
+        k = min(len(asserts), rng.randint(kmin, kmax))
+        chosen = rng.sample(asserts, k)
+        if rng.random() < unsat_prob:
+            j = rng.randrange(len(chosen))
+            chosen[j] = f"(not {chosen[j]})"
+        for a in chosen:
+            lines.append(f"(assert {a})")
+
+    def _append_div_edge(self, lines: List[str]) -> None:
+        rng = self.rng
+        if rng.random() < 0.5:
+            widths = sorted(rng.sample([1, 3, 4, 8, 16], 3))
+        else:
+            widths = [1, 4, 8, 16]
+        asserts: List[str] = []
+        for w in widths:
+            x = f"dx{w}"
+            lines.append(f"(declare-const {x} (_ BitVec {w}))")
+            zero = self._lit(w, 0)
+            one = self._lit(w, 1)
+            allones = self._lit(w, (1 << w) - 1)
+            intmin = self._lit(w, 1 << (w - 1))
+            asserts.append(f"(= (bvudiv {x} {zero}) {allones})")
+            asserts.append(f"(= (bvurem {x} {zero}) {x})")
+            asserts.append(f"(= (bvsrem {x} {zero}) {x})")
+            asserts.append(f"(= (bvsmod {x} {zero}) {x})")
+            asserts.append(
+                f"(= (bvsdiv {x} {zero}) (ite (bvslt {x} {zero}) {one} {allones}))"
+            )
+            asserts.append(f"(= (bvsdiv {intmin} {allones}) {intmin})")
+            asserts.append(f"(= (bvsrem {intmin} {allones}) {zero})")
+            asserts.append(f"(= (bvsmod {intmin} {allones}) {zero})")
+            asserts.append(f"(= (bvurem {x} {one}) {zero})")
+            asserts.append(f"(= (bvudiv {x} {one}) {x})")
+            a = rng.getrandbits(w)
+            b = rng.choice([1, (1 << w) - 1, 1 << (w - 1), rng.getrandbits(w) or 1])
+            la, lb = self._lit(w, a), self._lit(w, b)
+            q = f"(bvudiv {la} {lb})"
+            r = f"(bvurem {la} {lb})"
+            asserts.append(f"(= (bvadd (bvmul {q} {lb}) {r}) {la})")
+            asserts.append(f"(bvult {r} {lb})")
+            if w >= 4:
+                neg5 = self._lit(w, -5)
+                p5 = self._lit(w, 5)
+                p3 = self._lit(w, 3)
+                neg3 = self._lit(w, -3)
+                neg1 = self._lit(w, -1)
+                neg2 = self._lit(w, -2)
+                asserts.append(f"(= (bvsdiv {neg5} {p3}) {neg1})")
+                asserts.append(f"(= (bvsrem {neg5} {p3}) {neg2})")
+                asserts.append(f"(= (bvsdiv {p5} {neg3}) {neg1})")
+                asserts.append(f"(= (bvsrem {p5} {neg3}) {self._lit(w, 2)})")
+                asserts.append(f"(= (bvsmod {p5} {neg3}) {neg1})")
+                asserts.append(f"(= (bvsmod {neg5} {p3}) {self._lit(w, 1)})")
+                asserts.append(f"(= (bvsdiv {neg5} {neg3}) {self._lit(w, 1)})")
+                asserts.append(f"(= (bvsrem {neg5} {neg3}) {neg2})")
+                asserts.append(f"(= (bvsmod {neg5} {neg3}) {neg2})")
+        self._emit_sampled(lines, asserts, 4, 8)
+
+    def _append_shift_edge(self, lines: List[str]) -> None:
+        rng = self.rng
+        widths = sorted({
+            rng.choice([1, 7]),
+            rng.choice([8, 16, 64]),
+            rng.choice([1, 4, 7, 8, 32, 64, 128]),
+        })
+        asserts: List[str] = []
+        for w in widths:
+            x = f"sx{w}"
+            lines.append(f"(declare-const {x} (_ BitVec {w}))")
+            zero = self._lit(w, 0)
+            one = self._lit(w, 1)
+            allones = self._lit(w, (1 << w) - 1)
+            k0 = self._lit(w, 0)
+            kw1 = self._lit(w, w - 1)
+            max_amt = (1 << w) - 1
+            kw = self._lit(w, min(w, max_amt))
+            kwp1 = self._lit(w, min(w + 1, max_amt))
+            k2w = self._lit(w, min(2 * w, max_amt))
+            neg = f"(bvslt {x} {zero})"
+            signfill = f"(ite {neg} {allones} {zero})"
+            # shift by 0
+            asserts += [
+                f"(= (bvshl {x} {k0}) {x})",
+                f"(= (bvlshr {x} {k0}) {x})",
+                f"(= (bvashr {x} {k0}) {x})",
+            ]
+            # shift amount >= width
+            asserts += [
+                f"(= (bvshl {x} {kw}) {zero})",
+                f"(= (bvlshr {x} {kw}) {zero})",
+                f"(= (bvashr {x} {kw}) {signfill})",
+                f"(= (bvshl {x} {kwp1}) {zero})",
+                f"(= (bvashr {x} {k2w}) {signfill})",
+            ]
+            # shift by 1 and width-1 identities
+            asserts.append(f"(= (bvshl {x} {one}) (bvadd {x} {x}))")
+            lsb = f"((_ extract 0 0) {x})"
+            msb = f"((_ extract {w - 1} {w - 1}) {x})"
+            asserts.append(
+                f"(= (bvshl {x} {kw1}) "
+                f"(ite (= {lsb} #b1) {self._lit(w, 1 << (w - 1))} {zero}))"
+            )
+            asserts.append(
+                f"(= (bvlshr {x} {kw1}) (ite (= {msb} #b1) {one} {zero}))"
+            )
+            if w >= 2:
+                ktwo = self._lit(w, 2)
+                asserts.append(f"(= (bvlshr {x} {one}) (bvudiv {x} {ktwo}))")
+                asserts.append(
+                    f"(= (bvashr {x} {one}) "
+                    f"(ite {neg} (bvor (bvlshr {x} {one}) {self._lit(w, 1 << (w - 1))}) "
+                    f"(bvlshr {x} {one})))"
+                )
+            # rotate at 0, w, and > w boundaries
+            asserts += [
+                f"(= ((_ rotate_left 0) {x}) {x})",
+                f"(= ((_ rotate_right 0) {x}) {x})",
+                f"(= ((_ rotate_left {w}) {x}) {x})",
+                f"(= ((_ rotate_right {w}) {x}) {x})",
+                f"(= ((_ rotate_left {w + 2}) {x}) ((_ rotate_left 2) {x}))",
+                f"(= ((_ rotate_right {w + 3}) {x}) ((_ rotate_right 3) {x}))",
+            ]
+            if w >= 2:
+                kk = rng.randint(1, w - 1)
+                asserts.append(
+                    f"(= ((_ rotate_left {kk}) {x}) ((_ rotate_right {w - kk}) {x}))"
+                )
+                asserts.append(
+                    f"(= ((_ rotate_left {kk}) {x}) "
+                    f"(bvor (bvshl {x} {self._lit(w, kk)}) "
+                    f"(bvlshr {x} {self._lit(w, w - kk)})))"
+                )
+        self._emit_sampled(lines, asserts, 8, 12)
+
+    def _append_identity(self, lines: List[str]) -> None:
+        rng = self.rng
+        w = rng.choice([64, 64, 128])
+        x, y, z = f"ix{w}", f"iy{w}", f"iz{w}"
+        for nm in (x, y, z):
+            lines.append(f"(declare-const {nm} (_ BitVec {w}))")
+        zero = self._lit(w, 0)
+        one = self._lit(w, 1)
+        allones = self._lit(w, (1 << w) - 1)
+        asserts = [
+            f"(= (bvadd {x} {y}) (bvadd {y} {x}))",
+            f"(= (bvand {x} {y}) (bvand {y} {x}))",
+            f"(= (bvor {x} {y}) (bvor {y} {x}))",
+            f"(= (bvxor {x} {y}) (bvxor {y} {x}))",
+            f"(= (bvadd (bvadd {x} {y}) {z}) (bvadd {x} (bvadd {y} {z})))",
+            f"(= (bvand (bvand {x} {y}) {z}) (bvand {x} (bvand {y} {z})))",
+            f"(= (bvadd {x} (bvneg {x})) {zero})",
+            f"(= (bvsub {x} {y}) (bvadd {x} (bvneg {y})))",
+            f"(= (bvneg (bvneg {x})) {x})",
+            f"(= (bvsub {x} {x}) {zero})",
+            f"(= (bvsub (bvadd {x} {y}) {y}) {x})",
+            f"(= (bvadd {x} {allones}) (bvsub {x} {one}))",
+            f"(= (bvadd {x} {one}) (bvsub {x} {allones}))",
+            f"(= (bvnot (bvand {x} {y})) (bvor (bvnot {x}) (bvnot {y})))",
+            f"(= (bvnot (bvor {x} {y})) (bvand (bvnot {x}) (bvnot {y})))",
+            f"(= (bvxnor {x} {y}) (bvnot (bvxor {x} {y})))",
+            f"(= (bvnand {x} {y}) (bvnot (bvand {x} {y})))",
+            f"(= (bvnor {x} {y}) (bvnot (bvor {x} {y})))",
+            f"(= (bvxor {x} {x}) {zero})",
+            f"(= (bvor {x} {zero}) {x})",
+            f"(= (bvand {x} {allones}) {x})",
+            f"(= (bvmul {x} {one}) {x})",
+            f"(= (bvmul {x} {zero}) {zero})",
+            f"(= (concat ((_ extract {w - 1} {w // 2}) {x}) "
+            f"((_ extract {w // 2 - 1} 0) {x})) {x})",
+            f"(= (bvlshr {x} {self._lit(w, 8)}) "
+            f"((_ zero_extend 8) ((_ extract {w - 1} 8) {x})))",
+            f"(= (bvashr {x} {self._lit(w, 8)}) "
+            f"((_ sign_extend 8) ((_ extract {w - 1} 8) {x})))",
+            f"(= ((_ rotate_left 1) {x}) "
+            f"(bvor (bvshl {x} {one}) (bvlshr {x} {self._lit(w, w - 1)})))",
+            f"(= (concat ((_ extract {w // 2 - 1} 0) {x}) "
+            f"((_ extract {w - 1} {w // 2}) {x})) ((_ rotate_left {w // 2}) {x}))",
+        ]
+        if w == 128:
+            asserts.append(
+                f"(= (bvadd {x} (_ bv340282366920938463463374607431768211455 128)) "
+                f"(bvsub {x} {one}))"
+            )
+        else:
+            asserts.append(
+                f"(= (bvadd {x} (_ bv18446744073709551615 64)) (bvsub {x} {one}))"
+            )
+        self._emit_sampled(lines, asserts, 4, 6, unsat_prob=0.30)
+
+    def _append_structural(self, lines: List[str]) -> None:
+        rng = self.rng
+        asserts: List[str] = []
+        b = "sb0"
+        lines.append(f"(declare-const {b} (_ BitVec 1))")
+        one1 = "#b1"
+        zero1 = "#b0"
+        asserts += [
+            f"(= (bvnot {b}) (bvxor {b} {one1}))",
+            f"(= (bvneg {b}) {b})",
+            f"(= (bvand {b} {b}) {b})",
+            f"(= (bvor {b} {zero1}) {b})",
+            f"(= (bvxor {b} {b}) {zero1})",
+            f"(= (bvnand {b} {one1}) (bvnot {b}))",
+            f"(= (bvnor {b} {zero1}) (bvnot {b}))",
+            f"(= (bvxnor {b} {b}) {one1})",
+            f"(= (bvshl {b} {one1}) {zero1})",
+            f"(= (bvlshr {b} {one1}) {zero1})",
+            f"(= (bvashr {b} {one1}) {b})",
+            f"(= (bvudiv {b} {zero1}) {one1})",
+            f"(= (bvurem {b} {zero1}) {b})",
+            f"(= (bvsdiv {b} {zero1}) {one1})",
+            f"(= (bvsrem {b} {zero1}) {b})",
+            f"(= (bvsmod {b} {zero1}) {b})",
+            f"(= (bvadd {b} {one1}) (bvnot {b}))",
+            f"(= (bvsub {zero1} {b}) {b})",
+            f"(= (bvcomp {b} {one1}) {b})",
+            f"(= (bvcomp {b} {zero1}) (bvnot {b}))",
+            f"(= (bvult {b} {one1}) (= {b} {zero1}))",
+            f"(= (bvslt {b} {zero1}) (= {b} {one1}))",
+        ]
+        rw = rng.choice([3, 4, 7, 8, 16])
+        wa = rng.randint(1, rw - 1)
+        wb = rw - wa
+        lines.append(f"(declare-const sp (_ BitVec {wa}))")
+        lines.append(f"(declare-const sq (_ BitVec {wb}))")
+        lines.append(f"(declare-const st (_ BitVec {rw}))")
+        allones = self._lit(rw, (1 << rw) - 1)
+        zero = self._lit(rw, 0)
+        neg = f"(bvslt st {zero})"
+        asserts += [
+            f"(= ((_ extract {rw - 1} {wb}) (concat sp sq)) sp)",
+            f"(= ((_ extract {wb - 1} 0) (concat sp sq)) sq)",
+            f"(= (concat ((_ extract {rw - 1} {wa}) st) "
+            f"((_ extract {wa - 1} 0) st)) st)",
+            f"(= (bvcomp st st) #b1)",
+            f"(= (bvcomp st (concat sp sq)) "
+            f"(ite (= st (concat sp sq)) #b1 #b0))",
+            f"(= ((_ repeat 2) st) (concat st st))",
+            f"(= ((_ repeat 3) st) (concat (concat st st) st))",
+            f"(= ((_ zero_extend 1) st) (concat #b0 st))",
+            f"(= ((_ sign_extend 1) st) "
+            f"(concat (ite {neg} #b1 #b0) st))",
+            f"(= ((_ zero_extend {rw}) st) (concat {zero} st))",
+            f"(= ((_ sign_extend {rw}) st) "
+            f"(concat (ite {neg} {allones} {zero}) st))",
+            f"(= ((_ rotate_left 0) st) st)",
+            f"(= ((_ rotate_right {rw}) st) st)",
+            f"(= ((_ rotate_left {rw + 5}) st) ((_ rotate_left 5) st))",
+            f"(= ((_ rotate_right {2 * rw + 1}) st) ((_ rotate_right 1) st))",
+        ]
+        asserts.append(self.gen_bool(2, self.env))
+        self._emit_sampled(lines, asserts, 6, 10, unsat_prob=0.30)
+
+    def build_script(self, mode: int) -> Tuple[str, str, bool]:
+        rng = self.rng
+        idx = self.idx
+        lines = self._build_prefix_and_macros()
+
+        if mode == 0:
+            for _ in range(rng.randint(2, 5)):
+                lines.append(f"(assert {self.gen_bool(rng.randint(2, 3), self.env)})")
+            lines.append("(check-sat)")
+            return f"bv_single_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 1:
+            for _ in range(rng.randint(1, 3)):
+                lines.append(f"(assert {self.gen_bool(3, self.env)})")
+            lines.append("(check-sat)")
+            lines.append("(push 1)")
+            for _ in range(rng.randint(1, 3)):
+                lines.append(f"(assert {self.gen_bool(3, self.env)})")
+            lines.append("(check-sat)")
+            lines.append("(push 1)")
+            lines.append(f"(assert {self.gen_bool(2, self.env)})")
+            lines.append("(check-sat)")
+            lines.append("(pop 1)")
+            a1 = self.gen_bool(1, self.env)
+            a2 = self.gen_bool(1, self.env)
+            lines.append(f"(check-sat-assuming ({a1} {a2}))")
+            lines.append("(pop 1)")
+            lines.append("(check-sat)")
+            return f"bv_inc_{idx}", "\n".join(lines) + "\n", False
+
+        if mode == 2:
+            main = self.bv_names_by_w[self.main_w]
+            a0, a1 = main[0], main[1]
+            a2 = main[2] if len(main) > 2 else main[0]
+            lines.append("(set-option :produce-unsat-cores true)")
+            lines.append(f"(assert (! (= {a0} {a1}) :named bv_eq0))")
+            lines.append(f"(assert (! (= {a1} {a2}) :named bv_eq1))")
+            lines.append(f"(assert (! (not (= {a0} {a2})) :named bv_neq))")
+            if rng.random() < 0.5:
+                lines.append(
+                    f"(assert (! {self.gen_bool(2, self.env)} :named bv_extra))"
+                )
+            lines.append("(check-sat)")
+            lines.append("(get-unsat-core)")
+            lines.append("(reset-assertions)")
+            for _ in range(rng.randint(1, 3)):
+                lines.append(f"(assert {self.gen_bool(3, self.env)})")
+            lines.append("(check-sat)")
+            if rng.random() < 0.5:
+                b1 = self.gen_bool(1, self.env)
+                b2 = self.gen_bool(1, self.env)
+                lines.append(f"(check-sat-assuming ({b1} {b2}))")
+            lines.append("(reset)")
+            lines.append("(set-logic QF_BV)")
+            rw = rng.choice([4, 8, 16])
+            lines.append(f"(declare-const ra (_ BitVec {rw}))")
+            lines.append(f"(declare-const rb (_ BitVec {rw}))")
+            lines.append("(assert (= (bvadd ra rb) (bvadd rb ra)))")
+            lines.append("(assert (= (bvxor ra rb) (bvxor rb ra)))")
+            lines.append("(check-sat)")
+            return f"bv_named_{idx}", "\n".join(lines) + "\n", False
+
+        if mode == 3:
+            for _ in range(rng.randint(2, 5)):
+                lines.append(f"(assert {self.gen_bool(3, self.env)})")
+            lines.append("(check-sat)")
+            return f"bv_deep_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 4:
+            self._append_div_edge(lines)
+            lines.append("(check-sat)")
+            return f"bv_div_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 5:
+            self._append_shift_edge(lines)
+            lines.append("(check-sat)")
+            return f"bv_shift_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 6:
+            self._append_identity(lines)
+            lines.append("(check-sat)")
+            return f"bv_ident_{idx}", "\n".join(lines) + "\n", True
+
+        self._append_structural(lines)
+        lines.append("(check-sat)")
+        return f"bv_struct_{idx}", "\n".join(lines) + "\n", True
+
+
+def gen_bv_script(rng: random.Random, idx: int) -> Tuple[str, str, bool]:
+    """Generate a randomized SMT-LIB 2.6 QF_BV script (incremental or single-shot).
+    Returns (name, script, check_model_single)."""
+    mode = idx % 8
+    gen = _BVGen(rng, idx)
+    return gen.build_script(mode)
+
+
 def save_regression(name: str, text: str, ext: str = ".cnf") -> str:
     reg_dir = os.path.join("tests", "regressions")
     os.makedirs(reg_dir, exist_ok=True)
@@ -1171,6 +1887,83 @@ def verify_uf_model_with_z3(z3_path: str, script: str, unown_model_out: str, tim
     return z_res == "sat"
 
 
+def verify_bv_model_with_z3(z3_path: str, script: str, unown_model_out: str, timeout_s: float) -> bool:
+    """Cross-check Unown's QF_BV get-model output with Z3.
+
+    Parses top-level S-expressions from Unown's `( ... )` model output, emits
+    `(assert (= <sym> <val>))` for each 0-ary `define-fun` (covering Bool and
+    `(_ BitVec w)` values in #x/#b format), inserts those assertions right
+    before the first `(check-sat)`, and verifies Z3 returns `sat`.
+    """
+    exprs = []
+    for raw in _extract_top_level_sexprs(unown_model_out):
+        try:
+            exprs.append(_parse_sexpr(raw))
+        except ValueError:
+            return False
+
+    model_entries: Optional[List] = None
+    for ex in exprs:
+        if isinstance(ex, list) and all(
+            isinstance(ch, list)
+            and len(ch) > 0
+            and ch[0] in ("declare-fun", "declare-const", "define-fun")
+            for ch in ex
+        ):
+            model_entries = ex
+            break
+    if model_entries is None:
+        # Also accept a bare sequence of (define-fun ...) top-level expressions.
+        bare = [
+            ex for ex in exprs
+            if isinstance(ex, list) and ex and ex[0] == "define-fun"
+        ]
+        if not bare:
+            return False
+        model_entries = bare
+
+    asserts: List[str] = []
+    for entry in model_entries:
+        if not isinstance(entry, list) or not entry:
+            return False
+        head = entry[0]
+        if head == "define-fun":
+            if len(entry) < 5:
+                return False
+            params = entry[2]
+            if not isinstance(params, list):
+                return False
+            if len(params) == 0:
+                sym = entry[1]
+                val = _sexpr_to_str(entry[4])
+                asserts.append(f"(assert (= {sym} {val}))")
+            # Non-0-ary define-funs are user macros already defined by the script.
+        elif head in ("declare-fun", "declare-const"):
+            # QF_BV models have no uninterpreted-sort universe elements.
+            return False
+        else:
+            return False
+
+    filtered: List[str] = []
+    inserted = False
+    for raw in _extract_top_level_sexprs(script):
+        try:
+            cmd = _parse_sexpr(raw)
+        except ValueError:
+            return False
+        head = cmd[0] if isinstance(cmd, list) and cmd else None
+        if not inserted and head == "check-sat":
+            filtered.extend(asserts)
+            inserted = True
+        filtered.append(raw)
+    if not inserted:
+        return False
+
+    check_script = "\n".join(filtered) + "\n"
+    z_res, _, _ = run_smt_solver([z3_path, "-smt2", "-in"], check_script, timeout_s)
+    return z_res == "sat"
+
+
 def run_bool_mode(args: argparse.Namespace, z3_path: str) -> int:
     rng = random.Random(args.seed)
     cases = [gen_bool_script(rng, i) for i in range(args.count)]
@@ -1339,6 +2132,90 @@ def run_uf_mode(args: argparse.Namespace, z3_path: str) -> int:
     return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0) else 1
 
 
+def run_bv_mode(args: argparse.Namespace, z3_path: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_bv_script(rng, i) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    if args.check_drat:
+        unown_cmd.insert(2, "--check-drat")
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    sat_cnt = 0
+    unsat_cnt = 0
+    soundness_bugs = 0
+    model_bugs = 0
+    errors = 0
+    total_u_ms = 0.0
+    total_z_ms = 0.0
+
+    def eval_one(item: Tuple[str, str, bool]):
+        name, script, check_model = item
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+        z_st, _z_out, z_ms, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        model_ok = True
+        if check_model and u_rc == 0 and u_st == ["sat"]:
+            m_st, m_out, _, m_rc = run_smt_script(
+                unown_cmd, script + "(get-model)\n", args.timeout
+            )
+            if m_rc != 0 or m_st != ["sat"]:
+                model_ok = False
+            else:
+                model_ok = verify_bv_model_with_z3(z3_path, script, m_out, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, z_rc, model_ok
+
+    t_wall0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = [ex.submit(eval_one, item) for item in cases]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, _z_rc, model_ok = fut.result()
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+
+            if u_rc != 0 or len(u_st) != len(z_st) or any(s not in ("sat", "unsat") for s in u_st):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[ERROR        ] {name}: unown={u_st} (rc={u_rc}, out={u_out.strip()[:80]!r}) "
+                    f"vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                errors += 1
+            elif u_st != z_st:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[SOUNDNESS-BUG] {name}: unown={u_st} vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                soundness_bugs += 1
+            elif not model_ok:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[MODEL-BUG    ] {name}: Z3 rejected Unown's QF_BV get-model -> saved {path}",
+                    flush=True,
+                )
+                model_bugs += 1
+            else:
+                sat_cnt += sum(1 for s in u_st if s == "sat")
+                unsat_cnt += sum(1 for s in u_st if s == "unsat")
+
+            if args.verbose or (done % 500 == 0 and done < len(cases)):
+                print(
+                    f"# progress: {done}/{len(cases)} (sat={sat_cnt}, unsat={unsat_cnt}, "
+                    f"bugs={soundness_bugs + model_bugs}, errs={errors})",
+                    flush=True,
+                )
+
+    wall_s = time.monotonic() - t_wall0
+    n = max(1, len(cases))
+    print(
+        f"# vapor QF_BV summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat checks), "
+        f"{soundness_bugs} soundness_bugs, {model_bugs} model_bugs, {errors} errors | "
+        f"wall={wall_s:.2f}s | avg unown={total_u_ms / n:.2f}ms vs z3={total_z_ms / n:.2f}ms"
+    )
+    return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0) else 1
+
+
 def run_sat_mode(args: argparse.Namespace, z3_path: str) -> int:
     cases = build_sat_corpus(args.count, args.seed)
     unown_cmd = [args.unown, "--dimacs", "-in"]
@@ -1462,12 +2339,12 @@ def run_smt_mode(args: argparse.Namespace, z3_path: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
-    ap.add_argument("--count", type=int, default=200, help="Number of generated instances (sat/bool/uf modes)")
-    ap.add_argument("--seed", type=int, default=20261218, help="PRNG seed (sat/bool/uf modes)")
+    ap.add_argument("--count", type=int, default=200, help="Number of generated instances (sat/bool/uf/bv modes)")
+    ap.add_argument("--seed", type=int, default=20261218, help="PRNG seed (sat/bool/uf/bv modes)")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Parallel workers")
     ap.add_argument("--check-drat", action="store_true", default=True, help="Verify DRAT proofs on UNSAT (sat mode)")
     ap.add_argument("--no-check-drat", dest="check_drat", action="store_false", help="Disable DRAT check")
@@ -1483,6 +2360,8 @@ def main() -> int:
         return run_bool_mode(args, z3_path)
     if args.mode == "uf":
         return run_uf_mode(args, z3_path)
+    if args.mode == "bv":
+        return run_bv_mode(args, z3_path)
     return run_smt_mode(args, z3_path)
 
 
