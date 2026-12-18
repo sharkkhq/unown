@@ -5,6 +5,7 @@ import "std/host_exe.asm" as host
 import "std/os/io.asm" as osio
 import "std/os/fs.asm" as osfs
 import "std/os/vm.asm" as osvm
+import "std/alloc/seg.asm" as seg
 
 import "unown/host/os_bridge.asm" as host_os
 import "build/asm/unown/core/arena.asm" as arena
@@ -24,6 +25,7 @@ main:
 emit osio.text
 emit osfs.text
 emit osvm.text
+emit seg.text
 emit host_os.text
 
 emit arena.text
