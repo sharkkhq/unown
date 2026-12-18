@@ -431,6 +431,90 @@ test "$(grep -c '^unsat$' "$TMP/deep_uf.out")" -eq 1
 test "$(grep -c '^sat$' "$TMP/deep_uf.out")" -eq 1
 echo "  PASS: 600-deep nested UF chain parsed, congruence-closed & model-checked with zero stack overflow"
 
+echo "=== 11b. Adversarial Regressions (DRAT TheoryBus reset, S2 vs (Box S2) model, EUF sig_ht pop involution & popped redeclare) ==="
+OUT_REG1="$("$UNOWN" -smt2 --check-drat -in <<'EOF'
+(set-logic QF_UF)
+(declare-sort U 0)
+(declare-fun a () U)
+(declare-fun b () U)
+(declare-fun c () U)
+(declare-fun d () U)
+(check-sat-assuming ((= a b)))
+(push 1)
+(pop 1)
+(assert (= c d))
+(assert (distinct a b))
+(check-sat)
+EOF
+)"
+test "$(printf '%s\n' "$OUT_REG1" | grep -c '^sat$')" -eq 2
+# Regression: EUF sig_ht pop involution (uf_single_4744 minimized — shared multi-arg app across pop)
+OUT_REG_SIG="$("$UNOWN" -smt2 -in <<'EOF'
+(set-logic QF_UF)
+(declare-sort U 0)
+(declare-const p4 Bool)
+(declare-const a0 U)
+(declare-const a1 U)
+(declare-const a2 U)
+(declare-const a3 U)
+(declare-const x U)
+(declare-fun g (U U) U)
+(declare-fun h3 (U U U) U)
+(declare-fun mix_bu (Bool U) Bool)
+(assert (mix_bu p4 (h3 a3 a0 a2)))
+(assert (= x a3))
+(assert (or (= x a1) (not (= x a1))))
+(assert (= a0 (g a2 a1) (h3 x a0 a2)))
+(assert (= a1 a3))
+(check-sat)
+EOF
+)"
+test "$(printf '%s\n' "$OUT_REG_SIG" | grep -c '^sat$')" -eq 1
+# Regression: popped function symbol redeclared with different sort (must not leak stale UfAppEntry)
+OUT_REG_REDECL="$("$UNOWN" -smt2 -in <<'EOF'
+(set-logic QF_UF)
+(declare-sort U 0)
+(declare-sort V 0)
+(declare-const u0 U)
+(declare-const u1 U)
+(declare-const v0 V)
+(declare-const v1 V)
+(push 1)
+(declare-fun fn (U) U)
+(assert (= (fn u0) u1))
+(assert (distinct u0 u1))
+(check-sat)
+(pop 1)
+(declare-fun fn (V) V)
+(assert (= (fn v0) v1))
+(assert (distinct v0 v1))
+(check-sat)
+(get-model)
+EOF
+)"
+test "$(printf '%s\n' "$OUT_REG_REDECL" | grep -c '^sat$')" -eq 2
+cat > "$TMP/reg_s2.smt2" <<'EOF'
+(set-logic QF_UF)
+(declare-sort S2 0)
+(declare-sort Box 1)
+(declare-fun a () (Box S2))
+(declare-fun b () S2)
+(assert (= a a))
+(assert (= b b))
+(check-sat)
+EOF
+{ cat "$TMP/reg_s2.smt2"; printf '(get-model)\n'; } | "$UNOWN" -smt2 -in > "$TMP/reg_s2.out"
+grep -q '^sat$' "$TMP/reg_s2.out"
+if command -v z3 >/dev/null 2>&1; then
+	python3 - "$ROOT/tools" "$TMP/reg_s2.smt2" "$TMP/reg_s2.out" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from vapor_diff import find_z3, verify_uf_model_with_z3
+assert verify_uf_model_with_z3(find_z3(None), open(sys.argv[2]).read(), open(sys.argv[3]).read(), 15.0)
+PY
+fi
+echo "  PASS: adversarial & cross-review regressions (DRAT TheoryBus reset, sig_ht pop involution, popped redeclare & parametric S2 model)"
+
 echo "=== 12. VAPOR Differential QF_UF Fuzzer vs Z3 (1,000 randomized scripts + Z3 model cross-check) ==="
 python3 "$ROOT/tools/vapor_diff.py" --mode uf --unown "$UNOWN" --count 1000
 echo "ALL UNOWN M3 TESTS PASSED"

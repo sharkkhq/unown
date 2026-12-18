@@ -565,12 +565,12 @@ assert EufUseList.SIZE == 16
 
 // Undo record for a single EUF union-find + proof-forest merge (24 bytes)
 struct EufMergeRec, layout=c
-	r1:         u32
-	r2:         u32
-	old_u2_len: u32
-	edge_a:     u32
-	old_root:   u32
-	_pad:       u32
+	r1:              u32
+	r2:              u32
+	old_u2_len:      u32
+	edge_a:          u32
+	old_root:        u32
+	old_dropped_len: u32
 end
 assert EufMergeRec.SIZE == 24
 
@@ -638,8 +638,11 @@ struct EufSolver, layout=c
 	conflict_u:      u32
 	conflict_v:      u32
 	conflict_lit:    u32
+	sig_dropped:     u64
+	sig_dropped_len: u32
+	sig_dropped_cap: u32
 end
-assert EufSolver.SIZE == 264
+assert EufSolver.SIZE == 280
 
 // CDCL(T) theory atom linking a SAT literal to EUF/theory semantics (24 bytes)
 struct TheoryAtom, layout=c

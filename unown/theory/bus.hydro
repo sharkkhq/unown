@@ -165,7 +165,9 @@ export function invalidate_model(bus: *abi.TheoryBus)
 	if bus.*.model_valid ~= 0 then
 		local ec = bus.*.euf as *abi.EufSolver
 		if ((ec as u64) ~= 0) and (ec.*.scopes_len > 0) then
-			local _ = euf.pop(ec)
+			if (not euf.pop(ec)) or (ec.*.oom ~= 0) then
+				bus.*.oom = 1
+			end
 		end
 		bus.*.model_valid = 0
 	end
@@ -222,10 +224,10 @@ export function scope_pop(bus: *abi.TheoryBus): bool
 	local old_atoms = (bus.*.atom_scopes as *const u32)[bus.*.atom_scopes_len]
 	local old_low = (bus.*.lowered_scopes as *const u32)[bus.*.atom_scopes_len]
 
-	// Unlink popped atoms in strict LIFO order from atom_ht (O(1) exact undo!)
+	// Unlink popped atoms in strict LIFO order from atom_ht (with predecessor fallback)
 	local mask = (bus.*.atom_ht_cap - 1) as u64
 	local ht = bus.*.atom_ht as *u32
-	local anxt = bus.*.atom_next as *const u32
+	local anxt = bus.*.atom_next as *u32
 	local atoms = bus.*.atoms as *const abi.TheoryAtom
 	while bus.*.atoms_len > old_atoms do
 		bus.*.atoms_len = bus.*.atoms_len - 1
@@ -234,6 +236,15 @@ export function scope_pop(bus: *abi.TheoryBus): bool
 		local b = (_atom_hash(at.kind, at.u_node, at.v_node) & mask) as u32
 		if ht[b] == idx then
 			ht[b] = anxt[idx]
+		else
+			local prev = ht[b]
+			while (prev ~= abi.ID_NONE) and (anxt[prev] ~= abi.ID_NONE) do
+				if anxt[prev] == idx then
+					anxt[prev] = anxt[idx]
+					break
+				end
+				prev = anxt[prev]
+			end
 		end
 	end
 
@@ -306,7 +317,7 @@ function _find_atom_raw(bus: *const abi.TheoryBus, kind: u32, u: u32, v: u32): u
 	local anxt = bus.*.atom_next as *const u32
 	local atoms = bus.*.atoms as *const abi.TheoryAtom
 	local cur = ht[b]
-	while cur ~= abi.ID_NONE do
+	while (cur ~= abi.ID_NONE) and (cur < bus.*.atoms_len) do
 		local at = atoms[cur]
 		if (at.kind == kind) and (at.u_node == u) and (at.v_node == v) then
 			return at.sat_lit
@@ -639,8 +650,10 @@ export function build_model(bus: *abi.TheoryBus, term_to_lit: *const u32, sat_va
 	end
 
 	// Build concrete function application table (UfAppEntry + flattened arg values)
-	// Skip popped/inactive EXPR_APPLY nodes whose Bool arguments (or Bool result) are un-bridged
-	// (neither merged with true_node nor false_node) so dead popped nodes never collide with live entries!
+	// Filter strictly to live (currently-scoped) EXPR_APPLY nodes so popped declarations or
+	// un-bridged popped Bool arguments can NEVER collide with live function tables!
+	local lf = bus.*.lowered_flag as *const u8
+	local lf_cap = bus.*.lowered_cap
 	bus.*.model_apps_len = 0
 	bus.*.model_args_len = 0
 	i = 0
@@ -650,18 +663,33 @@ export function build_model(bus: *abi.TheoryBus, term_to_lit: *const u32, sat_va
 		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == 0) and (nd.args_len >= 1) then
 			local live_app = true
 			if nd.sort == actx.*.bool_sort then
-				local nrep = euf.find(ec, i)
-				if (nrep ~= true_rep) and (nrep ~= false_rep) then
+				if ((term_to_lit as u64) == 0) or (term_to_lit[tid] == abi.LIT_NONE) then
+					live_app = false
+				else
+					local nrep = euf.find(ec, i)
+					if (nrep ~= true_rep) and (nrep ~= false_rep) then
+						live_app = false
+					end
+				end
+			else
+				if ((lf as u64) == 0) or (tid >= lf_cap) or (lf[tid] == 0) then
 					live_app = false
 				end
 			end
 			local j0: u32 = 0
 			while live_app and (j0 < nd.args_len) do
 				local ctid0 = targs[nd.args_off + j0]
-				if terms[ctid0].sort == actx.*.bool_sort then
-					local crep0 = euf.find(ec, t2e[ctid0])
-					if (crep0 ~= true_rep) and (crep0 ~= false_rep) then
+				if ctid0 >= ec.*.term_to_euf_cap then
+					live_app = false
+				else
+					local cn0 = t2e[ctid0]
+					if cn0 >= num_nodes then
 						live_app = false
+					elseif terms[ctid0].sort == actx.*.bool_sort then
+						local crep0 = euf.find(ec, cn0)
+						if (crep0 ~= true_rep) and (crep0 ~= false_rep) then
+							live_app = false
+						end
 					end
 				end
 				j0 = j0 + 1

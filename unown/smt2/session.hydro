@@ -1399,6 +1399,9 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 	if sess.*.oom ~= 0 then
 		return false
 	end
+	if levels == 0 then
+		return true
+	end
 	if levels > 0 then
 		// Unconditional DRAT only applies to scope-0 non-incremental refutations.
 		_free_drat(sess)
@@ -1443,6 +1446,9 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 	if (sess.*.oom ~= 0) or (levels > sess.*.scopes_len) then
 		return false
 	end
+	if levels == 0 then
+		return true
+	end
 	local sctx = sess.*.sat as *abi.SatSolver
 	local bus = sess.*.bus as *abi.TheoryBus
 	local arr = sess.*.scopes as *const abi.ScopeFrame
@@ -1480,13 +1486,19 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		end
 		i = i + 1
 	end
-	// If check_drat is enabled and we returned to scope 0 with no named assertions, rebuild fresh SAT + DRAT
-	// from the remaining scope-0 assertions so DRAT verification is never silently skipped after push/pop!
+	// If check_drat is enabled and we returned to scope 0 with no named assertions, rebuild fresh SAT + TheoryBus + DRAT
+	// from the remaining scope-0 assertions so DRAT verification is never silently skipped and bus.atoms never holds stale SAT vars!
 	if (sess.*.check_drat ~= 0) and (sess.*.scopes_len == 0) and (sess.*.named_len == 0) and (sess.*.non_bool_cnt == 0) then
 		local a = sess.*.alloc as *seg.SegAlloc
+		local actx = sess.*.ast as *const abi.AstContext
 		_free_drat(sess)
 		sat.destroy(sctx)
 		sat.init(sctx, a)
+		tbus.destroy(bus)
+		if not tbus.init(bus, a, actx) then
+			sess.*.oom = 1
+			return false
+		end
 		if sess.*.term_to_lit ~= 0 then
 			local ttl2 = sess.*.term_to_lit as *u32
 			local ti: u32 = 0
@@ -1609,11 +1621,11 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		return abi.STATUS_UNKNOWN
 	end
 
-	// Check every assumption is pure Bool/UF before touching SAT/EUF
+	// Check every assumption is Bool-sorted and pure Bool/UF before touching SAT/EUF
 	local has_uf = (sess.*.non_bool_cnt > 0)
 	local i: u32 = 0
 	while i < num_assumps do
-		if not ast.term_is_pure_uf(actx, assumps[i]) then
+		if (ast.sort_of(actx, assumps[i]) ~= actx.*.bool_sort) or (not ast.term_is_pure_uf(actx, assumps[i])) then
 			sess.*.last_status = abi.STATUS_UNKNOWN
 			local _ = hsh.out_cstr(out, &s_unk[0])
 			return abi.STATUS_UNKNOWN
@@ -1675,6 +1687,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 	while i < num_assumps do
 		local alit = _tseitin_encode(sess, assumps[i])
 		if alit == abi.LIT_NONE then
+			sess.*.oom = 1
 			sess.*.last_status = abi.STATUS_UNKNOWN
 			local _ = hsh.out_cstr(out, &s_unk[0])
 			return abi.STATUS_UNKNOWN
@@ -1769,6 +1782,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 			local umv: abi.UfModelView
 			if not tbus.build_model(bus, sess.*.term_to_lit as *const u32, svals, sctx.*.num_vars, &umv) then
 				tbus.invalidate_model(bus)
+				sess.*.oom = 1
 				sess.*.last_status = abi.STATUS_UNKNOWN
 				local _ = hsh.out_cstr(out, &s_unk[0])
 				return abi.STATUS_UNKNOWN
@@ -1788,6 +1802,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 			return abi.STATUS_SAT
 		else
 			tbus.invalidate_model(bus)
+			sess.*.oom = 1
 			sess.*.last_status = abi.STATUS_UNKNOWN
 			local _ = hsh.out_cstr(out, &s_unk[0])
 			return abi.STATUS_UNKNOWN
@@ -1883,10 +1898,17 @@ function _out_sort(out: *abi.OutBuf, actx: *const abi.AstContext, root_sid: u32,
 				if not hsh.out_smt_sym(out, sptr, slen) then
 					return false
 				end
+				if nd.args_len > ((MAX_ITEMS - stk_len - 1) >> 1) then
+					return false
+				end
 				local need = stk_len + 1 + (nd.args_len * 2)
 				if need > stk_cap then
 					local ncap = stk_cap
 					while ncap < need do
+						if ncap > (MAX_ITEMS >> 1) then
+							ncap = need
+							break
+						end
 						ncap = ncap * 2
 					end
 					local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
@@ -1942,8 +1964,10 @@ function _out_model_val(out: *abi.OutBuf, actx: *const abi.AstContext, sid: u32,
 			return hsh.out_bytes(out, sptr, slen) and hsh.out_cstr(out, &s_bang[0]) and hsh.out_u64(out, val)
 		end
 	end
-	local s_sp = "|S"
-	return hsh.out_cstr(out, &s_sp[0]) and hsh.out_u64(out, sid as u64) and hsh.out_cstr(out, &s_bang[0]) and hsh.out_u64(out, val) and hsh.out_byte(out, 124)
+	// Prefix with "unown!S" (contains '!' before "!val!", which _is_simple_val_prefix forbids)
+	// so parametric / quoted sort values can NEVER collide with any 0-ary sort named S<k>!
+	local s_sp = "unown!S"
+	return hsh.out_cstr(out, &s_sp[0]) and hsh.out_u64(out, sid as u64) and hsh.out_cstr(out, &s_bang[0]) and hsh.out_u64(out, val)
 end
 
 function _fill_uf_view(sess: *const abi.SmtSession, out_mv: *abi.UfModelView)

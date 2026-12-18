@@ -100,7 +100,7 @@ L3 (Standalone CLI & portfolio)
   - Tseitin Boolean encoder + incremental `QF_BOOL` solving + full `model_check` self-verification.
 - **VAPOR Gate:** Randomized Boolean + `let`/`define-fun`/`push`/`pop`/`get-value` scripts differentially checked against Z3 (`0` disagreements).
 
-### M3 — Uninterpreted Functions & Equality (`QF_UF`) + CDCL(T) / Nelson-Oppen Bus
+### M3 — Uninterpreted Functions & Equality (`QF_UF`) + CDCL(T) / Nelson-Oppen Bus *(Complete)*
 - **Modules:** `unown/theory/bus.hydro`, `unown/theory/euf.hydro`.
 - **Features:**
   - CDCL(T) theory interface (`assert_lit`, `propagate`, `check_full`, `explain`, `push`, `pop`, `new_eq` shared-equality queue for Nelson-Oppen convex/polite theory combination).

@@ -619,6 +619,7 @@ export function destroy(euf: *abi.EufSolver)
 	seg.seg_free(a, euf.*.sig_buckets as *u8)
 	seg.seg_free(a, euf.*.sig_next as *u8)
 	seg.seg_free(a, euf.*.in_sig as *u8)
+	seg.seg_free(a, euf.*.sig_dropped as *u8)
 	seg.seg_free(a, euf.*.merges as *u8)
 	seg.seg_free(a, euf.*.diseqs as *u8)
 	seg.seg_free(a, euf.*.scopes as *u8)
@@ -695,8 +696,14 @@ export function intern_term(euf: *abi.EufSolver, root_tid: u32): u32
 					end
 					k = k + 1
 				end
-				if _sig_lookup(euf, id) == abi.ID_NONE then
+				local existing = _sig_lookup(euf, id)
+				if existing == abi.ID_NONE then
 					if not _sig_insert(euf, id) then
+						return abi.ID_NONE
+					end
+				else
+					// Merge congruent representative if intern_term is called after merges exist
+					if not _merge_core(euf, id, existing, abi.EUF_REASON_CONG, abi.LIT_NONE) then
 						return abi.ID_NONE
 					end
 				end
@@ -745,7 +752,7 @@ end
 // Congruence Closure Merge, Disequalities & Incremental Scopes
 // ============================================================================
 
-export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bool
+function _merge_core(euf: *abi.EufSolver, u: u32, v: u32, init_kind: u32, sat_lit: u32): bool
 	if euf.*.oom ~= 0 then
 		return false
 	end
@@ -776,7 +783,7 @@ export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bo
 	local q = q_ptr as *MergeWork
 	q[0].a = u
 	q[0].b = v
-	q[0].kind = abi.EUF_REASON_LIT
+	q[0].kind = init_kind
 	q[0].lit = sat_lit
 	local q_head: u32 = 0
 	local q_tail: u32 = 1
@@ -805,7 +812,17 @@ export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bo
 			mb = te
 		end
 
-		// 1. Remove every active signature table entry in use_lists[r1] BEFORE updating uf_parent[r1]
+		// 1. Ensure undo log & shared_eqs capacity BEFORE mutating sig_ht or union-find state
+		if not _grow_arr(a, &euf.*.merges, &euf.*.merges_cap, euf.*.merges_len + 1, sizeof(abi.EufMergeRec)) then
+			euf.*.oom = 1
+			return false
+		end
+		if not _grow_arr(a, &euf.*.shared_eqs, &euf.*.shared_eqs_cap, euf.*.shared_eqs_len + 1, sizeof(abi.SharedEq)) then
+			euf.*.oom = 1
+			return false
+		end
+
+		// 2. Remove every active signature table entry in use_lists[r1] BEFORE updating uf_parent[r1]
 		local uls = euf.*.use_lists as *abi.EufUseList
 		local u1_len = uls[r1].len
 		local ch_len: u32 = 0
@@ -837,16 +854,6 @@ export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bo
 				end
 				i = i + 1
 			end
-		end
-
-		// 2. Ensure undo log & shared_eqs capacity BEFORE mutating state
-		if not _grow_arr(a, &euf.*.merges, &euf.*.merges_cap, euf.*.merges_len + 1, sizeof(abi.EufMergeRec)) then
-			euf.*.oom = 1
-			return false
-		end
-		if not _grow_arr(a, &euf.*.shared_eqs, &euf.*.shared_eqs_cap, euf.*.shared_eqs_len + 1, sizeof(abi.SharedEq)) then
-			euf.*.oom = 1
-			return false
 		end
 
 		// 3. Union-find merge & append use_lists[r1] to use_lists[r2]
@@ -890,7 +897,7 @@ export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bo
 		mrec[mi].old_u2_len = old_u2_len
 		mrec[mi].edge_a = ma
 		mrec[mi].old_root = old_root
-		mrec[mi]._pad = 0
+		mrec[mi].old_dropped_len = euf.*.sig_dropped_len
 		euf.*.merges_len = mi + 1
 
 		local seqs = euf.*.shared_eqs as *abi.SharedEq
@@ -901,13 +908,21 @@ export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bo
 		seqs[si]._pad = 0
 		euf.*.shared_eqs_len = si + 1
 
-		// 6. Re-insert changed app nodes into sig_ht and enqueue congruences
+		// 6. Re-insert changed app nodes into sig_ht and record exact dropped set D_k
 		local ch = ch_ptr as *const u32
 		local ci: u32 = 0
 		while ci < ch_len do
 			local p = ch[ci]
 			local existing = _sig_lookup(euf, p)
 			if existing ~= abi.ID_NONE then
+				if not _grow_arr(a, &euf.*.sig_dropped, &euf.*.sig_dropped_cap, euf.*.sig_dropped_len + 1, 4) then
+					euf.*.oom = 1
+					return false
+				end
+				local sd = euf.*.sig_dropped as *u32
+				sd[euf.*.sig_dropped_len] = p
+				euf.*.sig_dropped_len = euf.*.sig_dropped_len + 1
+
 				if q_tail >= q_cap then
 					local ncap = q_cap * 2
 					if ncap > MAX_ITEMS then
@@ -947,6 +962,10 @@ export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bo
 	end
 
 	return true
+end
+
+export function assert_eq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bool
+	return _merge_core(euf, u, v, abi.EUF_REASON_LIT, sat_lit)
 end
 
 export function assert_diseq(euf: *abi.EufSolver, u: u32, v: u32, sat_lit: u32): bool
@@ -1023,7 +1042,7 @@ export function push(euf: *abi.EufSolver): bool
 end
 
 export function pop(euf: *abi.EufSolver): bool
-	if euf.*.scopes_len == 0 then
+	if (euf.*.oom ~= 0) or (euf.*.scopes_len == 0) then
 		return false
 	end
 	euf.*.scopes_len = euf.*.scopes_len - 1
@@ -1034,6 +1053,15 @@ export function pop(euf: *abi.EufSolver): bool
 	euf.*.conflict_u = abi.ID_NONE
 	euf.*.conflict_v = abi.ID_NONE
 	euf.*.conflict_lit = abi.LIT_NONE
+
+	local a = euf.*.alloc as *seg.SegAlloc
+	local mv_cap: u32 = 32
+	local mv_ptr = seg.seg_alloc(a, (mv_cap as usize) * 4)
+	if (mv_ptr as u64) == 0 then
+		euf.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, mv_ptr)
 
 	local mrec = euf.*.merges as *const abi.EufMergeRec
 	local uls = euf.*.use_lists as *abi.EufUseList
@@ -1050,7 +1078,8 @@ export function pop(euf: *abi.EufSolver): bool
 		local r2 = rec.r2
 		local u1_len = uls[r1].len
 
-		// 1. Remove any use_lists[r1] nodes currently in sig_ht BEFORE restoring uf_parent[r1]
+		// 1. Collect & remove EXACT set I_k = {p in use_lists[r1] | in_sig[p] == 1} BEFORE restoring uf_parent[r1]
+		local mv_len: u32 = 0
 		if u1_len > 0 then
 			local u1_arr = uls[r1].ptr as *const u32
 			local i: u32 = 0
@@ -1058,6 +1087,23 @@ export function pop(euf: *abi.EufSolver): bool
 				local p = u1_arr[i]
 				if in_s[p] ~= 0 then
 					_sig_remove(euf, p)
+					if mv_len >= mv_cap then
+						local ncap = mv_cap * 2
+						if ncap > MAX_ITEMS then
+							euf.*.oom = 1
+							return false
+						end
+						local np = seg.seg_realloc(a, mv_ptr, (ncap as usize) * 4)
+						if (np as u64) == 0 then
+							euf.*.oom = 1
+							return false
+						end
+						mv_ptr = np
+						mv_cap = ncap
+					end
+					local mv_w = mv_ptr as *u32
+					mv_w[mv_len] = p
+					mv_len = mv_len + 1
 				end
 				i = i + 1
 			end
@@ -1075,18 +1121,23 @@ export function pop(euf: *abi.EufSolver): bool
 		pp[rec.edge_a] = abi.ID_NONE
 		local _ = _proof_reroot(euf, rec.old_root)
 
-		// 4. Re-insert restored use_lists[r1] signatures
-		if u1_len > 0 then
-			local u1_arr2 = uls[r1].ptr as *const u32
-			local j: u32 = 0
-			while j < u1_len do
-				local p = u1_arr2[j]
-				if (in_s[p] == 0) and (_sig_lookup(euf, p) == abi.ID_NONE) then
-					if not _sig_insert(euf, p) then
-						return false
-					end
-				end
-				j = j + 1
+		// 4a. Re-insert exact moved set I_k (zero slot-stealing!)
+		local mv = mv_ptr as *const u32
+		local j: u32 = 0
+		while j < mv_len do
+			if not _sig_insert(euf, mv[j]) then
+				return false
+			end
+			j = j + 1
+		end
+
+		// 4b. Re-insert exact dropped set D_k -> restores S_k bit-for-bit identically!
+		local sd = euf.*.sig_dropped as *const u32
+		while euf.*.sig_dropped_len > rec.old_dropped_len do
+			euf.*.sig_dropped_len = euf.*.sig_dropped_len - 1
+			local dp = sd[euf.*.sig_dropped_len]
+			if not _sig_insert(euf, dp) then
+				return false
 			end
 		end
 	end
@@ -1186,11 +1237,12 @@ export function explain(euf: *abi.EufSolver, u: u32, v: u32, out_ptr: *u64, out_
 					local k = pkind[cur]
 					if k == abi.EUF_REASON_LIT then
 						local rl = plit[cur]
-						if rl ~= abi.LIT_NONE then
-							if not _push_lit_unique(a, out_ptr, out_len, out_cap, rl, start_off) then
-								euf.*.oom = 1
-								return false
-							end
+						if rl == abi.LIT_NONE then
+							return false
+						end
+						if not _push_lit_unique(a, out_ptr, out_len, out_cap, rl, start_off) then
+							euf.*.oom = 1
+							return false
 						end
 					elseif k == abi.EUF_REASON_CONG then
 						local t1 = e2t[psrc[cur]]
