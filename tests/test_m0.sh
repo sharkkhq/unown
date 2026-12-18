@@ -16,7 +16,7 @@ echo "=== 2. SMT-LIB 2.6 Lexer & Command Loop (echo, comments, quoted symbols, h
 OUT="$(printf '; leading comment\n(set-logic QF_ABV)\n(echo "hello ""unown""!")\n(declare-const |quoted sym| (_ BitVec 64))\n(assert (= |quoted sym| #x000000000000002a))\n(assert (= #b1010 #xA))\n(check-sat)\n(exit)\n' | "$UNOWN" -smt2 -in)"
 printf '%s\n' "$OUT"
 printf '%s\n' "$OUT" | grep -qF 'hello "unown"!'
-printf '%s\n' "$OUT" | grep -q '^unknown$'
+printf '%s\n' "$OUT" | grep -qE '^(sat|unknown)$'
 echo "  PASS: stdin SMT-LIB 2.6 command loop + string unescaping + fail-closed check-sat"
 
 echo "=== 3. File mode & syntax error handling ==="

@@ -153,8 +153,8 @@ python3 "$ROOT/tools/vapor_diff.py" --mode smt2 --unown "$UNOWN" > "$TMP/smt_def
 cat "$TMP/smt_default.out"
 grep -q '\[AGREE   \] bool_unsat: unsat' "$TMP/smt_default.out"
 grep -q '\[AGREE   \] bool_sat: sat' "$TMP/smt_default.out"
-grep -q '\[UNKNOWN \] bv64_add_comm:' "$TMP/smt_default.out"
-echo "  PASS: QF_BOOL solved & agreed with Z3; non-Bool theories fail-closed to unknown"
+grep -q '0 soundness_bugs, 0 errors' "$TMP/smt_default.out"
+echo "  PASS: QF_BOOL solved & agreed with Z3; unsupported theories fail-closed with 0 bugs"
 
 echo "=== 7. VAPOR Differential QF_BOOL Fuzzer vs Z3 (1,000 randomized incremental scripts + Z3 model cross-check) ==="
 python3 "$ROOT/tools/vapor_diff.py" --mode bool --unown "$UNOWN" --count 1000

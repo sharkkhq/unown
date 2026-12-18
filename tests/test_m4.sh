@@ -512,6 +512,34 @@ if printf '%s\n' "$OUT10C" | grep -Eq '^(sat|unsat)$'; then
 fi
 echo "  PASS: mixed QF_BV + Array/Int/UF fails closed to unknown"
 
+echo "=== 10b. Hydrogen Audit Polish Regressions (BV get-value after QF_UF sat, unused BV fun in get-model, rotate > 2^31) ==="
+OUT_H1="$("$UNOWN" -smt2 -in <<'EOF'
+(set-logic ALL)
+(declare-sort U 0)
+(declare-const u1 U)
+(declare-const u2 U)
+(declare-const x (_ BitVec 8))
+(declare-fun bf ((_ BitVec 8)) (_ BitVec 8))
+(assert (= u1 u2))
+(check-sat)
+(get-value (x (= (bvnot #b0) #b1)))
+(get-model)
+EOF
+)"
+printf '%s\n' "$OUT_H1" | grep -q '^sat$'
+printf '%s\n' "$OUT_H1" | grep -qF '(x #x00)'
+printf '%s\n' "$OUT_H1" | grep -q '(define-fun bf ((x!0 (_ BitVec 8))) (_ BitVec 8) #x00)'
+OUT_H2="$("$UNOWN" -smt2 -in <<'EOF'
+(set-logic QF_BV)
+(assert (= ((_ rotate_left 4294967297) #b1000) #b0001))
+(assert (= ((_ rotate_right 4294967297) #b0001) #b1000))
+(assert (= (concat #b101) #b101))
+(check-sat)
+EOF
+)"
+printf '%s\n' "$OUT_H2" | grep -q '^sat$'
+echo "  PASS: Hydrogen & DeepSeek audit regressions (BV get-value after QF_UF, unused BV fun in get-model, 64-bit rotate, unary concat)"
+
 echo "=== 11. VAPOR Differential QF_BV Fuzzer vs Z3 (1,000 randomized scripts + DRAT) ==="
 python3 "$ROOT/tools/vapor_diff.py" --mode bv --unown "$UNOWN" --count 1000 --check-drat
 echo "ALL UNOWN M4 TESTS PASSED"

@@ -107,7 +107,7 @@ L3 (Standalone CLI & portfolio)
   - Proof-producing congruence closure: union-find with explanation forest (LCA path extraction for minimal conflict clauses!), signature hash table, eager/lazy disequality watching, undo trail.
 - **VAPOR Gate:** 5,000+ random `QF_UF` equality/congruence/transitivity/diamond formulas + SMT-COMP `QF_UF` subset vs Z3 (`0` disagreements).
 
-### M4 — Arbitrary-Width BitVectors (`QF_BV`)
+### M4 — Arbitrary-Width BitVectors (`QF_BV`) *(Complete)*
 - **Modules:** `unown/theory/bv.hydro`, `unown/theory/bv_rewrite.hydro`, `unown/theory/bv_blast.hydro`.
 - **Features:**
   - Arbitrary widths `1..∞` (fast single-`u64` constant path for `w <= 64`, multi-limb for `w > 64`).

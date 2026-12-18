@@ -1273,11 +1273,14 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
 							end
-							if _sort_bv_width(actx, ast.sort_of(actx, vals[start])) == 0 then
+							local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+							if aw == 0 then
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_bv_apply(actx, f4, ast.sort_of(actx, vals[start]), args_ptr, n, f2)
+							local rot64: u64 = ((f3 as u64) << 32) | (f2 as u64)
+							local rot_mod: u32 = (rot64 % (aw as u64)) as u32
+							res = ast.mk_bv_apply(actx, f4, ast.sort_of(actx, vals[start]), args_ptr, n, rot_mod)
 						end
 					elseif op == OP_THEORY then
 						if n < 1 then
@@ -1332,7 +1335,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							end
 							res = ast.mk_theory_apply(actx, f0, arr_s, args_ptr, n)
 						elseif f1 == THY_CONCAT then
-							if n < 2 then
+							if n < 1 then
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
 							end
@@ -2061,7 +2064,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 						_err(p, ERR_ARITY)
 						return abi.ID_NONE
 					end
-					if (idx0 > MAX_WIDTH) or (idx1 > MAX_WIDTH) then
+					if (qidx ~= QIDX_ROT) and ((idx0 > MAX_WIDTH) or (idx1 > MAX_WIDTH)) then
 						_err(p, ERR_SYNTAX)
 						return abi.ID_NONE
 					end
@@ -2078,8 +2081,13 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					frames[idx].op = OP_INDEXED
 					frames[idx].f0 = qsym
 					frames[idx].f1 = qidx
-					frames[idx].f2 = idx0 as u32
-					frames[idx].f3 = idx1 as u32
+					if qidx == QIDX_ROT then
+						frames[idx].f2 = (idx0 & 0xffffffff) as u32
+						frames[idx].f3 = (idx0 >> 32) as u32
+					else
+						frames[idx].f2 = idx0 as u32
+						frames[idx].f3 = idx1 as u32
+					end
 					frames[idx].f4 = qbv
 					frames[idx].f5 = 0
 					frames[idx].arg_start = vals_len

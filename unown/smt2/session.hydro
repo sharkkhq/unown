@@ -2289,6 +2289,38 @@ function _out_sort(out: *abi.OutBuf, actx: *const abi.AstContext, root_sid: u32,
 	return true
 end
 
+function _out_bv_zero(out: *abi.OutBuf, bw: u32): bool
+	if bw == 0 then
+		return false
+	end
+	if (bw & 3) == 0 then
+		local s_hx = "#x"
+		if not hsh.out_cstr(out, &s_hx[0]) then
+			return false
+		end
+		local nib = bw >> 2
+		while nib > 0 do
+			nib = nib - 1
+			if not hsh.out_byte(out, 48) then
+				return false
+			end
+		end
+		return true
+	end
+	local s_bn = "#b"
+	if not hsh.out_cstr(out, &s_bn[0]) then
+		return false
+	end
+	local bi = bw
+	while bi > 0 do
+		bi = bi - 1
+		if not hsh.out_byte(out, 48) then
+			return false
+		end
+	end
+	return true
+end
+
 function _out_model_val(out: *abi.OutBuf, actx: *const abi.AstContext, sid: u32, val: u64): bool
 	local s_true = "true"
 	local s_false = "false"
@@ -2587,7 +2619,7 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					emit_error(sess, &eo_c[0])
 					return false
 				end
-			elseif (fd.arity >= 1) and (fd.ret_sort < sorts_len) and ((fd.ret_sort == actx.*.bool_sort) or (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP)) then
+			elseif (fd.arity >= 1) and (fd.ret_sort < sorts_len) and ((fd.ret_sort == actx.*.bool_sort) or (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP) or (sorts[fd.ret_sort].kind == abi.SORT_BITVEC)) then
 				local ok_f = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_byte(out, 32) and hsh.out_byte(out, 40)
 				local p: u32 = 0
 				while ok_f and (p < fd.arity) do
@@ -2603,7 +2635,7 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					ok_f = hsh.out_byte(out, 41) and hsh.out_byte(out, 32) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32)
 				end
 				local open_ites: u32 = 0
-				if ok_f and ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (bus.*.model_apps_len > 0) then
+				if ok_f and (sorts[fd.ret_sort].kind ~= abi.SORT_BITVEC) and ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (bus.*.model_apps_len > 0) then
 					local mapps = bus.*.model_apps as *const abi.UfAppEntry
 					local margs = bus.*.model_args as *const u64
 					local ai: u32 = 0
@@ -2659,7 +2691,11 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					end
 				end
 				if ok_f then
-					ok_f = _out_model_val(out, actx, fd.ret_sort, 0)
+					if sorts[fd.ret_sort].kind == abi.SORT_BITVEC then
+						ok_f = _out_bv_zero(out, sorts[fd.ret_sort].param0)
+					else
+						ok_f = _out_model_val(out, actx, fd.ret_sort, 0)
+					end
 				end
 				while ok_f and (open_ites > 0) do
 					ok_f = hsh.out_byte(out, 41)
@@ -2734,7 +2770,7 @@ export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *a
 		return false
 	end
 	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
-	if ast.term_is_pure_bv(actx, tid) and (sess.*.non_bv_cnt == 0) then
+	if ast.term_is_pure_bv(actx, tid) then
 		local bmv: abi.BvModelView
 		_fill_bv_view(sess, &bmv)
 		if sk == abi.SORT_BOOL then

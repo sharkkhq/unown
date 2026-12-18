@@ -115,7 +115,7 @@ end
 
 function _add_clause(bv: *abi.BvState, lits: *const u32, len: u32): bool
 	local sctx = bv.*.sat as *abi.SatSolver
-	if bv.*.drat_log ~= 0 then
+	if (bv.*.drat_log ~= 0) and (bv.*.scopes_len == 0) then
 		local log = bv.*.drat_log as *abi.ClauseLog
 		if not drat.log_add_clause(log, lits, len) then
 			bv.*.oom = 1
@@ -560,7 +560,7 @@ function _vec_udiv_urem(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, 
 		return false
 	end
 	defer seg.seg_free(al, cand_ptr)
-	local diff_ptr = seg.seg_alloc(al, (w1 as usize) * 4)
+	local diff_ptr = seg.seg_alloc(al, (w as usize) * 4)
 	if (diff_ptr as u64) == 0 then
 		bv.*.oom = 1
 		return false
@@ -596,11 +596,10 @@ function _vec_udiv_urem(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, 
 			c = nc
 			k = k + 1
 		end
-		local sw, ge = _mk_fa(bv, cand[w], LIT_TRUE, c)
-		if (sw == abi.LIT_NONE) or (ge == abi.LIT_NONE) then
+		local ge = _mk_or(bv, cand[w], c)
+		if ge == abi.LIT_NONE then
 			return false
 		end
-		diff[w] = sw
 		q_out[step] = ge
 		k = 0
 		while k < w do
@@ -792,6 +791,9 @@ export function blast_const(bv: *abi.BvState, tid: u32, w: u32): bool
 	if has_term(bv, tid) then
 		return true
 	end
+	if w > (MAX_ITEMS - bv.*.bits_pool_len) then
+		return false
+	end
 	local a = bv.*.alloc as *seg.SegAlloc
 	local out_ptr = seg.seg_alloc(a, (w as usize) * 4)
 	if (out_ptr as u64) == 0 then
@@ -829,6 +831,9 @@ export function blast_lit(bv: *abi.BvState, tid: u32, w: u32): bool
 	end
 	if has_term(bv, tid) then
 		return true
+	end
+	if w > (MAX_ITEMS - bv.*.bits_pool_len) then
+		return false
 	end
 	local actx = bv.*.ast as *const abi.AstContext
 	if tid >= actx.*.terms_len then
@@ -948,6 +953,9 @@ export function blast_ite(bv: *abi.BvState, tid: u32, cond: u32, t_tid: u32, e_t
 	end
 	if has_term(bv, tid) then
 		return true
+	end
+	if w > (MAX_ITEMS - bv.*.bits_pool_len) then
+		return false
 	end
 	local tp = term_bits_ptr(bv, t_tid)
 	local ep = term_bits_ptr(bv, e_tid)
@@ -1202,7 +1210,7 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 	local nd = (actx.*.terms as *const abi.TermNode)[tid]
 	local op = nd.aux
 	local w = ast.sort_bv_width(actx, nd.sort)
-	if w == 0 then
+	if (w == 0) or (w > (MAX_ITEMS - bv.*.bits_pool_len)) then
 		return false
 	end
 	local targs = actx.*.term_args as *const u32
@@ -1224,6 +1232,9 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 			return false
 		end
 		if op == abi.BV_OP_NOT then
+			if aw ~= w then
+				return false
+			end
 			local i: u32 = 0
 			while i < w do
 				out[i] = ap[i] ^ 1
@@ -1231,6 +1242,9 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 			end
 			return _commit_bits(bv, tid, out, w)
 		elseif op == abi.BV_OP_NEG then
+			if aw ~= w then
+				return false
+			end
 			if not _vec_neg(bv, ap, w, out) then
 				return false
 			end
@@ -1247,6 +1261,9 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 			end
 			return _commit_bits(bv, tid, out, w)
 		elseif op == abi.BV_OP_ZEXT then
+			if aw > w then
+				return false
+			end
 			local i: u32 = 0
 			while i < aw do
 				out[i] = ap[i]
@@ -1258,6 +1275,9 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 			end
 			return _commit_bits(bv, tid, out, w)
 		elseif op == abi.BV_OP_SEXT then
+			if aw > w then
+				return false
+			end
 			local sign = ap[aw - 1]
 			local i: u32 = 0
 			while i < aw do
@@ -1286,6 +1306,9 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 			end
 			return _commit_bits(bv, tid, out, w)
 		elseif op == abi.BV_OP_ROTL then
+			if aw ~= w then
+				return false
+			end
 			local rot = nd.aux2 % w
 			local i: u32 = 0
 			while i < w do
@@ -1295,6 +1318,9 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 			end
 			return _commit_bits(bv, tid, out, w)
 		elseif op == abi.BV_OP_ROTR then
+			if aw ~= w then
+				return false
+			end
 			local rot = nd.aux2 % w
 			local i: u32 = 0
 			while i < w do
