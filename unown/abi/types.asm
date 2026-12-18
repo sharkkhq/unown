@@ -85,8 +85,63 @@ enum SortKind
 	REGLAN
 	DATATYPE
 	UNINTERP
+	PARAM
 end
-assert SortKind.COUNT == 10
+assert SortKind.COUNT == 11
+
+SORT_BOOL     = 0 // advise:ignore enum-opportunity
+SORT_BITVEC   = 1
+SORT_ARRAY    = 2
+SORT_INT      = 3
+SORT_REAL     = 4
+SORT_FP       = 5
+SORT_STRING   = 6
+SORT_REGLAN   = 7
+SORT_DATATYPE = 8
+SORT_UNINTERP = 9
+SORT_PARAM    = 10
+assert SORT_PARAM == SortKind.PARAM
+
+// Term DAG node kinds (M2+)
+enum ExprKind
+	TRUE
+	FALSE
+	CONST
+	PARAM
+	NOT
+	AND
+	OR
+	XOR
+	IMPLIES
+	EQ
+	DISTINCT
+	ITE
+	APPLY
+	NUMERAL
+	DECIMAL
+	BV_LIT
+	STRING_LIT
+end
+assert ExprKind.COUNT == 17
+
+EXPR_TRUE       = 0 // advise:ignore enum-opportunity
+EXPR_FALSE      = 1
+EXPR_CONST      = 2
+EXPR_PARAM      = 3
+EXPR_NOT        = 4
+EXPR_AND        = 5
+EXPR_OR         = 6
+EXPR_XOR        = 7
+EXPR_IMPLIES    = 8
+EXPR_EQ         = 9
+EXPR_DISTINCT   = 10
+EXPR_ITE        = 11
+EXPR_APPLY      = 12
+EXPR_NUMERAL    = 13
+EXPR_DECIMAL    = 14
+EXPR_BV_LIT     = 15
+EXPR_STRING_LIT = 16
+assert EXPR_STRING_LIT == ExprKind.STRING_LIT
 
 // Caller-owned bump arena header (24 bytes)
 struct Arena, layout=c
@@ -286,3 +341,186 @@ struct SatSolver, layout=c
 	_pad_end:                u32
 end
 assert SatSolver.SIZE == 464
+
+// ============================================================================
+// M2: Hash-Consed AST DAG, Model Checker & SMT-LIB 2.6 Session Wire Types
+// ============================================================================
+
+ID_NONE        = 0xffffffff
+TERM_PURE_BOOL = 1
+
+// Interned symbol span in AstContext.str_bytes (16 bytes)
+struct SymSpan, layout=c
+	off:  u64
+	len:  u32
+	hash: u32
+end
+assert SymSpan.SIZE == 16
+
+// Hash-consed Sort DAG node (32 bytes)
+struct SortNode, layout=c
+	kind:     u32
+	name:     u32
+	param0:   u32
+	param1:   u32
+	args_off: u32
+	args_len: u32
+	hash:     u64
+end
+assert SortNode.SIZE == 32
+
+// Hash-consed Term DAG node (40 bytes)
+struct TermNode, layout=c
+	kind:     u32
+	sort:     u32
+	sym:      u32
+	aux:      u32
+	args_off: u32
+	args_len: u32
+	hash:     u64
+	flags:    u32
+	_pad:     u32
+end
+assert TermNode.SIZE == 40
+
+// Dynamic grow-by-2x byte output buffer (32 bytes)
+struct OutBuf, layout=c
+	alloc: u64
+	data:  u64
+	len:   u64
+	cap:   u64
+end
+assert OutBuf.SIZE == 32
+
+// Caller-owned hash-consed Symbol / Sort / Term DAG context (168 bytes)
+struct AstContext, layout=c
+	alloc:         u64
+	str_bytes:     u64
+	str_len:       u64
+	str_cap:       u64
+	syms:          u64
+	syms_len:      u32
+	syms_cap:      u32
+	sym_ht:        u64
+	sym_ht_cap:    u32
+	_pad0:         u32
+	sorts:         u64
+	sorts_len:     u32
+	sorts_cap:     u32
+	sort_args:     u64
+	sort_args_len: u32
+	sort_args_cap: u32
+	sort_ht:       u64
+	sort_ht_cap:   u32
+	bool_sort:     u32
+	terms:         u64
+	terms_len:     u32
+	terms_cap:     u32
+	term_args:     u64
+	term_args_len: u32
+	term_args_cap: u32
+	term_ht:       u64
+	term_ht_cap:   u32
+	true_term:     u32
+	false_term:    u32
+	oom:           u32
+end
+assert AstContext.SIZE == 168
+
+// Read-only candidate model view for independent AST model_check (24 bytes)
+struct ModelView, layout=c
+	term_to_lit:  u64
+	sat_vals:     u64
+	map_len:      u32
+	num_sat_vars: u32
+end
+assert ModelView.SIZE == 24
+
+// Sort declaration or define-sort macro record (24 bytes)
+struct SortDecl, layout=c
+	sym:       u32
+	arity:     u32
+	is_alias:  u32
+	body_sort: u32
+	scope_lvl: u32
+	_pad:      u32
+end
+assert SortDecl.SIZE == 24
+
+// Function / constant declaration or define-fun record (32 bytes)
+struct FunDecl, layout=c
+	sym:        u32
+	ret_sort:   u32
+	params_off: u32
+	arity:      u32
+	is_defined: u32
+	body_term:  u32
+	const_term: u32
+	scope_lvl:  u32
+end
+assert FunDecl.SIZE == 32
+
+// Named assertion tracking for get-unsat-core (16 bytes)
+struct NamedAssert, layout=c
+	sym:     u32
+	term:    u32
+	act_lit: u32
+	encoded: u32
+end
+assert NamedAssert.SIZE == 16
+
+// Incremental push/pop scope watermark (24 bytes)
+struct ScopeFrame, layout=c
+	sort_decls_len:      u32
+	fun_decls_len:       u32
+	fun_param_sorts_len: u32
+	asserts_len:         u32
+	named_len:           u32
+	non_bool_cnt:        u32
+end
+assert ScopeFrame.SIZE == 24
+
+// Freestanding incremental SMT-LIB 2.6 session (216 bytes)
+struct SmtSession, layout=c
+	alloc:               u64
+	ast:                 u64
+	sat:                 u64
+	out:                 u64
+	logic:               u64
+	last_status:         u64
+	produce_models:      u32
+	produce_cores:       u32
+	print_success:       u32
+	has_logic:           u32
+	should_exit:         u32
+	oom:                 u32
+	sort_decls:          u64
+	sort_decls_len:      u32
+	sort_decls_cap:      u32
+	fun_decls:           u64
+	fun_decls_len:       u32
+	fun_decls_cap:       u32
+	fun_param_sorts:     u64
+	fun_param_sorts_len: u32
+	fun_param_sorts_cap: u32
+	asserts:             u64
+	asserts_len:         u32
+	asserts_cap:         u32
+	assert_encoded:      u32
+	non_bool_cnt:        u32
+	named:               u64
+	named_len:           u32
+	named_cap:           u32
+	scopes:              u64
+	scopes_len:          u32
+	scopes_cap:          u32
+	term_to_lit:         u64
+	term_to_lit_cap:     u32
+	_pad_ttl:            u32
+	last_assumps:        u64
+	last_assumps_len:    u32
+	last_assumps_cap:    u32
+	check_drat:          u32
+	_pad_end:            u32
+end
+assert SmtSession.SIZE == 216
