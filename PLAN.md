@@ -80,7 +80,7 @@ L3 (Standalone CLI & portfolio)
 - `cli/main.hydro` + `cli/unown.asm` (zero-libc native `./build/unown` supporting `--version`, `--help`, `-smt2 -in`, `(echo ...)`, `(set-logic ...)`, `(set-option ...)`, `(exit)`, fail-closed `unknown` on `(check-sat)`).
 - `tools/vapor_diff.py` (differential oracle harness vs `z3`) & `tests/test_m0.sh`.
 
-### M1 — High-Performance CDCL SAT Core + DRAT Proof Verifier
+### M1 — High-Performance CDCL SAT Core + DRAT Proof Verifier *(Complete)*
 - **Modules:** `unown/sat/cdcl.hydro`, `unown/proof/drat.hydro`.
 - **Features:**
   - Clause arena (32-bit literal indices, inline header `{len, lbd, flags}`, zero per-clause malloc).

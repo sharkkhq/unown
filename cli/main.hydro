@@ -81,7 +81,11 @@ function _read_all_stdin(): (*u8, usize)
 		end
 		local avail = cap - len
 		local got = host.read_fd(0, &ptr[len], avail)
-		if got <= 0 then
+		if got < 0 then
+			local _ = host.vm_free(ptr, cap)
+			return 0 as *u8, 0
+		end
+		if got == 0 then
 			break
 		end
 		len = len + (got as usize)
@@ -392,6 +396,10 @@ export function unown_main(argc: i64, argv: **const u8): i64
 			show_stats = true
 		elseif _cstr_eq(arg, &f_in[0], 3) or _cstr_eq(arg, &f_dash[0], 1) then
 			use_stdin = true
+		elseif arg[0] == 45 then
+			local eu = "error: unknown option\n"
+			_write_cstr(2, &eu[0])
+			return 1
 		else
 			in_file = arg
 		end

@@ -53,9 +53,37 @@ if printf 'p cnf 2 1\n1 2\n' | "$UNOWN" --dimacs -in > "$TMP/bad2.out" 2>&1; the
 	echo "FAIL: unterminated DIMACS clause should fail"
 	exit 1
 fi
-echo "  PASS: CLI DIMACS, --check-drat, --drat <file>, --stats & malformed rejection"
+if "$UNOWN" --bogus-flag > "$TMP/bad3.out" 2>&1; then
+	echo "FAIL: unknown CLI option should fail"
+	exit 1
+fi
+grep -q 'error: unknown option' "$TMP/bad3.out"
+echo "  PASS: CLI DIMACS, --check-drat, --drat <file>, --stats & malformed/flag rejection"
 
-echo "=== 3. Large >256 KiB DIMACS Formula + Hard Pigeonhole PHP(8,7) with DRAT Verification ==="
+echo "=== 3. Large >256 KiB DIMACS Formula + Compaction DRAT Regression + Hard PHP(8,7) with DRAT ==="
+python3 - <<'PY' > "$TMP/compact_drat.cnf"
+# Put original propagation chain (-1 v 2) & (-2 v 3) and 12,000 padding clauses BEFORE unit (1)
+# so they enter the clause arena (>65536 words), then unit (1) propagates 2 and 3 at level 0
+# through original arena clauses, and PHP(8,7) DB reductions trigger _compact_clauses under --check-drat!
+clauses = [[-1, 2], [-2, 3]]
+for k in range(12000):
+    clauses.append([3, 200 + (k % 50), -(200 + ((k + 1) % 50)), 250 + (k % 50)])
+clauses.append([1])
+base = 10
+pigeons, holes = 8, 7
+def v(p, h): return base + p * holes + h + 1
+for p in range(pigeons):
+    clauses.append([v(p, h) for h in range(holes)] + [-3])
+for h in range(holes):
+    for p1 in range(pigeons):
+        for p2 in range(p1 + 1, pigeons):
+            clauses.append([-v(p1, h), -v(p2, h)])
+print(f"p cnf 300 {len(clauses)}")
+for cl in clauses:
+    print(" ".join(map(str, cl)) + " 0")
+PY
+"$UNOWN" --dimacs --check-drat --stats "$TMP/compact_drat.cnf" | grep -q '^s UNSATISFIABLE$'
+echo "  PASS: Level-0 clause arena compaction (>65536 words) + original-clause unit DRAT verified!"
 python3 - <<'PY' > "$TMP/php87.cnf"
 pigeons, holes = 8, 7
 def v(p, h): return p * holes + h + 1

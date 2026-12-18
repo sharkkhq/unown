@@ -662,6 +662,7 @@ end
 
 function _propagate(s: *abi.SatSolver): u32
 	local tr = s.*.trail as *const u32
+	local vals = s.*.val as *const u8
 	local ws_arr = s.*.watches as *abi.SatWatchList
 	local cl = s.*.clauses as *u32
 
@@ -680,14 +681,38 @@ function _propagate(s: *abi.SatSolver): u32
 
 		while i < wlen do
 			local blk = wdata[i].blocker
-			local cref = wdata[i].cref
+			local raw_cref = wdata[i].cref
 			i = i + 1
 
-			if _is_true(s, blk) then
+			local bv = vals[blk >> 1]
+			if bv == ((1 + (blk & 1)) as u8) then
 				wdata[j].blocker = blk
-				wdata[j].cref = cref
+				wdata[j].cref = raw_cref
 				j = j + 1
+			elseif (raw_cref & 0x80000000) ~= 0 then
+				// Binary clause watch fast-path (binary clauses are never deleted by _reduce_db)
+				local bcref = raw_cref & 0x7fffffff
+				wdata[j].blocker = blk
+				wdata[j].cref = raw_cref
+				j = j + 1
+				if bv == 0 then
+					// Keep propagated literal at slot 0 so _analyze/_lit_redundant k=1 invariant holds
+					cl[bcref + 3] = blk
+					cl[bcref + 4] = false_lit
+					_enqueue(s, blk, bcref)
+				else
+					confl = bcref
+					s.*.qhead = s.*.trail_len
+					while i < wlen do
+						wdata[j].blocker = wdata[i].blocker
+						wdata[j].cref = wdata[i].cref
+						j = j + 1
+						i = i + 1
+					end
+					break
+				end
 			else
+				local cref = raw_cref
 				local clen = cl[cref]
 				local cmeta = cl[cref + 1]
 				if (cmeta & abi.CLAUSE_DELETED) == 0 then
@@ -697,7 +722,8 @@ function _propagate(s: *abi.SatSolver): u32
 						cl[cbase + 1] = false_lit
 					end
 					local first = cl[cbase]
-					if _is_true(s, first) then
+					local fv = vals[first >> 1]
+					if fv == ((1 + (first & 1)) as u8) then
 						wdata[j].blocker = first
 						wdata[j].cref = cref
 						j = j + 1
@@ -706,7 +732,7 @@ function _propagate(s: *abi.SatSolver): u32
 						local k: u32 = 2
 						while k < clen do
 							local lk = cl[cbase + k]
-							if not _is_false(s, lk) then
+							if vals[lk >> 1] ~= ((2 - (lk & 1)) as u8) then
 								cl[cbase + 1] = lk
 								cl[cbase + k] = false_lit
 								if not _watch_push(s, lk, first, cref) then
@@ -735,7 +761,7 @@ function _propagate(s: *abi.SatSolver): u32
 							wdata[j].blocker = first
 							wdata[j].cref = cref
 							j = j + 1
-							if _is_false(s, first) then
+							if fv == ((2 - (first & 1)) as u8) then
 								confl = cref
 								s.*.qhead = s.*.trail_len
 								while i < wlen do
@@ -827,12 +853,17 @@ end
 
 function _attach_clause(s: *abi.SatSolver, cref: u32): bool
 	local cl = s.*.clauses as *const u32
+	local clen = cl[cref]
 	local c0 = cl[cref + 3]
 	local c1 = cl[cref + 4]
-	if not _watch_push(s, c0, c1, cref) then
+	local tag = cref
+	if clen == 2 then
+		tag = cref | 0x80000000
+	end
+	if not _watch_push(s, c0, c1, tag) then
 		return false
 	end
-	if not _watch_push(s, c1, c0, cref) then
+	if not _watch_push(s, c1, c0, tag) then
 		// Roll back first watch push on OOM
 		local ws = s.*.watches as *abi.SatWatchList
 		ws[c0].len = ws[c0].len - 1
@@ -847,8 +878,8 @@ function _compact_clauses(s: *abi.SatSolver): bool
 	if s.*.decision_level ~= 0 then
 		return true
 	end
-	// Emit explicit DRAT units for any level-0 trail literals justified by a learned clause
-	// before clearing level-0 reasons, so later DRAT deletion of those clauses stays 100% RUP-sound!
+	// Emit explicit DRAT units for ALL level-0 trail literals justified by ANY clause (original or learned)
+	// before clearing level-0 reasons and deleting level-0-satisfied clauses, keeping DRAT 100% RUP-sound!
 	local tr = s.*.trail as *const u32
 	local rsn = s.*.reason as *u32
 	local cl = s.*.clauses as *u32
@@ -859,9 +890,7 @@ function _compact_clauses(s: *abi.SatSolver): bool
 		local tv = tlit >> 1
 		local rc = rsn[tv]
 		if rc ~= abi.CREF_NONE then
-			if (cl[rc + 1] & abi.CLAUSE_LEARNED) ~= 0 then
-				_drat_emit(s, false, &tlit, 1)
-			end
+			_drat_emit(s, false, &tlit, 1)
 			rsn[tv] = abi.CREF_NONE
 		end
 		ti = ti + 1

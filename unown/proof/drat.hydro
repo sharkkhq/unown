@@ -722,6 +722,8 @@ function _propagate_one(st: *VState, false_lit: u32, mark_reason: bool): u32
 		return PROP_OK
 	end
 	local arr = wl.*.data as *abi.SatWatch
+	local vals = st.*.vals as *const u8
+	local vcap = st.*.val_cap
 	local recs = st.*.recs as *ClauseRec
 	local pool = st.*.pool as *u32
 	local idx: u32 = 0
@@ -734,69 +736,87 @@ function _propagate_one(st: *VState, false_lit: u32, mark_reason: bool): u32
 			arr[keep] = entry
 			keep = keep + 1
 		else
-			local cref = entry.cref
-			local rec = recs[cref]
-			if (rec.alive == 0) or (rec.len < 2) then
-				// Drop stale/dead entry.
+			local blk = entry.blocker
+			local bvar = blk >> 1
+			if (bvar < vcap) and (vals[bvar] == (((blk & 1) + 1) as u8)) then
+				arr[keep] = entry
+				keep = keep + 1
 			else
-				local other = rec.watch_b
-				if rec.watch_a == false_lit then
-					other = rec.watch_b
-				elseif rec.watch_b == false_lit then
-					other = rec.watch_a
-				end
-				local os = _lit_state(st, other)
-				if os == 1 then
-					arr[keep] = entry
-					keep = keep + 1
+				local cref = entry.cref
+				local rec = recs[cref]
+				if (rec.alive == 0) or (rec.len < 2) then
+					// Drop stale/dead entry.
 				else
-					local cand: u32 = 0xffffffff
-					local off = rec.off
-					local j: u32 = 0
-					while j < rec.len do
-						local lit = pool[off + j]
-						if (lit ~= false_lit) and (lit ~= other) then
-							if _lit_state(st, lit) ~= 2 then
-								cand = lit
-								break
-							end
-						end
-						j = j + 1
+					local other = rec.watch_b
+					if rec.watch_a == false_lit then
+						other = rec.watch_b
+					elseif rec.watch_b == false_lit then
+						other = rec.watch_a
 					end
-					if cand ~= 0xffffffff then
-						if rec.watch_a == false_lit then
-							rec.watch_a = cand
-						else
-							rec.watch_b = cand
-						end
-						recs[cref] = rec
-						if not _watch_add(st, cand, cref, other) then
-							st.*.oom = 1
-							return PROP_OOM
-						end
-					else
+					local ovar = other >> 1
+					local ov: u8 = 0
+					if ovar < vcap then
+						ov = vals[ovar]
+					end
+					if ov == (((other & 1) + 1) as u8) then
+						entry.blocker = other
 						arr[keep] = entry
 						keep = keep + 1
-						if os == 2 then
-							if mark_reason then
-								rec.used_level0 = 1
-								recs[cref] = rec
+					else
+						local cand: u32 = 0xffffffff
+						local off = rec.off
+						local j: u32 = 0
+						while j < rec.len do
+							local lit = pool[off + j]
+							if (lit ~= false_lit) and (lit ~= other) then
+								local lvar = lit >> 1
+								local lv: u8 = 0
+								if lvar < vcap then
+									lv = vals[lvar]
+								end
+								if lv ~= ((2 - (lit & 1)) as u8) then
+									cand = lit
+									break
+								end
 							end
-							status = PROP_CONFLICT
+							j = j + 1
+						end
+						if cand ~= 0xffffffff then
+							if rec.watch_a == false_lit then
+								rec.watch_a = cand
+							else
+								rec.watch_b = cand
+							end
+							recs[cref] = rec
+							if not _watch_add(st, cand, cref, other) then
+								st.*.oom = 1
+								return PROP_OOM
+							end
 						else
-							local before_len = st.*.trail_len
-							local er = _enqueue(st, other)
-							if er == ENQ_OOM then
-								status = PROP_OOM
-							elseif er == ENQ_CONFLICT then
+							entry.blocker = other
+							arr[keep] = entry
+							keep = keep + 1
+							if ov ~= 0 then
 								if mark_reason then
 									rec.used_level0 = 1
 									recs[cref] = rec
 								end
 								status = PROP_CONFLICT
-							elseif (mark_reason) and (st.*.trail_len > before_len) then
-								rec.used_level0 = 1
-								recs[cref] = rec
+							else
+								local before_len = st.*.trail_len
+								local er = _enqueue(st, other)
+								if er == ENQ_OOM then
+									status = PROP_OOM
+								elseif er == ENQ_CONFLICT then
+									if mark_reason then
+										rec.used_level0 = 1
+										recs[cref] = rec
+									end
+									status = PROP_CONFLICT
+								elseif (mark_reason) and (st.*.trail_len > before_len) then
+									rec.used_level0 = 1
+									recs[cref] = rec
+								end
 							end
 						end
 					end
