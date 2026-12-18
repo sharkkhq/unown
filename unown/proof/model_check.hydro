@@ -1,0 +1,467 @@
+// unown/proof/model_check.hydro — Layer 1: Independent Direct AST Model Evaluator
+// Zero OS syscalls, zero global mutable state, 0 bytes emitted on import.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+
+const MAX_FRAMES: u32 = 0x0fffffff
+const MEMO_VISITING: u8 = 3
+
+// Explicit iterative DFS work entry (32 bytes, no recursion)
+struct EvalEntry
+	tid:      u32
+	mode:     u32
+	kind:     u32
+	args_off: u32
+	args_len: u32
+	next:     u32
+	acc:      u32
+	first:    u32
+end
+
+// Shared evaluator state (80 bytes, caller-owned, no globals)
+struct EvalState
+	ast:           u64
+	model:         u64
+	alloc:         u64
+	memo:          u64
+	terms:         u64
+	term_args:     u64
+	work:          u64
+	work_len:      u32
+	work_cap:      u32
+	terms_len:     u32
+	term_args_len: u32
+	bool_sort:     u32
+	_pad:          u32
+end
+
+region text
+
+function _state_init(st: *EvalState, ast: *const abi.AstContext, model: *const abi.ModelView, alloc: *seg.SegAlloc)
+	local _ = smem.zero(st as *u8, sizeof(EvalState) as usize)
+	st.*.ast = ast as u64
+	st.*.model = model as u64
+	st.*.alloc = alloc as u64
+	st.*.terms = ast.*.terms
+	st.*.term_args = ast.*.term_args
+	st.*.terms_len = ast.*.terms_len
+	st.*.term_args_len = ast.*.term_args_len
+	st.*.bool_sort = ast.*.bool_sort
+end
+
+function _state_destroy(st: *EvalState)
+	local alloc = st.*.alloc as *seg.SegAlloc
+	if (alloc as u64) == 0 then
+		return
+	end
+	if st.*.memo ~= 0 then
+		seg.seg_free(alloc, st.*.memo as *u8)
+		st.*.memo = 0
+	end
+	if st.*.work ~= 0 then
+		seg.seg_free(alloc, st.*.work as *u8)
+		st.*.work = 0
+	end
+	st.*.work_len = 0
+	st.*.work_cap = 0
+end
+
+function _ensure_memo(st: *EvalState): bool
+	if st.*.memo ~= 0 then
+		return true
+	end
+	if st.*.terms_len == 0 then
+		return false
+	end
+	local bytes = (st.*.terms_len as u64)
+	local ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes as usize)
+	if (ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.zero(ptr, bytes as usize)
+	st.*.memo = ptr as u64
+	return true
+end
+
+function _reserve_work(st: *EvalState, need: u32): bool
+	if need <= st.*.work_cap then
+		return true
+	end
+	if need > MAX_FRAMES then
+		return false
+	end
+	local cap: u64 = st.*.work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+	end
+	if cap > (MAX_FRAMES as u64) then
+		cap = need as u64
+	end
+	local bytes = cap * (sizeof(EvalEntry) as u64)
+	local new_ptr = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.work as *u8, bytes as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	st.*.work = new_ptr as u64
+	st.*.work_cap = cap as u32
+	return true
+end
+
+function _push_entry(st: *EvalState, tid: u32): bool
+	local need = st.*.work_len + 1
+	if not _reserve_work(st, need) then
+		return false
+	end
+	local entries = st.*.work as *EvalEntry
+	local idx = st.*.work_len as usize
+	entries[idx].tid = tid
+	entries[idx].mode = 0
+	entries[idx].kind = 0
+	entries[idx].args_off = 0
+	entries[idx].args_len = 0
+	entries[idx].next = 0
+	entries[idx].acc = 0
+	entries[idx].first = 0
+	st.*.work_len = need
+	return true
+end
+
+function _eval_const(st: *EvalState, tid: u32): (u32, bool)
+	local model = st.*.model as *const abi.ModelView
+	if tid >= model.*.map_len then
+		return 0, true
+	end
+	local map = model.*.term_to_lit as *const u32
+	if (map as u64) == 0 then
+		return 0, false
+	end
+	local lit = map[tid]
+	if lit == abi.LIT_NONE then
+		return 0, true
+	end
+	local var = lit >> 1
+	if var >= model.*.num_sat_vars then
+		return 0, true
+	end
+	local sat_vals = model.*.sat_vals as *const u8
+	if (sat_vals as u64) == 0 then
+		return 0, false
+	end
+	if sat_vals[var] == ((1 + (lit & 1)) as u8) then
+		return 1, true
+	end
+	return 0, true
+end
+
+function _eval_with_cache(st: *EvalState, root: u32): (u8, bool)
+	if st.*.memo == 0 then
+		return abi.VAL_UNDEF, false
+	end
+	if st.*.terms == 0 then
+		return abi.VAL_UNDEF, false
+	end
+	if root >= st.*.terms_len then
+		return abi.VAL_UNDEF, false
+	end
+	st.*.work_len = 0
+	if not _push_entry(st, root) then
+		return abi.VAL_UNDEF, false
+	end
+	local have_result = false
+	local delivered: u32 = 0
+	while st.*.work_len > 0 do
+		local top_idx = st.*.work_len - 1
+		local entries = st.*.work as *EvalEntry
+		if entries[top_idx].mode == 0 then
+			local tid = entries[top_idx].tid
+			local memo = st.*.memo as *u8
+			local cached = memo[tid]
+			if cached == abi.VAL_TRUE then
+				st.*.work_len = top_idx
+				delivered = 1
+				have_result = true
+				continue
+			elseif cached == abi.VAL_FALSE then
+				st.*.work_len = top_idx
+				delivered = 0
+				have_result = true
+				continue
+			elseif cached == MEMO_VISITING then
+				st.*.work_len = 0
+				return abi.VAL_UNDEF, false
+			end
+			local nodes = st.*.terms as *const abi.TermNode
+			local node = nodes[tid]
+			local kind = node.kind
+			if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) then
+				local lever: u32 = 0
+				if kind == abi.EXPR_TRUE then
+					lever = 1
+				end
+				if lever ~= 0 then
+					memo[tid] = abi.VAL_TRUE
+				else
+					memo[tid] = abi.VAL_FALSE
+				end
+				st.*.work_len = top_idx
+				delivered = lever
+				have_result = true
+				continue
+			elseif kind == abi.EXPR_CONST then
+				if node.sort ~= st.*.bool_sort then
+					st.*.work_len = 0
+					return abi.VAL_UNDEF, false
+				end
+				local cval, cok = _eval_const(st, tid)
+				if not cok then
+					st.*.work_len = 0
+					return abi.VAL_UNDEF, false
+				end
+				if cval ~= 0 then
+					memo[tid] = abi.VAL_TRUE
+				else
+					memo[tid] = abi.VAL_FALSE
+				end
+				st.*.work_len = top_idx
+				delivered = cval
+				have_result = true
+				continue
+			end
+			// Compound node: validate arity, sort and child bounds.
+			local args_len = node.args_len
+			local args_off = node.args_off
+			local arity_ok = true
+			if kind == abi.EXPR_NOT then
+				if args_len ~= 1 then
+					arity_ok = false
+				end
+			elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+				if args_len < 1 then
+					arity_ok = false
+				end
+			elseif (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+				if args_len < 2 then
+					arity_ok = false
+				end
+			elseif kind == abi.EXPR_ITE then
+				if (args_len ~= 3) or (node.sort ~= st.*.bool_sort) then
+					arity_ok = false
+				end
+			else
+				arity_ok = false
+			end
+			if not arity_ok then
+				st.*.work_len = 0
+				return abi.VAL_UNDEF, false
+			end
+			if ((args_off as u64) + (args_len as u64)) > (st.*.term_args_len as u64) then
+				st.*.work_len = 0
+				return abi.VAL_UNDEF, false
+			end
+			if st.*.term_args == 0 then
+				st.*.work_len = 0
+				return abi.VAL_UNDEF, false
+			end
+			local argp = st.*.term_args as *const u32
+			local need_sort_check = (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) or (kind == abi.EXPR_ITE)
+			local j: u32 = 0
+			while j < args_len do
+				local cid = argp[args_off + j]
+				if cid >= st.*.terms_len then
+					st.*.work_len = 0
+					return abi.VAL_UNDEF, false
+				end
+				if need_sort_check then
+					if nodes[cid].sort ~= st.*.bool_sort then
+						st.*.work_len = 0
+						return abi.VAL_UNDEF, false
+					end
+				end
+				j = j + 1
+			end
+			memo[tid] = MEMO_VISITING
+			entries[top_idx].kind = kind
+			entries[top_idx].args_off = args_off
+			entries[top_idx].args_len = args_len
+			entries[top_idx].mode = 1
+			entries[top_idx].next = 1
+			entries[top_idx].acc = 0
+			entries[top_idx].first = 0
+			if kind == abi.EXPR_AND then
+				entries[top_idx].acc = 1
+			end
+			local first_child = argp[args_off]
+			if not _push_entry(st, first_child) then
+				st.*.work_len = 0
+				return abi.VAL_UNDEF, false
+			end
+			continue
+		end
+		// Waiting for child results (entries[top_idx].mode == 1).
+		if not have_result then
+			st.*.work_len = 0
+			return abi.VAL_UNDEF, false
+		end
+		have_result = false
+		local val = delivered
+		local kind = entries[top_idx].kind
+		local args_len = entries[top_idx].args_len
+		local child_idx = entries[top_idx].next - 1
+		if kind == abi.EXPR_NOT then
+			entries[top_idx].acc = val
+		elseif kind == abi.EXPR_AND then
+			if val == 0 then
+				entries[top_idx].acc = 0
+			end
+		elseif kind == abi.EXPR_OR then
+			if val ~= 0 then
+				entries[top_idx].acc = 1
+			end
+		elseif kind == abi.EXPR_XOR then
+			if val ~= 0 then
+				entries[top_idx].acc = entries[top_idx].acc ^ 1
+			end
+		elseif kind == abi.EXPR_IMPLIES then
+			if child_idx < (args_len - 1) then
+				if val == 0 then
+					entries[top_idx].acc = 1
+				end
+			else
+				if val ~= 0 then
+					entries[top_idx].acc = 1
+				end
+			end
+		elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+			if child_idx == 0 then
+				entries[top_idx].first = val
+			elseif val ~= entries[top_idx].first then
+				entries[top_idx].acc = 1
+			end
+		elseif kind == abi.EXPR_ITE then
+			if child_idx == 0 then
+				entries[top_idx].first = val
+			elseif child_idx == 1 then
+				entries[top_idx].acc = val
+			else
+				if entries[top_idx].first == 0 then
+					entries[top_idx].acc = val
+				end
+			end
+		end
+		if entries[top_idx].next < args_len then
+			local next_idx = entries[top_idx].next
+			entries[top_idx].next = next_idx + 1
+			local argp = st.*.term_args as *const u32
+			local child = argp[entries[top_idx].args_off + next_idx]
+			if not _push_entry(st, child) then
+				st.*.work_len = 0
+				return abi.VAL_UNDEF, false
+			end
+		else
+			local acc = entries[top_idx].acc
+			local res: u32 = 0
+			if kind == abi.EXPR_NOT then
+				if acc == 0 then
+					res = 1
+				end
+			elseif kind == abi.EXPR_EQ then
+				if acc == 0 then
+					res = 1
+				end
+			elseif kind == abi.EXPR_DISTINCT then
+				if (args_len == 2) and (acc ~= 0) then
+					res = 1
+				end
+			else
+				if acc ~= 0 then
+					res = 1
+				end
+			end
+			local tid = entries[top_idx].tid
+			local memo = st.*.memo as *u8
+			if res ~= 0 then
+				memo[tid] = abi.VAL_TRUE
+			else
+				memo[tid] = abi.VAL_FALSE
+			end
+			st.*.work_len = top_idx
+			delivered = res
+			have_result = true
+		end
+	end
+	if not have_result then
+		return abi.VAL_UNDEF, false
+	end
+	if delivered ~= 0 then
+		return abi.VAL_TRUE, true
+	end
+	return abi.VAL_FALSE, true
+end
+
+export function eval_bool(ast: *const abi.AstContext, model: *const abi.ModelView, root: u32, alloc: *seg.SegAlloc): (u8, bool)
+	if ((ast as u64) == 0) or ((model as u64) == 0) or ((alloc as u64) == 0) then
+		return abi.VAL_UNDEF, false
+	end
+	if root >= ast.*.terms_len then
+		return abi.VAL_UNDEF, false
+	end
+	local st: EvalState
+	_state_init(&st, ast, model, alloc)
+	if not _ensure_memo(&st) then
+		_state_destroy(&st)
+		return abi.VAL_UNDEF, false
+	end
+	local val, ok = _eval_with_cache(&st, root)
+	_state_destroy(&st)
+	if not ok then
+		return abi.VAL_UNDEF, false
+	end
+	return val, true
+end
+
+export function verify_assertions(ast: *const abi.AstContext, model: *const abi.ModelView, asserts: *const u32, num_asserts: u32, alloc: *seg.SegAlloc): bool
+	if ((ast as u64) == 0) or ((model as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	if num_asserts == 0 then
+		return true
+	end
+	if (asserts as u64) == 0 then
+		return false
+	end
+	if ast.*.terms_len == 0 then
+		return false
+	end
+	local st: EvalState
+	_state_init(&st, ast, model, alloc)
+	if not _ensure_memo(&st) then
+		_state_destroy(&st)
+		return false
+	end
+	local result = true
+	local i: u32 = 0
+	while i < num_asserts do
+		local root = asserts[i]
+		if root >= ast.*.terms_len then
+			result = false
+			break
+		end
+		local val, ok = _eval_with_cache(&st, root)
+		if (not ok) or (val ~= abi.VAL_TRUE) then
+			result = false
+			break
+		end
+		i = i + 1
+	end
+	_state_destroy(&st)
+	return result
+end
+
+end

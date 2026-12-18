@@ -1,0 +1,200 @@
+// unown/core/hash.hydro — Layer 1: Freestanding 64-bit Hashing & Dynamic OutBuf
+// Zero OS syscalls, zero global mutable state, zero artificial caps, 0 bytes emitted on import.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "std/fmt.asm" as sfmt
+
+region text
+
+// ============================================================================
+// 64-bit SplitMix64 & FNV-1a Hashing Primitives
+// ============================================================================
+
+export function mix_u64(x_in: u64): u64
+	local x = x_in + 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+end
+
+export function combine(h: u64, v: u64): u64
+	return mix_u64(h ^ mix_u64(v))
+end
+
+export function bytes(ptr: *const u8, len: usize): u64
+	local h: u64 = 0xcbf29ce484222325
+	local i: usize = 0
+	while i < len do
+		h = (h ^ (ptr[i] as u64)) * 0x100000001b3
+		i = i + 1
+	end
+	return mix_u64(h ^ (len as u64))
+end
+
+export function u32_slice(ptr: *const u32, len: u32, seed: u64): u64
+	local h = seed
+	local i: u32 = 0
+	while i < len do
+		h = (h ^ (ptr[i] as u64)) * 0x100000001b3
+		i = i + 1
+	end
+	return mix_u64(h ^ (len as u64))
+end
+
+// ============================================================================
+// Freestanding Grow-by-2x Output Buffer (OutBuf)
+// ============================================================================
+
+export function out_init(o: *abi.OutBuf, alloc: *seg.SegAlloc)
+	o.*.alloc = alloc as u64
+	o.*.data = 0
+	o.*.len = 0
+	o.*.cap = 0
+end
+
+export function out_free(o: *abi.OutBuf)
+	if (o as u64) == 0 then
+		return
+	end
+	if (o.*.data ~= 0) and (o.*.alloc ~= 0) then
+		seg.seg_free(o.*.alloc as *seg.SegAlloc, o.*.data as *u8)
+	end
+	o.*.data = 0
+	o.*.len = 0
+	o.*.cap = 0
+end
+
+export function out_clear(o: *abi.OutBuf)
+	o.*.len = 0
+end
+
+function _out_reserve(o: *abi.OutBuf, extra: u64): bool
+	local max_u64: u64 = 0x7fffffffffffffff
+	if extra > (max_u64 - o.*.len) then
+		return false
+	end
+	local need = o.*.len + extra
+	if need <= o.*.cap then
+		return true
+	end
+	local ncap = o.*.cap
+	if ncap < 256 then
+		ncap = 256
+	end
+	while ncap < need do
+		if ncap > (max_u64 >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local a = o.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return false
+	end
+	local nptr = seg.seg_realloc(a, o.*.data as *u8, ncap as usize)
+	if (nptr as u64) == 0 then
+		return false
+	end
+	o.*.data = nptr as u64
+	o.*.cap = ncap
+	return true
+end
+
+export function out_byte(o: *abi.OutBuf, b: u8): bool
+	if not _out_reserve(o, 1) then
+		return false
+	end
+	local dst = o.*.data as *u8
+	dst[o.*.len as usize] = b
+	o.*.len = o.*.len + 1
+	return true
+end
+
+export function out_bytes(o: *abi.OutBuf, src: *const u8, len: usize): bool
+	if len == 0 then
+		return true
+	end
+	if not _out_reserve(o, len as u64) then
+		return false
+	end
+	local dst = o.*.data as *u8
+	local _ = smem.copy(&dst[o.*.len as usize], src, len)
+	o.*.len = o.*.len + (len as u64)
+	return true
+end
+
+export function out_cstr(o: *abi.OutBuf, src: *const u8): bool
+	local n: usize = 0
+	while src[n] ~= 0 do
+		n = n + 1
+	end
+	return out_bytes(o, src, n)
+end
+
+export function out_u64(o: *abi.OutBuf, val: u64): bool
+	local num: [24]u8
+	local n, ok = sfmt.u64_dec(&num[0], 24, val)
+	if not ok then
+		return false
+	end
+	return out_bytes(o, &num[0], n)
+end
+
+function _is_simple_sym_byte(ch: u8): bool
+	if (ch >= 65) and (ch <= 90) then
+		return true
+	end
+	if (ch >= 97) and (ch <= 122) then
+		return true
+	end
+	if (ch >= 48) and (ch <= 57) then
+		return true
+	end
+	if (ch == 126) or (ch == 33) or (ch == 64) or (ch == 36) then
+		return true
+	end
+	if (ch == 37) or (ch == 94) or (ch == 38) or (ch == 42) then
+		return true
+	end
+	if (ch == 95) or (ch == 45) or (ch == 43) or (ch == 61) then
+		return true
+	end
+	if (ch == 60) or (ch == 62) or (ch == 46) or (ch == 63) or (ch == 47) then
+		return true
+	end
+	return false
+end
+
+export function out_smt_sym(o: *abi.OutBuf, src: *const u8, len: usize): bool
+	local need_quote = (len == 0)
+	if not need_quote then
+		local first = src[0]
+		if (first >= 48) and (first <= 57) then
+			need_quote = true
+		end
+		local i: usize = 0
+		while (i < len) and (not need_quote) do
+			if not _is_simple_sym_byte(src[i]) then
+				need_quote = true
+			end
+			i = i + 1
+		end
+	end
+	if not need_quote then
+		return out_bytes(o, src, len)
+	end
+	if not out_byte(o, 124) then
+		return false
+	end
+	if not out_bytes(o, src, len) then
+		return false
+	end
+	return out_byte(o, 124)
+end
+
+end
