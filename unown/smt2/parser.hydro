@@ -1188,7 +1188,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							_err(p, ERR_ARITY)
 							return abi.ID_NONE
 						end
-						res = ast.mk_apply(actx, f0, f1, args_ptr, n)
+						res = ast.mk_theory_apply(actx, f0, f1, args_ptr, n)
 					elseif op == OP_INDEXED then
 						if f1 == QIDX_EXTRACT then
 							if n ~= 1 then
@@ -1213,7 +1213,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
 						elseif (f1 == QIDX_ZEXT) or (f1 == QIDX_SEXT) then
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -1233,7 +1233,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
 						elseif f1 == QIDX_REPEAT then
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -1257,7 +1257,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
 						else
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -1267,7 +1267,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, ast.sort_of(actx, vals[start]), args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, ast.sort_of(actx, vals[start]), args_ptr, n)
 						end
 					elseif op == OP_THEORY then
 						if n < 1 then
@@ -1285,7 +1285,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, bs, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, bs, args_ptr, n)
 						elseif f1 == THY_ARITH_PRED then
 							if n < 2 then
 								_err(p, ERR_ARITY)
@@ -1297,7 +1297,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, bs, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, bs, args_ptr, n)
 						elseif f1 == THY_SELECT then
 							if n ~= 2 then
 								_err(p, ERR_ARITY)
@@ -1308,7 +1308,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, vs, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, vs, args_ptr, n)
 						elseif f1 == THY_STORE then
 							if n ~= 3 then
 								_err(p, ERR_ARITY)
@@ -1320,7 +1320,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, arr_s, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, arr_s, args_ptr, n)
 						elseif f1 == THY_CONCAT then
 							if n ~= 2 then
 								_err(p, ERR_ARITY)
@@ -1341,7 +1341,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
 						elseif f1 == THY_BVCOMP then
 							if n ~= 2 then
 								_err(p, ERR_ARITY)
@@ -1357,7 +1357,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							if bvs == abi.ID_NONE then
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, bvs, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, bvs, args_ptr, n)
 						elseif f1 == THY_BV_UNARY then
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -1368,7 +1368,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, s0, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
 						elseif f1 == THY_BV_BIN then
 							if n < 2 then
 								_err(p, ERR_ARITY)
@@ -1379,7 +1379,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, s0, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
 						elseif f1 == THY_ARITH_OP then
 							local s0 = ast.sort_of(actx, vals[start])
 							local k0 = _sort_kind_of(actx, s0)
@@ -1387,7 +1387,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, s0, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
 						elseif f1 == THY_INT_OP then
 							if n ~= 2 then
 								_err(p, ERR_ARITY)
@@ -1398,7 +1398,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, s0, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
 						elseif f1 == THY_REAL_DIV then
 							if n < 2 then
 								_err(p, ERR_ARITY)
@@ -1409,7 +1409,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_apply(actx, f0, s0, args_ptr, n)
+							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
 						else
 							_err(p, ERR_INTERNAL)
 							return abi.ID_NONE
@@ -1738,7 +1738,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					if not _expect_rparen(p) then
 						return abi.ID_NONE
 					end
-					local qtid = ast.mk_apply(actx, qsym, as_sort, 0 as *const u32, 0)
+					local qtid = ast.mk_theory_apply(actx, qsym, as_sort, 0 as *const u32, 0)
 					if qtid == abi.ID_NONE then
 						_err(p, ERR_INTERNAL)
 						return abi.ID_NONE

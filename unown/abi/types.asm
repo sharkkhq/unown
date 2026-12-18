@@ -348,6 +348,7 @@ assert SatSolver.SIZE == 464
 
 ID_NONE        = 0xffffffff
 TERM_PURE_BOOL = 1
+TERM_PURE_UF   = 2
 
 // Interned symbol span in AstContext.str_bytes (16 bytes)
 struct SymSpan, layout=c
@@ -478,11 +479,11 @@ struct ScopeFrame, layout=c
 	named_len:           u32
 	non_bool_cnt:        u32
 	encoded_trail_len:   u32
-	_pad:                u32
+	non_uf_cnt:          u32
 end
 assert ScopeFrame.SIZE == 32
 
-// Freestanding incremental SMT-LIB 2.6 session (248 bytes)
+// Freestanding incremental SMT-LIB 2.6 session (264 bytes)
 struct SmtSession, layout=c
 	alloc:               u64
 	ast:                 u64
@@ -509,7 +510,7 @@ struct SmtSession, layout=c
 	asserts_len:         u32
 	asserts_cap:         u32
 	non_bool_cnt:        u32
-	_pad_nb:             u32
+	non_uf_cnt:          u32
 	named:               u64
 	named_len:           u32
 	named_cap:           u32
@@ -529,5 +530,160 @@ struct SmtSession, layout=c
 	_pad_end:            u32
 	drat_log:            u64
 	drat_proof:          u64
+	bus:                 u64
+	_pad_bus:            u64
 end
-assert SmtSession.SIZE == 248
+assert SmtSession.SIZE == 264
+
+// ============================================================================
+// M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
+// ============================================================================
+
+EUF_REASON_NONE = 0 // advise:ignore enum-opportunity
+EUF_REASON_LIT  = 1
+EUF_REASON_CONG = 2
+
+ATOM_EQ      = 1 // advise:ignore enum-opportunity
+ATOM_BOOL_UF = 2
+
+// Watched disequality record in EUF (16 bytes)
+struct EufDiseq, layout=c
+	u:       u32
+	v:       u32
+	sat_lit: u32
+	_pad:    u32
+end
+assert EufDiseq.SIZE == 16
+
+// Undo record for a single EUF union-find + proof-forest merge (24 bytes)
+struct EufMergeRec, layout=c
+	r1:         u32
+	r2:         u32
+	old_u2_len: u32
+	edge_a:     u32
+	old_root:   u32
+	_pad:       u32
+end
+assert EufMergeRec.SIZE == 24
+
+// EUF incremental push/pop scope watermark (16 bytes)
+struct EufScope, layout=c
+	merge_len:  u32
+	diseq_len:  u32
+	shared_len: u32
+	_pad:       u32
+end
+assert EufScope.SIZE == 16
+
+// Nelson-Oppen shared equality queue entry (16 bytes)
+struct SharedEq, layout=c
+	u:    u32
+	v:    u32
+	lit:  u32
+	_pad: u32
+end
+assert SharedEq.SIZE == 16
+
+// Proof-producing EUF congruence closure state (248 bytes, zero global state)
+struct EufSolver, layout=c
+	alloc:           u64
+	ast:             u64
+	num_nodes:       u32
+	node_cap:        u32
+	term_to_euf:     u64
+	term_to_euf_cap: u32
+	true_node:       u32
+	euf_to_term:     u64
+	false_node:      u32
+	oom:             u32
+	uf_parent:       u64
+	uf_size:         u64
+	uf_next:         u64
+	use_lists:       u64
+	proof_parent:    u64
+	proof_src:       u64
+	proof_dst:       u64
+	proof_kind:      u64
+	proof_lit:       u64
+	sig_ht:          u64
+	sig_ht_cap:      u32
+	sig_ht_live:     u32
+	sig_ht_fill:     u32
+	_pad_sig:        u32
+	merges:          u64
+	merges_len:      u32
+	merges_cap:      u32
+	diseqs:          u64
+	diseqs_len:      u32
+	diseqs_cap:      u32
+	scopes:          u64
+	scopes_len:      u32
+	scopes_cap:      u32
+	shared_eqs:      u64
+	shared_eqs_len:  u32
+	shared_eqs_cap:  u32
+	visit_stamp:     u64
+	visit_mark:      u32
+	conflict_flag:   u32
+	conflict_u:      u32
+	conflict_v:      u32
+	conflict_lit:    u32
+	_pad_end:        u32
+end
+assert EufSolver.SIZE == 248
+
+// CDCL(T) theory atom linking a SAT literal to EUF/theory semantics (24 bytes)
+struct TheoryAtom, layout=c
+	kind:      u32
+	sat_lit:   u32
+	term_id:   u32
+	u_node:    u32
+	v_node:    u32
+	scope_lvl: u32
+end
+assert TheoryAtom.SIZE == 24
+
+// CDCL(T) & Nelson-Oppen theory combination bus (96 bytes)
+struct TheoryBus, layout=c
+	alloc:           u64
+	ast:             u64
+	euf:             u64
+	atoms:           u64
+	atoms_len:       u32
+	atoms_cap:       u32
+	atom_scopes:     u64
+	atom_scopes_len: u32
+	atom_scopes_cap: u32
+	lemma:           u64
+	lemma_len:       u32
+	lemma_cap:       u32
+	theory_lemmas:   u64
+	theory_checks:   u64
+	model_valid:     u32
+	oom:             u32
+end
+assert TheoryBus.SIZE == 96
+
+// Concrete function-table entry for independent QF_UF model verification (24 bytes)
+struct UfAppEntry, layout=c
+	sym:         u32
+	ret_is_bool: u32
+	args_off:    u32
+	args_len:    u32
+	val:         u64
+end
+assert UfAppEntry.SIZE == 24
+
+// Read-only candidate QF_UF model view for independent AST model_check (56 bytes)
+struct UfModelView, layout=c
+	term_to_lit:  u64
+	sat_vals:     u64
+	term_to_val:  u64
+	apps:         u64
+	app_args:     u64
+	map_len:      u32
+	num_sat_vars: u32
+	apps_len:     u32
+	app_args_len: u32
+end
+assert UfModelView.SIZE == 56

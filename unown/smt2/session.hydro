@@ -1027,7 +1027,7 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 		arr[idx].named_len = sess.*.named_len
 		arr[idx].non_bool_cnt = sess.*.non_bool_cnt
 		arr[idx].encoded_trail_len = sess.*.encoded_trail_len
-		arr[idx]._pad = 0
+		arr[idx].non_uf_cnt = sess.*.non_uf_cnt
 		sess.*.scopes_len = idx + 1
 		i = i + 1
 	end
