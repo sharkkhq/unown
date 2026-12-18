@@ -1,0 +1,740 @@
+// unown/theory/bus.hydro — Layer 1: CDCL(T) & Nelson-Oppen Theory Combination Bus
+// Features:
+//   - Canonical theory atom registry with O(1) LIFO-popping chained hash table
+//   - Scoped term-lowering undo trail (`mark_lowered` / `scope_push` / `scope_pop`)
+//   - Multi-conflict batch lemma extraction via proof-producing EUF explanations
+//   - Nelson-Oppen shared-equality entry (`new_eq`) for future multi-theory combination
+//   - Concrete QF_UF model materialization (`build_model` -> `UfModelView`)
+// Zero OS syscalls, zero global mutable state, zero artificial limits or caps.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/theory/euf.asm" as euf
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const INIT_HT_CAP: u32 = 128
+const MAX_BATCH_CONFLICTS: u32 = 64
+const UNSET_U64: u64 = 0xffffffffffffffff
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_arr(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 32 then
+		ncap = 32
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local nptr = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (nptr as u64) == 0 then
+		return false
+	end
+	ptr_p.* = nptr as u64
+	cap_p.* = ncap
+	return true
+end
+
+function _atom_hash(kind: u32, u: u32, v: u32): u64
+	local h = hsh.mix_u64(((kind as u64) << 32) | (u as u64))
+	return hsh.combine(h, hsh.mix_u64(v as u64))
+end
+
+function _rehash_atoms(bus: *abi.TheoryBus, new_cap: u32): bool
+	if new_cap > MAX_ITEMS then
+		bus.*.oom = 1
+		return false
+	end
+	local a = bus.*.alloc as *seg.SegAlloc
+	local ht_ptr = seg.seg_alloc(a, (new_cap as usize) * 4)
+	if (ht_ptr as u64) == 0 then
+		bus.*.oom = 1
+		return false
+	end
+	local ht = ht_ptr as *u32
+	local i: u32 = 0
+	while i < new_cap do
+		ht[i] = abi.ID_NONE
+		i = i + 1
+	end
+	local mask = (new_cap - 1) as u64
+	local atoms = bus.*.atoms as *const abi.TheoryAtom
+	local anxt = bus.*.atom_next as *u32
+	// Insert in ascending index order 0..atoms_len-1 so each bucket stays in strict LIFO order!
+	i = 0
+	while i < bus.*.atoms_len do
+		local at = atoms[i]
+		local b = (_atom_hash(at.kind, at.u_node, at.v_node) & mask) as u32
+		anxt[i] = ht[b]
+		ht[b] = i
+		i = i + 1
+	end
+	if bus.*.atom_ht ~= 0 then
+		seg.seg_free(a, bus.*.atom_ht as *u8)
+	end
+	bus.*.atom_ht = ht_ptr as u64
+	bus.*.atom_ht_cap = new_cap
+	return true
+end
+
+function _lit_is_true(sat_vals: *const u8, num_sat_vars: u32, lit: u32): bool
+	local v = lit >> 1
+	if (v >= num_sat_vars) or ((sat_vals as u64) == 0) then
+		return false
+	end
+	return sat_vals[v] == ((1 + (lit & 1)) as u8)
+end
+
+// ============================================================================
+// Lifecycle & Scopes
+// ============================================================================
+
+export function init(bus: *abi.TheoryBus, alloc: *seg.SegAlloc, actx: *const abi.AstContext): bool
+	_zero(bus as *u8, sizeof(abi.TheoryBus))
+	bus.*.alloc = alloc as u64
+	bus.*.ast = actx as u64
+
+	local euf_ptr = seg.seg_alloc(alloc, sizeof(abi.EufSolver))
+	if (euf_ptr as u64) == 0 then
+		bus.*.oom = 1
+		return false
+	end
+	local ec = euf_ptr as *abi.EufSolver
+	if not euf.init(ec, alloc, actx) then
+		seg.seg_free(alloc, euf_ptr)
+		bus.*.oom = 1
+		return false
+	end
+	bus.*.euf = euf_ptr as u64
+
+	if not _rehash_atoms(bus, INIT_HT_CAP) then
+		destroy(bus)
+		return false
+	end
+	return true
+end
+
+export function destroy(bus: *abi.TheoryBus)
+	if (bus as u64) == 0 then
+		return
+	end
+	local a = bus.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	if bus.*.euf ~= 0 then
+		euf.destroy(bus.*.euf as *abi.EufSolver)
+		seg.seg_free(a, bus.*.euf as *u8)
+	end
+	seg.seg_free(a, bus.*.atoms as *u8)
+	seg.seg_free(a, bus.*.atom_next as *u8)
+	seg.seg_free(a, bus.*.atom_ht as *u8)
+	seg.seg_free(a, bus.*.atom_scopes as *u8)
+	seg.seg_free(a, bus.*.lemma as *u8)
+	seg.seg_free(a, bus.*.model_term_val as *u8)
+	seg.seg_free(a, bus.*.model_apps as *u8)
+	seg.seg_free(a, bus.*.model_args as *u8)
+	seg.seg_free(a, bus.*.model_sort_card as *u8)
+	seg.seg_free(a, bus.*.lowered_flag as *u8)
+	seg.seg_free(a, bus.*.lowered_trail as *u8)
+	seg.seg_free(a, bus.*.lowered_scopes as *u8)
+	_zero(bus as *u8, sizeof(abi.TheoryBus))
+end
+
+export function invalidate_model(bus: *abi.TheoryBus)
+	if bus.*.model_valid ~= 0 then
+		local ec = bus.*.euf as *abi.EufSolver
+		if ((ec as u64) ~= 0) and (ec.*.scopes_len > 0) then
+			local _ = euf.pop(ec)
+		end
+		bus.*.model_valid = 0
+	end
+end
+
+export function scope_push(bus: *abi.TheoryBus): bool
+	if bus.*.oom ~= 0 then
+		return false
+	end
+	invalidate_model(bus)
+	local a = bus.*.alloc as *seg.SegAlloc
+	local need = bus.*.atom_scopes_len + 1
+	if need > bus.*.atom_scopes_cap then
+		local ncap = bus.*.atom_scopes_cap
+		if ncap < 32 then
+			ncap = 32
+		end
+		while ncap < need do
+			if ncap > (MAX_ITEMS >> 1) then
+				ncap = need
+				break
+			end
+			ncap = ncap * 2
+		end
+		local np1 = seg.seg_realloc(a, bus.*.atom_scopes as *u8, (ncap as usize) * 4)
+		if (np1 as u64) == 0 then
+			bus.*.oom = 1
+			return false
+		end
+		bus.*.atom_scopes = np1 as u64
+		local np2 = seg.seg_realloc(a, bus.*.lowered_scopes as *u8, (ncap as usize) * 4)
+		if (np2 as u64) == 0 then
+			bus.*.oom = 1
+			return false
+		end
+		bus.*.lowered_scopes = np2 as u64
+		bus.*.atom_scopes_cap = ncap
+	end
+	local asc = bus.*.atom_scopes as *u32
+	local lsc = bus.*.lowered_scopes as *u32
+	local idx = bus.*.atom_scopes_len
+	asc[idx] = bus.*.atoms_len
+	lsc[idx] = bus.*.lowered_trail_len
+	bus.*.atom_scopes_len = idx + 1
+	return true
+end
+
+export function scope_pop(bus: *abi.TheoryBus): bool
+	if (bus.*.oom ~= 0) or (bus.*.atom_scopes_len == 0) then
+		return false
+	end
+	invalidate_model(bus)
+	bus.*.atom_scopes_len = bus.*.atom_scopes_len - 1
+	local old_atoms = (bus.*.atom_scopes as *const u32)[bus.*.atom_scopes_len]
+	local old_low = (bus.*.lowered_scopes as *const u32)[bus.*.atom_scopes_len]
+
+	// Unlink popped atoms in strict LIFO order from atom_ht (O(1) exact undo!)
+	local mask = (bus.*.atom_ht_cap - 1) as u64
+	local ht = bus.*.atom_ht as *u32
+	local anxt = bus.*.atom_next as *const u32
+	local atoms = bus.*.atoms as *const abi.TheoryAtom
+	while bus.*.atoms_len > old_atoms do
+		bus.*.atoms_len = bus.*.atoms_len - 1
+		local idx = bus.*.atoms_len
+		local at = atoms[idx]
+		local b = (_atom_hash(at.kind, at.u_node, at.v_node) & mask) as u32
+		if ht[b] == idx then
+			ht[b] = anxt[idx]
+		end
+	end
+
+	// Unwind lowered_flag bits so non-Bool ITEs & UF bridges re-lower cleanly after pop
+	local lf = bus.*.lowered_flag as *u8
+	local lt = bus.*.lowered_trail as *const u32
+	while bus.*.lowered_trail_len > old_low do
+		bus.*.lowered_trail_len = bus.*.lowered_trail_len - 1
+		local tid = lt[bus.*.lowered_trail_len]
+		if tid < bus.*.lowered_cap then
+			lf[tid] = 0
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Interning, Lowering Trail & Canonical Atom Registry
+// ============================================================================
+
+export function intern_term(bus: *abi.TheoryBus, tid: u32): u32
+	if bus.*.oom ~= 0 then
+		return abi.ID_NONE
+	end
+	invalidate_model(bus)
+	local ec = bus.*.euf as *abi.EufSolver
+	local nid = euf.intern_term(ec, tid)
+	if ec.*.oom ~= 0 then
+		bus.*.oom = 1
+	end
+	return nid
+end
+
+export function mark_lowered(bus: *abi.TheoryBus, tid: u32): bool
+	if bus.*.oom ~= 0 then
+		return false
+	end
+	local a = bus.*.alloc as *seg.SegAlloc
+	if tid >= bus.*.lowered_cap then
+		local old_cap = bus.*.lowered_cap
+		if not _grow_arr(a, &bus.*.lowered_flag, &bus.*.lowered_cap, tid + 1, 1) then
+			bus.*.oom = 1
+			return false
+		end
+		local lf_new = bus.*.lowered_flag as *u8
+		_zero(&lf_new[old_cap], (bus.*.lowered_cap - old_cap) as usize)
+	end
+	local lf = bus.*.lowered_flag as *u8
+	if lf[tid] ~= 0 then
+		return false
+	end
+	if not _grow_arr(a, &bus.*.lowered_trail, &bus.*.lowered_trail_cap, bus.*.lowered_trail_len + 1, 4) then
+		bus.*.oom = 1
+		return false
+	end
+	lf[tid] = 1
+	local lt = bus.*.lowered_trail as *u32
+	lt[bus.*.lowered_trail_len] = tid
+	bus.*.lowered_trail_len = bus.*.lowered_trail_len + 1
+	return true
+end
+
+function _find_atom_raw(bus: *const abi.TheoryBus, kind: u32, u: u32, v: u32): u32
+	if (bus.*.atom_ht_cap == 0) or (bus.*.atom_ht == 0) then
+		return abi.LIT_NONE
+	end
+	local mask = (bus.*.atom_ht_cap - 1) as u64
+	local b = (_atom_hash(kind, u, v) & mask) as u32
+	local ht = bus.*.atom_ht as *const u32
+	local anxt = bus.*.atom_next as *const u32
+	local atoms = bus.*.atoms as *const abi.TheoryAtom
+	local cur = ht[b]
+	while cur ~= abi.ID_NONE do
+		local at = atoms[cur]
+		if (at.kind == kind) and (at.u_node == u) and (at.v_node == v) then
+			return at.sat_lit
+		end
+		cur = anxt[cur]
+	end
+	return abi.LIT_NONE
+end
+
+export function find_eq_atom(bus: *const abi.TheoryBus, u_in: u32, v_in: u32): u32
+	local u = u_in
+	local v = v_in
+	if u > v then
+		u = v_in
+		v = u_in
+	end
+	return _find_atom_raw(bus, abi.ATOM_EQ, u, v)
+end
+
+export function find_bool_atom(bus: *const abi.TheoryBus, u: u32): u32
+	return _find_atom_raw(bus, abi.ATOM_BOOL_UF, u, abi.ID_NONE)
+end
+
+function _register_atom_raw(bus: *abi.TheoryBus, kind: u32, sat_lit: u32, term_id: u32, u: u32, v: u32): bool
+	if bus.*.oom ~= 0 then
+		return false
+	end
+	local a = bus.*.alloc as *seg.SegAlloc
+	local need = bus.*.atoms_len + 1
+	if need > bus.*.atoms_cap then
+		local ncap = bus.*.atoms_cap
+		if ncap < 32 then
+			ncap = 32
+		end
+		while ncap < need do
+			if ncap > (MAX_ITEMS >> 1) then
+				ncap = need
+				break
+			end
+			ncap = ncap * 2
+		end
+		local np1 = seg.seg_realloc(a, bus.*.atoms as *u8, (ncap as usize) * sizeof(abi.TheoryAtom))
+		if (np1 as u64) == 0 then
+			bus.*.oom = 1
+			return false
+		end
+		bus.*.atoms = np1 as u64
+		local np2 = seg.seg_realloc(a, bus.*.atom_next as *u8, (ncap as usize) * 4)
+		if (np2 as u64) == 0 then
+			bus.*.oom = 1
+			return false
+		end
+		bus.*.atom_next = np2 as u64
+		bus.*.atoms_cap = ncap
+	end
+	if (need * 4) >= (bus.*.atom_ht_cap * 3) then
+		if not _rehash_atoms(bus, bus.*.atom_ht_cap * 2) then
+			return false
+		end
+	end
+	local idx = bus.*.atoms_len
+	local atoms = bus.*.atoms as *abi.TheoryAtom
+	atoms[idx].kind = kind
+	atoms[idx].sat_lit = sat_lit
+	atoms[idx].term_id = term_id
+	atoms[idx].u_node = u
+	atoms[idx].v_node = v
+	atoms[idx].scope_lvl = bus.*.atom_scopes_len
+	bus.*.atoms_len = idx + 1
+
+	local mask = (bus.*.atom_ht_cap - 1) as u64
+	local b = (_atom_hash(kind, u, v) & mask) as u32
+	local ht = bus.*.atom_ht as *u32
+	local anxt = bus.*.atom_next as *u32
+	anxt[idx] = ht[b]
+	ht[b] = idx
+	return true
+end
+
+export function register_eq_atom(bus: *abi.TheoryBus, sat_lit: u32, term_id: u32, u_in: u32, v_in: u32): bool
+	local u = u_in
+	local v = v_in
+	if u > v then
+		u = v_in
+		v = u_in
+	end
+	if _find_atom_raw(bus, abi.ATOM_EQ, u, v) ~= abi.LIT_NONE then
+		return true
+	end
+	return _register_atom_raw(bus, abi.ATOM_EQ, sat_lit, term_id, u, v)
+end
+
+export function register_bool_atom(bus: *abi.TheoryBus, sat_lit: u32, term_id: u32, u: u32): bool
+	if _find_atom_raw(bus, abi.ATOM_BOOL_UF, u, abi.ID_NONE) ~= abi.LIT_NONE then
+		return true
+	end
+	return _register_atom_raw(bus, abi.ATOM_BOOL_UF, sat_lit, term_id, u, abi.ID_NONE)
+end
+
+// Nelson-Oppen shared equality entry point
+export function new_eq(bus: *abi.TheoryBus, u: u32, v: u32, reason_lit: u32): bool
+	local ec = bus.*.euf as *abi.EufSolver
+	local ok = euf.assert_eq(ec, u, v, reason_lit)
+	if ec.*.oom ~= 0 then
+		bus.*.oom = 1
+	end
+	return ok
+end
+
+// ============================================================================
+// CDCL(T) Full Consistency Check & Multi-Conflict Batch Lemma Extraction
+// ============================================================================
+
+function _lemma_push(bus: *abi.TheoryBus, lit: u32): bool
+	local a = bus.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &bus.*.lemma, &bus.*.lemma_cap, bus.*.lemma_len + 1, 4) then
+		bus.*.oom = 1
+		return false
+	end
+	local arr = bus.*.lemma as *u32
+	arr[bus.*.lemma_len] = lit
+	bus.*.lemma_len = bus.*.lemma_len + 1
+	return true
+end
+
+// Checks EUF consistency against the SAT model.
+// On BUS_CONFLICT, `bus.lemma[0..lemma_len-1]` contains packed clauses: [cl_len, l0, ..., l_{k-1}, ...].
+// On BUS_SAT, EUF remains pushed at scope 1 with `bus.model_valid = 1` for immediate model extraction.
+export function check_full(bus: *abi.TheoryBus, sat_vals: *const u8, num_sat_vars: u32): u32
+	if bus.*.oom ~= 0 then
+		return abi.BUS_ERR
+	end
+	invalidate_model(bus)
+	bus.*.lemma_len = 0
+	bus.*.theory_checks = bus.*.theory_checks + 1
+
+	local ec = bus.*.euf as *abi.EufSolver
+	if not euf.push(ec) then
+		bus.*.oom = 1
+		return abi.BUS_ERR
+	end
+
+	local atoms = bus.*.atoms as *const abi.TheoryAtom
+	local n = bus.*.atoms_len
+
+	// Pass 1: Assert all positive ATOM_EQ and all ATOM_BOOL_UF bridges
+	local i: u32 = 0
+	while i < n do
+		local at = atoms[i]
+		if at.kind == abi.ATOM_EQ then
+			if _lit_is_true(sat_vals, num_sat_vars, at.sat_lit) then
+				if not euf.assert_eq(ec, at.u_node, at.v_node, at.sat_lit) then
+					local _ = euf.pop(ec)
+					bus.*.oom = 1
+					return abi.BUS_ERR
+				end
+			end
+		elseif at.kind == abi.ATOM_BOOL_UF then
+			if _lit_is_true(sat_vals, num_sat_vars, at.sat_lit) then
+				if not euf.assert_eq(ec, at.u_node, ec.*.true_node, at.sat_lit) then
+					local _ = euf.pop(ec)
+					bus.*.oom = 1
+					return abi.BUS_ERR
+				end
+			else
+				if not euf.assert_eq(ec, at.u_node, ec.*.false_node, at.sat_lit ^ 1) then
+					local _ = euf.pop(ec)
+					bus.*.oom = 1
+					return abi.BUS_ERR
+				end
+			end
+		end
+
+		if ec.*.conflict_flag ~= 0 then
+			// true_node == false_node contradiction!
+			local len_idx = bus.*.lemma_len
+			if not _lemma_push(bus, 0) then
+				local _ = euf.pop(ec)
+				return abi.BUS_ERR
+			end
+			if not euf.explain(ec, ec.*.true_node, ec.*.false_node, &bus.*.lemma, &bus.*.lemma_len, &bus.*.lemma_cap) then
+				local _ = euf.pop(ec)
+				bus.*.oom = 1
+				return abi.BUS_ERR
+			end
+			local larr = bus.*.lemma as *u32
+			local cl_len = bus.*.lemma_len - (len_idx + 1)
+			local k: u32 = 0
+			while k < cl_len do
+				larr[len_idx + 1 + k] = larr[len_idx + 1 + k] ^ 1
+				k = k + 1
+			end
+			larr[len_idx] = cl_len
+			bus.*.theory_lemmas = bus.*.theory_lemmas + 1
+			local _ = euf.pop(ec)
+			return abi.BUS_CONFLICT
+		end
+		i = i + 1
+	end
+
+	// Pass 2: Check all negative ATOM_EQ disequalities (batching up to MAX_BATCH_CONFLICTS!)
+	local conflicts: u32 = 0
+	i = 0
+	while i < n do
+		local at = atoms[i]
+		if (at.kind == abi.ATOM_EQ) and (not _lit_is_true(sat_vals, num_sat_vars, at.sat_lit)) then
+			if euf.are_equal(ec, at.u_node, at.v_node) then
+				local len_idx = bus.*.lemma_len
+				if not _lemma_push(bus, 0) then
+					local _ = euf.pop(ec)
+					return abi.BUS_ERR
+				end
+				if not euf.explain(ec, at.u_node, at.v_node, &bus.*.lemma, &bus.*.lemma_len, &bus.*.lemma_cap) then
+					local _ = euf.pop(ec)
+					bus.*.oom = 1
+					return abi.BUS_ERR
+				end
+				// Negate every explained positive premise literal: (!l_1 v ... v !l_k v at.sat_lit)
+				local exp_len = bus.*.lemma_len - (len_idx + 1)
+				local larr = bus.*.lemma as *u32
+				local has_sat_lit = false
+				local k: u32 = 0
+				while k < exp_len do
+					local nl = larr[len_idx + 1 + k] ^ 1
+					larr[len_idx + 1 + k] = nl
+					if nl == at.sat_lit then
+						has_sat_lit = true
+					end
+					k = k + 1
+				end
+				if not has_sat_lit then
+					if not _lemma_push(bus, at.sat_lit) then
+						local _ = euf.pop(ec)
+						return abi.BUS_ERR
+					end
+				end
+				local larr2 = bus.*.lemma as *u32
+				larr2[len_idx] = bus.*.lemma_len - (len_idx + 1)
+				bus.*.theory_lemmas = bus.*.theory_lemmas + 1
+				conflicts = conflicts + 1
+				if conflicts >= MAX_BATCH_CONFLICTS then
+					break
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	if conflicts > 0 then
+		local _ = euf.pop(ec)
+		return abi.BUS_CONFLICT
+	end
+
+	bus.*.model_valid = 1
+	return abi.BUS_SAT
+end
+
+// ============================================================================
+// Concrete QF_UF Model Materialization (for model_check, get-model & get-value)
+// ============================================================================
+
+export function build_model(bus: *abi.TheoryBus, term_to_lit: *const u32, sat_vals: *const u8, num_sat_vars: u32, out_mv: *abi.UfModelView): bool
+	if (bus.*.oom ~= 0) or (bus.*.model_valid == 0) then
+		return false
+	end
+	local a = bus.*.alloc as *seg.SegAlloc
+	local actx = bus.*.ast as *const abi.AstContext
+	local ec = bus.*.euf as *const abi.EufSolver
+	local num_nodes = ec.*.num_nodes
+	local terms_len = actx.*.terms_len
+	local sorts_len = actx.*.sorts_len
+
+	if not _grow_arr(a, &bus.*.model_term_val, &bus.*.model_term_cap, terms_len, 8) then
+		bus.*.oom = 1
+		return false
+	end
+	_zero(bus.*.model_term_val as *u8, (terms_len as usize) * 8)
+
+	if not _grow_arr(a, &bus.*.model_sort_card, &bus.*.model_sort_card_c, sorts_len, 4) then
+		bus.*.oom = 1
+		return false
+	end
+	_zero(bus.*.model_sort_card as *u8, (sorts_len as usize) * 4)
+
+	local r2v_ptr = seg.seg_alloc(a, (num_nodes as usize) * 8)
+	if (r2v_ptr as u64) == 0 then
+		bus.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, r2v_ptr)
+	local r2v = r2v_ptr as *u64
+	local i: u32 = 0
+	while i < num_nodes do
+		r2v[i] = UNSET_U64
+		i = i + 1
+	end
+
+	local true_rep = euf.find(ec, ec.*.true_node)
+	local false_rep = euf.find(ec, ec.*.false_node)
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local e2t = ec.*.euf_to_term as *const u32
+	local t2e = ec.*.term_to_euf as *const u32
+	local scard = bus.*.model_sort_card as *u32
+	local tval = bus.*.model_term_val as *u64
+
+	// Assign compact element IDs (0, 1, ...) per uninterpreted sort and 0/1 for Bool
+	i = 0
+	while i < num_nodes do
+		local tid = e2t[i]
+		local sort = terms[tid].sort
+		local rep = euf.find(ec, i)
+		local val: u64 = 0
+		if sort == actx.*.bool_sort then
+			if rep == true_rep then
+				val = 1
+			else
+				val = 0
+			end
+		else
+			if r2v[rep] == UNSET_U64 then
+				local cid = scard[sort]
+				scard[sort] = cid + 1
+				r2v[rep] = cid as u64
+			end
+			val = r2v[rep]
+		end
+		tval[tid] = val
+		i = i + 1
+	end
+
+	// Build concrete function application table (UfAppEntry + flattened arg values)
+	// Skip popped/inactive EXPR_APPLY nodes whose Bool arguments (or Bool result) are un-bridged
+	// (neither merged with true_node nor false_node) so dead popped nodes never collide with live entries!
+	bus.*.model_apps_len = 0
+	bus.*.model_args_len = 0
+	i = 0
+	while i < num_nodes do
+		local tid = e2t[i]
+		local nd = terms[tid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == 0) and (nd.args_len >= 1) then
+			local live_app = true
+			if nd.sort == actx.*.bool_sort then
+				local nrep = euf.find(ec, i)
+				if (nrep ~= true_rep) and (nrep ~= false_rep) then
+					live_app = false
+				end
+			end
+			local j0: u32 = 0
+			while live_app and (j0 < nd.args_len) do
+				local ctid0 = targs[nd.args_off + j0]
+				if terms[ctid0].sort == actx.*.bool_sort then
+					local crep0 = euf.find(ec, t2e[ctid0])
+					if (crep0 ~= true_rep) and (crep0 ~= false_rep) then
+						live_app = false
+					end
+				end
+				j0 = j0 + 1
+			end
+			if live_app then
+				local args_off = bus.*.model_args_len
+				if not _grow_arr(a, &bus.*.model_args, &bus.*.model_args_cap, args_off + nd.args_len, 8) then
+					bus.*.oom = 1
+					return false
+				end
+				local margs = bus.*.model_args as *u64
+				local j: u32 = 0
+				while j < nd.args_len do
+					local ctid = targs[nd.args_off + j]
+					local cn = t2e[ctid]
+					local crep = euf.find(ec, cn)
+					local cv: u64 = 0
+					if terms[ctid].sort == actx.*.bool_sort then
+						if crep == true_rep then
+							cv = 1
+						else
+							cv = 0
+						end
+					else
+						cv = r2v[crep]
+					end
+					margs[args_off + j] = cv
+					j = j + 1
+				end
+				bus.*.model_args_len = args_off + nd.args_len
+
+				if not _grow_arr(a, &bus.*.model_apps, &bus.*.model_apps_cap, bus.*.model_apps_len + 1, sizeof(abi.UfAppEntry)) then
+					bus.*.oom = 1
+					return false
+				end
+				local mapps = bus.*.model_apps as *abi.UfAppEntry
+				local aidx = bus.*.model_apps_len
+				mapps[aidx].sym = nd.sym
+				if nd.sort == actx.*.bool_sort then
+					mapps[aidx].ret_is_bool = 1
+				else
+					mapps[aidx].ret_is_bool = 0
+				end
+				mapps[aidx].args_off = args_off
+				mapps[aidx].args_len = nd.args_len
+				mapps[aidx].val = tval[tid]
+				bus.*.model_apps_len = aidx + 1
+			end
+		end
+		i = i + 1
+	end
+
+	out_mv.*.term_to_lit = term_to_lit as u64
+	out_mv.*.sat_vals = sat_vals as u64
+	out_mv.*.term_to_val = bus.*.model_term_val
+	out_mv.*.apps = bus.*.model_apps
+	out_mv.*.app_args = bus.*.model_args
+	out_mv.*.map_len = terms_len
+	out_mv.*.num_sat_vars = num_sat_vars
+	out_mv.*.apps_len = bus.*.model_apps_len
+	out_mv.*.app_args_len = bus.*.model_args_len
+	return true
+end
+
+export function sort_cardinality(bus: *const abi.TheoryBus, sid: u32): u32
+	if (bus.*.model_valid == 0) or (sid >= bus.*.model_sort_card_c) or (bus.*.model_sort_card == 0) then
+		return 1
+	end
+	local c = (bus.*.model_sort_card as *const u32)[sid]
+	if c == 0 then
+		return 1
+	end
+	return c
+end
+
+end

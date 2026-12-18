@@ -18,6 +18,8 @@ import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/sat/cdcl.asm" as cdcl
 import "build/asm/unown/sat/dimacs.asm" as dimacs
+import "build/asm/unown/theory/euf.asm" as euf
+import "build/asm/unown/theory/bus.asm" as tbus
 import "build/asm/unown/smt2/session.asm" as smtsess
 import "build/asm/unown/smt2/parser.asm" as smtparse
 import "build/asm/cli/main.asm" as climain
@@ -49,6 +51,8 @@ emit drat.text
 emit mchk.text
 emit cdcl.text
 emit dimacs.text
+emit euf.text
+emit tbus.text
 emit smtsess.text
 emit smtsess.rodata
 emit smtparse.text

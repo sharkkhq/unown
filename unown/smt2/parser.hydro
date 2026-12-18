@@ -2934,7 +2934,7 @@ function _cmd_get_value(p: *PState): bool
 		if end_off < start_off then
 			return _fail(p, ERR_INTERNAL)
 		end
-		local ev, eok = sess.eval_model_bool(session, tid)
+		local ev, eok = sess.eval_model_value(session, tid)
 		if not eok then
 			return _fail(p, ERR_MODEL)
 		end
@@ -2959,13 +2959,13 @@ function _cmd_get_value(p: *PState): bool
 		local sarr = spans_ptr as *u64
 		sarr[count * 2] = start_off
 		sarr[(count * 2) + 1] = end_off - start_off
-		local np3, nc3 = _grow_bytes(a, vals_ptr, vals_cap, count + 1, 1)
+		local np3, nc3 = _grow_bytes(a, vals_ptr, vals_cap, count + 1, 8)
 		if (np3 as u64) == 0 then
 			return _fail(p, ERR_INTERNAL)
 		end
 		vals_ptr = np3
 		vals_cap = nc3
-		local varr = vals_ptr as *u8
+		local varr = vals_ptr as *u64
 		varr[count] = ev
 		count = count + 1
 	end
@@ -2977,15 +2977,13 @@ function _cmd_get_value(p: *PState): bool
 	end
 	local out = session.*.out as *abi.OutBuf
 	local src = p.*.src as *const u8
-	local s_true = " true)"
-	local s_false = " false)"
 	local s_end = ")\n"
 	if not hsh.out_byte(out, 40) then
 		return _fail(p, ERR_INTERNAL)
 	end
 	local tids = tids_ptr as *const u32
 	local spans = spans_ptr as *const u64
-	local vs = vals_ptr as *const u8
+	local vs = vals_ptr as *const u64
 	local i: u32 = 0
 	while i < count do
 		if i > 0 then
@@ -3001,14 +2999,14 @@ function _cmd_get_value(p: *PState): bool
 		if not hsh.out_bytes(out, &src[soff], slen) then
 			return _fail(p, ERR_INTERNAL)
 		end
-		if vs[i] == abi.VAL_TRUE then
-			if not hsh.out_cstr(out, &s_true[0]) then
-				return _fail(p, ERR_INTERNAL)
-			end
-		else
-			if not hsh.out_cstr(out, &s_false[0]) then
-				return _fail(p, ERR_INTERNAL)
-			end
+		if not hsh.out_byte(out, 32) then
+			return _fail(p, ERR_INTERNAL)
+		end
+		if not sess.format_model_value(session, tids[i], vs[i], out) then
+			return _fail(p, ERR_INTERNAL)
+		end
+		if not hsh.out_byte(out, 41) then
+			return _fail(p, ERR_INTERNAL)
 		end
 		i = i + 1
 	end
