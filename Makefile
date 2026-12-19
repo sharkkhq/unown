@@ -56,6 +56,7 @@ HYDRO_SRCS := \
 	unown/theory/nla/poly.hydro \
 	unown/theory/str.hydro \
 	unown/theory/auflia.hydro \
+	unown/theory/ufbv.hydro \
 	unown/opt/omt.hydro \
 	unown/opt/chc.hydro \
 	unown/quant/quant.hydro \
@@ -229,6 +230,17 @@ $(BUILD_DIR)/asm/unown/theory/auflia.asm: unown/theory/auflia.hydro \
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
+$(BUILD_DIR)/asm/unown/theory/ufbv.asm: unown/theory/ufbv.hydro \
+		$(BUILD_DIR)/asm/unown/core/hash.asm \
+		$(BUILD_DIR)/asm/unown/core/ast.asm \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/theory/bv_blast.asm \
+		$(BUILD_DIR)/asm/unown/theory/array.asm \
+		$(BUILD_DIR)/asm/unown/proof/model_check.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
 $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/core/bignum.asm \
@@ -249,6 +261,7 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/theory/nla/poly.asm \
 		$(BUILD_DIR)/asm/unown/theory/str.asm \
 		$(BUILD_DIR)/asm/unown/theory/auflia.asm \
+		$(BUILD_DIR)/asm/unown/theory/ufbv.asm \
 		$(BUILD_DIR)/asm/unown/opt/omt.asm \
 		$(BUILD_DIR)/asm/unown/opt/chc.asm \
 		$(BUILD_DIR)/asm/unown/quant/quant.asm \
@@ -336,6 +349,7 @@ test: build check
 	bash tests/test_c5.sh
 	bash tests/test_c6.sh
 	bash tests/test_c7.sh
+	bash tests/test_c8.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown

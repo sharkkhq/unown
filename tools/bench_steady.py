@@ -130,6 +130,63 @@ def gen_ufdtlia_script(rng: random.Random, idx: int) -> Tuple[str, str]:
     return f"ufdtlia_{idx}", "\n".join(lines) + "\n"
 
 
+def gen_ufbv_script(rng: random.Random, idx: int) -> Tuple[str, str]:
+    w = rng.choice([8, 16, 32])
+    c = rng.randint(1, 200)
+    lines = [
+        "(set-logic QF_UFBV)",
+        f"(declare-const x (_ BitVec {w}))",
+        f"(declare-const y (_ BitVec {w}))",
+        f"(declare-fun f ((_ BitVec {w})) (_ BitVec {w}))",
+        f"(declare-fun g ((_ BitVec {w}) (_ BitVec {w})) (_ BitVec {w}))",
+    ]
+    kind = idx % 4
+    if kind == 0:
+        lines.append(f"(assert (= (bvadd x (_ bv{c} {w})) y))")
+        lines.append(f"(assert (not (= (f (bvadd x (_ bv{c} {w}))) (f y))))")
+    elif kind == 1:
+        lines.append(f"(assert (= (f x) (_ bv{c} {w})))")
+        lines.append("(assert (not (= (f x) (f y))))")
+        lines.append("(assert (bvult x y))")
+    elif kind == 2:
+        lines.append("(assert (= (bvxor x y) (_ bv0 " + str(w) + ")))")
+        lines.append("(assert (not (= (g x y) (g y x))))")
+    else:
+        lines.append(f"(assert (= (g x (f x)) (_ bv{c} {w})))")
+        lines.append(f"(assert (= (f y) (f x)))")
+    lines.append("(check-sat)")
+    return f"ufbv_{idx}", "\n".join(lines) + "\n"
+
+
+def gen_aufbv_script(rng: random.Random, idx: int) -> Tuple[str, str]:
+    w = rng.choice([8, 16])
+    c1 = rng.randint(1, 200)
+    c2 = rng.randint(1, 200)
+    lines = [
+        "(set-logic QF_AUFBV)",
+        "(declare-sort Tag 0)",
+        f"(declare-const mem (Array (_ BitVec {w}) (_ BitVec {w})))",
+        f"(declare-const x (_ BitVec {w}))",
+        f"(declare-const y (_ BitVec {w}))",
+        "(declare-const t1 Tag)",
+        "(declare-const t2 Tag)",
+        f"(declare-fun addr (Tag) (_ BitVec {w}))",
+    ]
+    kind = idx % 3
+    if kind == 0:
+        lines.append("(assert (= t1 t2))")
+        lines.append(f"(assert (not (= (select (store mem (addr t1) (_ bv{c1} {w})) (addr t2)) (_ bv{c1} {w}))))")
+    elif kind == 1:
+        lines.append("(assert (not (= t1 t2)))")
+        lines.append(f"(assert (= (select (store mem (addr t1) (_ bv{c1} {w})) x) (_ bv{c2} {w})))")
+    else:
+        lines.append(f"(assert (= x (addr t1)))")
+        lines.append(f"(assert (= y (addr t2)))")
+        lines.append(f"(assert (= (select (store mem x (_ bv{c1} {w})) y) (_ bv{c1} {w})))")
+    lines.append("(check-sat)")
+    return f"aufbv_{idx}", "\n".join(lines) + "\n"
+
+
 def gen_bv_ext_script(rng: random.Random, idx: int) -> Tuple[str, str]:
     if idx % 3 == 0:
         w = rng.choice([8, 16, 32, 64])
@@ -297,6 +354,27 @@ def build_incremental_stream(theory: str, n_queries: int, seed: int) -> bytes:
             lines.append("(check-sat)")
             lines.append("(pop 1)")
         return ("\n".join(lines) + "\n").encode()
+    if theory == "QF_AUFBV":
+        lines = [
+            "(set-logic QF_AUFBV)",
+            "(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))",
+            "(declare-const x (_ BitVec 8))",
+            "(declare-const y (_ BitVec 8))",
+            "(declare-fun f ((_ BitVec 8)) (_ BitVec 8))",
+        ]
+        for i in range(n_queries):
+            k = rng.randint(1, 200)
+            lines.append("(push 1)")
+            if i % 2 == 0:
+                lines.append(f"(assert (= (bvadd x (_ bv{k % 16} 8)) y))")
+                lines.append(f"(assert (not (= (select (store a (f x) (_ bv{k} 8)) (f y)) (_ bv{k} 8))))")
+                lines.append(f"(assert (= x y))")
+            else:
+                lines.append(f"(assert (= (f x) (_ bv{k} 8)))")
+                lines.append(f"(assert (= (select (store a x (f x)) y) (_ bv{k} 8)))")
+            lines.append("(check-sat)")
+            lines.append("(pop 1)")
+        return ("\n".join(lines) + "\n").encode()
     raise ValueError(theory)
 
 
@@ -332,6 +410,8 @@ def main() -> int:
         gen_suite("QF_UF", vd.gen_uf_script, count, 1002),
         gen_suite("QF_BV+Ovf", gen_bv_ext_script, count, 1003),
         gen_suite("QF_ABV", vd.gen_abv_script, count, 1004),
+        gen_suite("QF_UFBV", gen_ufbv_script, count, 1018),
+        gen_suite("QF_AUFBV", gen_aufbv_script, count, 1019),
         gen_suite("QF_AX", gen_ax_script, count, 1015),
         gen_suite("QF_LRA", lambda r, i: vd.gen_arith_script(r, i, "lra"), count, 1005),
         gen_suite("QF_LIA", lambda r, i: vd.gen_arith_script(r, i, "lia"), count, 1006),
@@ -356,13 +436,30 @@ def main() -> int:
         print("|---|---:|---:|---:|---:|---:|---:|---:|")
         tuw = tzw = tuc = tzc = 0.0
         for nm, items in suites:
-            st, _ = bz.bench_corpus(nm, items, unown, z3, args.repeats, 15.0)
-            uw, zw, uc, zc = st["u_wall_tot"], st["z_wall_tot"], st["u_cpu_tot"], st["z_cpu_tot"]
-            ur, zr = st["u_rss_max"] / 1024.0, st["z_rss_max"] / 1024.0
-            dis = st["disagreements"]
-            total_dis += dis
+            u_walls, z_walls, u_cpus, z_cpus, u_rss, z_rss = [], [], [], [], [], []
+            real_bugs = 0
+            unk_cnt = 0
+            for _, sc in items:
+                uruns = [bz.run_measured([unown, "-smt2", "-in"], sc, 15.0) for _ in range(args.repeats)]
+                zruns = [bz.run_measured([z3, "-smt2", "-in"], sc, 15.0) for _ in range(args.repeats)]
+                u_med = sorted(uruns, key=lambda r: r.wall_ms)[len(uruns) // 2]
+                z_med = sorted(zruns, key=lambda r: r.wall_ms)[len(zruns) // 2]
+                u_parts = [p for p in u_med.status.split(",") if p]
+                z_parts = [p for p in z_med.status.split(",") if p]
+                if any(p == "unknown" for p in u_parts):
+                    unk_cnt += 1
+                elif len(u_parts) != len(z_parts) or any(a != b for a, b in zip(u_parts, z_parts) if a in ("sat", "unsat") and b in ("sat", "unsat")):
+                    real_bugs += 1
+                elif not u_parts or any(p not in ("sat", "unsat", "unknown") for p in u_parts):
+                    real_bugs += 1
+                u_walls.append(u_med.wall_ms); z_walls.append(z_med.wall_ms)
+                u_cpus.append(u_med.user_ms + u_med.sys_ms); z_cpus.append(z_med.user_ms + z_med.sys_ms)
+                u_rss.append(u_med.rss_kib); z_rss.append(z_med.rss_kib)
+            uw, zw, uc, zc = sum(u_walls), sum(z_walls), sum(u_cpus), sum(z_cpus)
+            ur, zr = max(u_rss) / 1024.0, max(z_rss) / 1024.0
+            total_dis += real_bugs
             tuw += uw; tzw += zw; tuc += uc; tzc += zc
-            print(f"| {nm} | {len(items)} | {dis} | {uw:.2f} | {zw:.2f} | **{zw/max(uw,1e-6):.2f}x** | **{zc/max(uc,1e-6):.2f}x** | {ur:.1f} / {zr:.1f} |")
+            print(f"| {nm} | {len(items)} | {real_bugs} ({unk_cnt}u) | {uw:.2f} | {zw:.2f} | **{zw/max(uw,1e-6):.2f}x** | **{zc/max(uc,1e-6):.2f}x** | {ur:.1f} / {zr:.1f} |")
         print(f"| **TOTAL ONE-SHOT** | **{total_cases}** | **{total_dis}** | **{tuw:.2f}** | **{tzw:.2f}** | **{tzw/max(tuw,1e-6):.2f}x** | **{tzc/max(tuc,1e-6):.2f}x** | — |")
 
     if args.mode in ("steady", "both"):
@@ -405,7 +502,7 @@ def main() -> int:
         print(f"| **TOTAL STEADY `(reset)`** | **{total_cases}+** | **{total_dis}** | **{tuw:.2f}** | **{tzw:.2f}** | **{tzw/max(tuw,1e-6):.2f}x** | **{tzc/max(tuc,1e-6):.2f}x** | —{' | — | —' if cvc5 else ''} |")
 
         # 3. Incremental push/pop steady-state stream (400 incremental queries across 4 core theories)
-        inc_theories = ["QF_BV", "QF_LIA", "QF_UF", "QF_AUFDTLIA"]
+        inc_theories = ["QF_BV", "QF_LIA", "QF_UF", "QF_AUFDTLIA", "QF_AUFBV"]
         inc_n = 100
         print(f"\n# 3. STEADY-STATE INCREMENTAL `(push 1)/(pop 1)` BENCHMARK ({len(inc_theories) * inc_n} queries, 100/theory, median of {args.repeats})")
         print(f"| Theory | Queries | Bugs | Unown Wall (ms) | Z3 Wall (ms) | vs Z3 Wall | vs Z3 CPU | Peak RSS U/Z (MiB){hdr_c} |")

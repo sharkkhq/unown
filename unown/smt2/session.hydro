@@ -32,6 +32,7 @@ import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
 import "build/asm/unown/theory/auflia.asm" as tauflia
+import "build/asm/unown/theory/ufbv.asm" as tufbv
 import "build/asm/unown/opt/omt.asm" as omt
 import "build/asm/unown/opt/chc.asm" as chc
 import "build/asm/unown/quant/quant.asm" as quant
@@ -421,14 +422,17 @@ function _free_softs_from(sess: *abi.SmtSession, start: u32)
 end
 
 function _free_auflia_model(sess: *abi.SmtSession)
-	if sess.*.auflia_model == 0 then
-		return
-	end
 	local a = sess.*.alloc as *seg.SegAlloc
-	local mv = sess.*.auflia_model as *abi.AufliaModelView
-	tauflia.free_model(a, mv)
-	seg.seg_free(a, mv as *u8)
-	sess.*.auflia_model = 0
+	if sess.*.auflia_model ~= 0 then
+		local mv = sess.*.auflia_model as *abi.AufliaModelView
+		tauflia.free_model(a, mv)
+		seg.seg_free(a, mv as *u8)
+		sess.*.auflia_model = 0
+	end
+	if sess.*.ufbv_model ~= 0 then
+		tufbv.free_model(a, sess.*.ufbv_model)
+		sess.*.ufbv_model = 0
+	end
 end
 
 export function destroy(sess: *abi.SmtSession)
@@ -6075,6 +6079,31 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 				end
 				seg.seg_free(a_au, mv_ptr)
 			end
+			local ok_u1 = (sess.*.asserts_len == 0) or tufbv.supports_terms(actx, sess.*.asserts as *const u32, sess.*.asserts_len, a_au)
+			local ok_u2 = (num_assumps == 0) or tufbv.supports_terms(actx, assumps, num_assumps, a_au)
+			if ok_u1 and ok_u2 then
+				if sess.*.drat_proof ~= 0 then
+					local dp_ub = sess.*.drat_proof as *abi.DratProof
+					dp_ub.*.steps_len = 0
+				end
+				local uq: tufbv.UfbvQuery
+				uq.asserts = sess.*.asserts
+				uq.assumps = assumps as u64
+				uq.asserts_len = sess.*.asserts_len
+				uq.num_assumps = num_assumps
+				local u_hdl: u64 = 0
+				local ub_st = tufbv.solve_model(a_au, actx, &uq, &u_hdl)
+				if ub_st == abi.STATUS_SAT then
+					sess.*.last_status = abi.STATUS_SAT
+					sess.*.ufbv_model = u_hdl
+					local _ = hsh.out_cstr(out, &s_sat[0])
+					return abi.STATUS_SAT
+				elseif ub_st == abi.STATUS_UNSAT then
+					sess.*.last_status = abi.STATUS_UNSAT
+					local _ = hsh.out_cstr(out, &s_unsat[0])
+					return abi.STATUS_UNSAT
+				end
+			end
 		end
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
@@ -7522,6 +7551,117 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 		return hsh.out_cstr(out, &s_close[0])
 	end
 
+	// C8 QF_UFBV / QF_AUFBV verified model emitter!
+	if sess.*.ufbv_model ~= 0 then
+		local uhdl = sess.*.ufbv_model
+		local si_ub: u32 = 0
+		while si_ub < actx.*.sorts_len do
+			if sorts[si_ub].kind == abi.SORT_UNINTERP then
+				local card_ub = tufbv.sort_max_uninterp(uhdl, si_ub)
+				if card_ub == 0 then
+					// Also declare U!val!0 if any user-declared constant/UF returns U or an array containing U!
+					local fj_ub: u32 = 0
+					while fj_ub < sess.*.fun_decls_len do
+						local fdj = fds[fj_ub]
+						if fdj.is_defined == 0 then
+							local rsj = fdj.ret_sort
+							if rsj == si_ub then
+								card_ub = 1
+								break
+							elseif (rsj < actx.*.sorts_len) and (sorts[rsj].kind == abi.SORT_ARRAY) then
+								local ksj, vsj = ast.sort_array_parts(actx, rsj)
+								if (ksj == si_ub) or (vsj == si_ub) then
+									card_ub = 1
+									break
+								end
+							end
+						end
+						fj_ub = fj_ub + 1
+					end
+				end
+				local ei_ub: u64 = 0
+				while ei_ub < card_ub do
+					if not hsh.out_cstr(out, &s_dcl[0]) then
+						return false
+					end
+					local s_vb = "!val!"
+					local ok_uv2 = false
+					if sorts[si_ub].args_len == 0 then
+						local snp, snl = ast.sym_bytes(actx, sorts[si_ub].name)
+						local tmp_uv: abi.OutBuf
+						hsh.out_init(&tmp_uv, a)
+						local ok_uv1 = hsh.out_bytes(&tmp_uv, snp, snl) and hsh.out_cstr(&tmp_uv, &s_vb[0]) and hsh.out_u64(&tmp_uv, ei_ub)
+						ok_uv2 = ok_uv1 and hsh.out_smt_sym(out, tmp_uv.data as *const u8, tmp_uv.len as usize)
+						hsh.out_free(&tmp_uv)
+					else
+						local s_usp = "unown!S"
+						ok_uv2 = hsh.out_cstr(out, &s_usp[0]) and hsh.out_u64(out, si_ub as u64) and hsh.out_cstr(out, &s_vb[0]) and hsh.out_u64(out, ei_ub)
+					end
+					if (not ok_uv2) or (not hsh.out_cstr(out, &s_dcl_mid[0])) or (not _out_sort(out, actx, si_ub, a)) or (not hsh.out_cstr(out, &s_end_nl[0])) then
+						return false
+					end
+					ei_ub = ei_ub + 1
+				end
+			end
+			si_ub = si_ub + 1
+		end
+		local fi_ub: u32 = 0
+		while fi_ub < sess.*.fun_decls_len do
+			local fd_ub = fds[fi_ub]
+			if fd_ub.is_defined == 0 then
+				local body_ob: abi.OutBuf
+				hsh.out_init(&body_ob, a)
+				local ok_body = false
+				if fd_ub.arity == 0 then
+					local actx_m = sess.*.ast as *abi.AstContext
+					local ctid_ub = ast.mk_const(actx_m, fd_ub.sym, fd_ub.ret_sort)
+					if ctid_ub ~= abi.ID_NONE then
+						ok_body = tufbv.eval_format_term(actx_m, uhdl, ctid_ub, &body_ob, a)
+					end
+				else
+					local sa_ub: u64 = ((fd_ub.sym as u64) << 32) | (fd_ub.arity as u64)
+					ok_body = tufbv.fmt_uf_body(actx, uhdl, sa_ub, fd_ub.ret_sort, &body_ob, a)
+				end
+				if not ok_body then
+					hsh.out_free(&body_ob)
+					fi_ub = fi_ub + 1
+					continue
+				end
+				if not hsh.out_cstr(out, &s_df[0]) then
+					hsh.out_free(&body_ob)
+					return false
+				end
+				local fnp, fnl = ast.sym_bytes(actx, fd_ub.sym)
+				if (not hsh.out_smt_sym(out, fnp, fnl)) or (not hsh.out_byte(out, 32)) or (not hsh.out_byte(out, 40)) then
+					hsh.out_free(&body_ob)
+					return false
+				end
+				local pi_ub: u32 = 0
+				while pi_ub < fd_ub.arity do
+					if pi_ub > 0 then
+						if not hsh.out_byte(out, 32) then
+							hsh.out_free(&body_ob)
+							return false
+						end
+					end
+					if (not hsh.out_cstr(out, &s_xarg[0])) or (not hsh.out_u64(out, pi_ub as u64)) or (not hsh.out_byte(out, 32)) or (not _out_sort(out, actx, psorts[fd_ub.params_off + pi_ub], a)) or (not hsh.out_byte(out, 41)) then
+						hsh.out_free(&body_ob)
+						return false
+					end
+					pi_ub = pi_ub + 1
+				end
+				local s_sp_ub = ") "
+				local ok_em = hsh.out_cstr(out, &s_sp_ub[0]) and _out_sort(out, actx, fd_ub.ret_sort, a) and hsh.out_byte(out, 32) and hsh.out_bytes(out, body_ob.data as *const u8, body_ob.len as usize) and hsh.out_cstr(out, &s_end_nl[0])
+				hsh.out_free(&body_ob)
+				if not ok_em then
+					return false
+				end
+			end
+			fi_ub = fi_ub + 1
+		end
+		return hsh.out_cstr(out, &s_close[0])
+	end
+
 	// M9C CHC (HORN) synthesized inductive invariant model emitter!
 	if sess.*.chc_preds_len > 0 then
 		local cpreds = sess.*.chc_preds as *const abi.ChcModelEntry
@@ -8180,6 +8320,9 @@ export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *a
 	end
 	if sess.*.auflia_model ~= 0 then
 		return aeval.eval_format_term(sess.*.ast as *const abi.AstContext, sess.*.auflia_model as *const abi.AufliaModelView, tid, out, sess.*.alloc as *seg.SegAlloc)
+	end
+	if sess.*.ufbv_model ~= 0 then
+		return tufbv.eval_format_term(sess.*.ast as *const abi.AstContext, sess.*.ufbv_model, tid, out, sess.*.alloc as *seg.SegAlloc)
 	end
 	local actx = sess.*.ast as *const abi.AstContext
 	local a = sess.*.alloc as *seg.SegAlloc

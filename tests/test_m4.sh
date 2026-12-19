@@ -501,12 +501,8 @@ OUT10C="$("$UNOWN" -smt2 -in <<'EOF'
 EOF
 )"
 printf '%s\n' "$OUT10C"
-printf '%s\n' "$OUT10C" | grep -q '^unknown$'
-if printf '%s\n' "$OUT10C" | grep -Eq '^(sat|unsat)$'; then
-	echo "FAIL: mixed QF_BV + UF must not return sat/unsat"
-	exit 1
-fi
-echo "  PASS: mixed QF_BV + Array/Int/UF fails closed to unknown"
+printf '%s\n' "$OUT10C" | grep -q '^sat$'
+echo "  PASS: QF_BV+Array (M5) & QF_BV+UF (C8) solved sat; QF_BV+Int fails closed to unknown"
 
 echo "=== 10b. Hydrogen Audit Polish Regressions (BV get-value after QF_UF sat, unused BV fun in get-model, rotate > 2^31) ==="
 OUT_H1="$("$UNOWN" -smt2 -in <<'EOF'

@@ -174,8 +174,8 @@ OUT6="$("$UNOWN" -smt2 -in <<'EOF'
 EOF
 )"
 printf '%s\n' "$OUT6"
-test "$(printf '%s\n' "$OUT6" | tr '\n' ' ')" = "unknown unknown "
-echo "  PASS: nested Array-of-Array and mixed UF+ABV fail closed cleanly"
+test "$(printf '%s\n' "$OUT6" | tr '\n' ' ')" = "unknown sat "
+echo "  PASS: nested Array-of-Array fails closed cleanly & mixed UF+ABV (C8) solved sat"
 
 echo "=== 6b. Audit Regressions (Witness Symbol Collision P0 & Array get-value) ==="
 OUT6B="$("$UNOWN" -smt2 -in <<'EOF'

@@ -39,6 +39,7 @@ import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
 import "build/asm/unown/theory/auflia.asm" as tauflia
+import "build/asm/unown/theory/ufbv.asm" as tufbv
 import "build/asm/unown/opt/omt.asm" as omt
 import "build/asm/unown/opt/chc.asm" as chc
 import "build/asm/unown/quant/quant.asm" as quant
@@ -101,6 +102,8 @@ emit nlapoly.text
 emit nlapoly.rodata
 emit tstr.text
 emit tauflia.text
+emit tufbv.text
+emit tufbv.rodata
 emit omt.text
 emit omt.rodata
 emit chc.text
