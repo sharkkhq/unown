@@ -160,6 +160,9 @@ struct LocalSolver
 	dt_te_len:    u32
 	dt_te_cap:    u32
 	dt_oom:       u32
+	amv_idx:      u64 // *u32: tid -> idx into ArithModelView.entries (O(1) per-round cache)
+	amv_idx_len:  u32
+	amv_idx_cap:  u32
 end
 
 region text
@@ -1681,6 +1684,40 @@ function _eval_bool_01(ls: *const LocalSolver, tid: u32): (u8, bool)
 	return 0, false
 end
 
+function _refresh_amv_idx(ls: *LocalSolver, amv: *const abi.ArithModelView): bool
+	local actx = ls.*.ast as *const abi.AstContext
+	local n = actx.*.terms_len
+	if n == 0 then
+		return true
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	if n > ls.*.amv_idx_cap then
+		if not _grow(a, &ls.*.amv_idx, &ls.*.amv_idx_cap, n, 4) then
+			ls.*.oom = 1
+			return false
+		end
+	end
+	local idx = ls.*.amv_idx as *u32
+	local i: u32 = 0
+	while i < n do
+		idx[i] = abi.ID_NONE
+		i = i + 1
+	end
+	ls.*.amv_idx_len = n
+	if (amv.*.valid ~= 0) and (amv.*.entries ~= 0) then
+		local ents = amv.*.entries as *const abi.ArithModelEntry
+		local ei: u32 = 0
+		while ei < amv.*.entries_len do
+			local tid = ents[ei].term_id
+			if tid < n then
+				idx[tid] = ei
+			end
+			ei = ei + 1
+		end
+	end
+	return true
+end
+
 function _eval_term_eq(ls: *const LocalSolver, amv: *const abi.ArithModelView, umv: *const abi.UfModelView, t1: u32, t2: u32): (bool, bool)
 	if t1 == t2 then
 		return true, true
@@ -1699,14 +1736,50 @@ function _eval_term_eq(ls: *const LocalSolver, amv: *const abi.ArithModelView, u
 		end
 		return (v1 == v2), true
 	elseif _is_arith_sort(actx, s) then
+		// O(1) zero-allocation fast-path via cached ArithModelView entry index!
+		local idx = ls.*.amv_idx as *const u32
+		local e1: u32 = abi.ID_NONE
+		local e2: u32 = abi.ID_NONE
+		if (idx as u64) ~= 0 then
+			if t1 < ls.*.amv_idx_len then
+				e1 = idx[t1]
+			end
+			if t2 < ls.*.amv_idx_len then
+				e2 = idx[t2]
+			end
+		end
+		if (e1 ~= abi.ID_NONE) and (e2 ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
+			local ents = amv.*.entries as *const abi.ArithModelEntry
+			local p1 = &ents[e1].val_raw[0] as *const abi.BigRat
+			local p2 = &ents[e2].val_raw[0] as *const abi.BigRat
+			local c, okc = bn.br_cmp(a, p1, p2)
+			if not okc then
+				return false, false
+			end
+			return (c == 0), true
+		end
 		local r1: abi.BigRat
 		local r2: abi.BigRat
 		bn.br_init(&r1)
 		bn.br_init(&r2)
 		defer bn.br_free(a, &r1)
 		defer bn.br_free(a, &r2)
-		local _, ok1 = mchk.eval_arith_term(actx, amv, t1, &r1, a)
-		local _, ok2 = mchk.eval_arith_term(actx, amv, t2, &r2, a)
+		local ok1 = false
+		local ok2 = false
+		if (e1 ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
+			local ents = amv.*.entries as *const abi.ArithModelEntry
+			ok1 = bn.br_copy(a, &r1, &ents[e1].val_raw[0] as *const abi.BigRat)
+		else
+			local _, o1 = mchk.eval_arith_term(actx, amv, t1, &r1, a)
+			ok1 = o1
+		end
+		if (e2 ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
+			local ents = amv.*.entries as *const abi.ArithModelEntry
+			ok2 = bn.br_copy(a, &r2, &ents[e2].val_raw[0] as *const abi.BigRat)
+		else
+			local _, o2 = mchk.eval_arith_term(actx, amv, t2, &r2, a)
+			ok2 = o2
+		end
 		if (not ok1) or (not ok2) then
 			return false, false
 		end
@@ -2758,6 +2831,11 @@ function _mb_eval_purified(
 		end
 		return _mb_add_val(mb, abi.AVAL_BOOL, sid, v as u64)
 	elseif (sk == abi.SORT_INT) or (sk == abi.SORT_REAL) then
+		local idx = ls.*.amv_idx as *const u32
+		if ((idx as u64) ~= 0) and (tid < ls.*.amv_idx_len) and (idx[tid] ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
+			local ents = amv.*.entries as *const abi.ArithModelEntry
+			return _mb_add_rat(mb, sid, &ents[idx[tid]].val_raw[0] as *const abi.BigRat)
+		end
 		local r: abi.BigRat
 		bn.br_init(&r)
 		defer bn.br_free(a, &r)
@@ -4407,6 +4485,7 @@ function _destroy_local(ls: *LocalSolver)
 	seg.seg_free(alloc, ls.*.dt_ctors as *u8)
 	seg.seg_free(alloc, ls.*.dt_sels as *u8)
 	seg.seg_free(alloc, ls.*.dt_testers as *u8)
+	seg.seg_free(alloc, ls.*.amv_idx as *u8)
 	seg.seg_free(alloc, ls as *u8)
 end
 
@@ -4560,9 +4639,12 @@ export function solve_model(
 			return abi.STATUS_UNKNOWN
 		end
 
-		// Build live Arith & EUF model views!
+		// Build live Arith & EUF model views + O(1) Arith entry index!
 		local amv: abi.ArithModelView
 		tarith.fill_model_view(&ls.*.arith, &ls.*.sat, ls.*.ttl as *const u32, ls.*.ttl_cap, &amv)
+		if not _refresh_amv_idx(ls, &amv) then
+			return abi.STATUS_UNKNOWN
+		end
 		local umv: abi.UfModelView
 		if not tbus.build_model(&ls.*.bus, ls.*.ttl as *const u32, svals, ls.*.sat.num_vars, &umv) then
 			return abi.STATUS_UNKNOWN
@@ -4602,9 +4684,9 @@ export function solve_model(
 			return abi.STATUS_UNKNOWN
 		end
 
-		// 2c. UF Functional Congruence Violations: `M(a_j) == M(b_j) forall j` & `M(r1) != M(r2)`!
+		// 2c. UF Functional Congruence Violations (batched per round): `M(a_j) == M(b_j) forall j` & `M(r1) != M(r2)`!
 		local ui: u32 = 0
-		while (ui < ls.*.ufs_len) and (not refined) do
+		while ui < ls.*.ufs_len do
 			local u1 = (ls.*.ufs as *const UfAppRec)[ui]
 			local uj = ui + 1
 			while uj < ls.*.ufs_len do
@@ -4642,7 +4724,6 @@ export function solve_model(
 								return abi.STATUS_UNKNOWN
 							end
 							refined = true
-							break
 						end
 					end
 				end
@@ -4654,9 +4735,9 @@ export function solve_model(
 			continue
 		end
 
-		// 2d. Const-Array Violations: `M(sel.arr) == M(carr)` & `M(sel) != M(carr.val)`!
+		// 2d. Const-Array Violations (batched per round): `M(sel.arr) == M(carr)` & `M(sel) != M(carr.val)`!
 		local si: u32 = 0
-		while (si < ls.*.sels_len) and (not refined) do
+		while si < ls.*.sels_len do
 			local sr = (ls.*.sels as *const SelRec)[si]
 			local ci: u32 = 0
 			while ci < ls.*.carrs_len do
@@ -4673,7 +4754,6 @@ export function solve_model(
 								return abi.STATUS_UNKNOWN
 							end
 							refined = true
-							break
 						end
 					end
 				end
@@ -4685,9 +4765,9 @@ export function solve_model(
 			continue
 		end
 
-		// 2e. Array Read Congruence: `M(s1.arr) == M(s2.arr)` & `M(s1.idx) == M(s2.idx)` & `M(s1) != M(s2)`!
+		// 2e. Array Read Congruence (batched per round): `M(s1.arr) == M(s2.arr)` & `M(s1.idx) == M(s2.idx)` & `M(s1) != M(s2)`!
 		si = 0
-		while (si < ls.*.sels_len) and (not refined) do
+		while si < ls.*.sels_len do
 			local s1 = (ls.*.sels as *const SelRec)[si]
 			local sj = si + 1
 			while sj < ls.*.sels_len do
@@ -4710,7 +4790,6 @@ export function solve_model(
 								return abi.STATUS_UNKNOWN
 							end
 							refined = true
-							break
 						end
 					end
 				end
@@ -4722,10 +4801,10 @@ export function solve_model(
 			continue
 		end
 
-		// 2f. ROW-1 & ROW-2 (Read-Over-Write over ALL store/select pairs on equal-class arrays!)
+		// 2f. ROW-1 & ROW-2 (batched per round over ALL store/select pairs on equal-class arrays!)
 		// Note: Also check BOTH directions: `select(store(a,i,v), j)` AND `select(a, j)` propagated up to `store(a,i,v)`!
 		local sti: u32 = 0
-		while (sti < ls.*.stores_len) and (not refined) do
+		while sti < ls.*.stores_len do
 			local st_r = (ls.*.stores as *const StoreRec)[sti]
 			local _, vs = ast.sort_array_parts(actx, st_r.sort_id)
 			local s_cnt = ls.*.sels_len
@@ -4753,7 +4832,6 @@ export function solve_model(
 									return abi.STATUS_UNKNOWN
 								end
 								refined = true
-								break
 							end
 						elseif ok_i and (not eq_idx) then
 							// ROW-2: `i != j => select(store(a, i, v), j) = select(a, j)`!
@@ -4771,7 +4849,6 @@ export function solve_model(
 									return abi.STATUS_UNKNOWN
 								end
 								refined = true
-								break
 							end
 						end
 					end

@@ -99,7 +99,8 @@ struct ArithScope
 	lowered_tr_len: u32
 	non_linear:     u32
 	muls_len:       u32
-	_pad:           u32
+	vars_len:       u32
+	rows_len:       u32
 end
 
 // Linear plane expression for nonlinear refinement lemmas:
@@ -418,7 +419,8 @@ export function push(st: *abi.ArithState): bool
 	sc[idx].lowered_tr_len = st.*.lowered_tr_len
 	sc[idx].non_linear = st.*.non_linear_seen
 	sc[idx].muls_len = st.*.muls_len
-	sc[idx]._pad = 0
+	sc[idx].vars_len = st.*.vars_len
+	sc[idx].rows_len = st.*.rows_len
 	st.*.scopes_len = idx + 1
 	return true
 end
@@ -465,6 +467,98 @@ export function pop(st: *abi.ArithState)
 	st.*.nla_rounds = 0
 	st.*.model_valid = 0
 	st.*.split_count = 0
+
+	// Roll back variables and tableau rows created inside this scope.
+	// Clear term_to_var entries for popped original variables first.
+	local old_vars = sc.vars_len
+	local vs = st.*.vars as *ArithVar
+	if st.*.term_to_var ~= 0 then
+		local t2v = st.*.term_to_var as *u32
+		local vi: u32 = old_vars
+		while vi < st.*.vars_len do
+			local tid = vs[vi].term_id
+			if (tid ~= abi.ID_NONE) and (tid < st.*.term_to_var_c) then
+				t2v[tid] = abi.ID_NONE
+			end
+			vi = vi + 1
+		end
+	end
+
+	// Eliminate popped variables in reverse order, pivoting any non-basic var
+	// into a row that references it, then deleting that row and the variable.
+	local v = st.*.vars_len
+	while v > old_vars do
+		v = v - 1
+		vs = st.*.vars as *ArithVar
+		if vs[v].is_basic == 0 then
+			local rs_c = st.*.rows as *const TableauRow
+			local found: u32 = abi.ID_NONE
+			local r: u32 = 0
+			while r < st.*.rows_len do
+				local es_search = rs_c[r].entries as *const RowEntry
+				local k: u32 = 0
+				while k < rs_c[r].len do
+					if (es_search[k].var_id == v) and (not bn.br_is_zero(&es_search[k].coeff)) then
+						found = r
+						break
+					end
+					k = k + 1
+				end
+				if found ~= abi.ID_NONE then
+					break
+				end
+				r = r + 1
+			end
+			if found ~= abi.ID_NONE then
+				local bvar = rs_c[found].basic_var
+				local tgt: abi.DeltaRat
+				bn.dr_init(&tgt)
+				if not bn.dr_copy(a, &tgt, &vs[bvar].val) then
+					bn.dr_free(a, &tgt)
+					st.*.oom = 1
+					return
+				end
+				local ok_p = _pivot_and_update(st, bvar, v, &tgt)
+				bn.dr_free(a, &tgt)
+				if not ok_p then
+					st.*.oom = 1
+					return
+				end
+			end
+		end
+		vs = st.*.vars as *ArithVar
+		if vs[v].is_basic ~= 0 then
+			local rid = vs[v].row_id
+			if rid < st.*.rows_len then
+				local rs_m = st.*.rows as *TableauRow
+				if rs_m[rid].entries ~= 0 then
+					local es_rm = rs_m[rid].entries as *RowEntry
+					local j: u32 = 0
+					while j < rs_m[rid].len do
+						bn.br_free(a, &es_rm[j].coeff)
+						j = j + 1
+					end
+					seg.seg_free(a, rs_m[rid].entries as *u8)
+				end
+				local last_r = st.*.rows_len - 1
+				if rid ~= last_r then
+					rs_m[rid] = rs_m[last_r]
+					vs[rs_m[rid].basic_var].row_id = rid
+				end
+				rs_m[last_r].basic_var = 0
+				rs_m[last_r].len = 0
+				rs_m[last_r].cap = 0
+				rs_m[last_r]._pad = 0
+				rs_m[last_r].entries = 0
+				st.*.rows_len = last_r
+			end
+		end
+		vs = st.*.vars as *ArithVar
+		bn.dr_free(a, &vs[v].val)
+		bn.dr_free(a, &vs[v].lo)
+		bn.dr_free(a, &vs[v].hi)
+		st.*.vars_len = v
+	end
 end
 
 // ============================================================================
@@ -666,6 +760,7 @@ function _add_slack_var(st: *abi.ArithState, e: *const LinExpr, is_int: u32): u3
 	rows[rid].cap = 0
 	rows[rid]._pad = 0
 	rows[rid].entries = 0
+	st.*.rows_len = rid + 1
 
 	// Move exp.terms into rows[rid] and compute initial beta(sv) = sum(coeff * beta(nonbasic))
 	local vmut = st.*.vars as *ArithVar
@@ -688,13 +783,11 @@ function _add_slack_var(st: *abi.ArithState, e: *const LinExpr, is_int: u32): u3
 			bn.br_init(&dst_e[i].coeff)
 			if not bn.br_copy(a, &dst_e[i].coeff, &src_e[i].coeff) then
 				rows[rid].len = i + 1
-				st.*.rows_len = rid + 1
 				st.*.oom = 1
 				return abi.ID_NONE
 			end
 			if not bn.dr_add_mul(a, &vmut[sv].val, &vmut[src_e[i].var_id].val, &src_e[i].coeff) then
 				rows[rid].len = i + 1
-				st.*.rows_len = rid + 1
 				st.*.oom = 1
 				return abi.ID_NONE
 			end
@@ -702,7 +795,6 @@ function _add_slack_var(st: *abi.ArithState, e: *const LinExpr, is_int: u32): u3
 		end
 		rows[rid].len = exp.len
 	end
-	st.*.rows_len = rid + 1
 	return sv
 end
 
@@ -2297,18 +2389,36 @@ end
 
 // Dual Simplex feasibility loop (Bland's rule).
 // Returns: ARITH_SAT, ARITH_REFINED (Farkas conflict emitted), ARITH_UNSAT (empty conflict), ARITH_UNKNOWN, ARITH_ERR
+function _col_freq(st: *const abi.ArithState, var_id: u32): u32
+	local rs = st.*.rows as *const TableauRow
+	local r: u32 = 0
+	local cnt: u32 = 0
+	while r < st.*.rows_len do
+		if _row_find(&rs[r], var_id) ~= abi.ID_NONE then
+			cnt = cnt + 1
+		end
+		r = r + 1
+	end
+	return cnt
+end
+
 function _simplex_solve(st: *abi.ArithState): u32
 	local a = st.*.alloc as *seg.SegAlloc
 	local pivots: u32 = 0
 	while pivots < MAX_PIVOTS_PER_CHECK do
 		local vs = st.*.vars as *const ArithVar
 		local rs = st.*.rows as *const TableauRow
-		// Bland's rule: pick smallest basic variable violating its lower or upper bound
+		local use_bland = (pivots >= 128) or (st.*.rows_len <= 16)
+		// Fast phase (< 128 pivots): pick violated basic variable with smallest row length (Markowitz sparsity).
+		// Bland phase (>= 128 pivots): pick smallest-index violated basic variable (100% anti-cycling guarantee).
 		local bad_v: u32 = abi.ID_NONE
+		local bad_rlen: u32 = 0xffffffff
 		local viol_lo = false
 		local vi: u32 = 0
 		while vi < st.*.vars_len do
 			if vs[vi].is_basic ~= 0 then
+				local is_v = false
+				local vlo = false
 				if vs[vi].has_lo ~= 0 then
 					local c, ok = bn.dr_cmp(a, &vs[vi].val, &vs[vi].lo)
 					if not ok then
@@ -2316,21 +2426,36 @@ function _simplex_solve(st: *abi.ArithState): u32
 						return abi.ARITH_ERR
 					end
 					if c < 0 then
-						bad_v = vi
-						viol_lo = true
-						break
+						is_v = true
+						vlo = true
 					end
 				end
-				if vs[vi].has_hi ~= 0 then
+				if (not is_v) and (vs[vi].has_hi ~= 0) then
 					local c, ok = bn.dr_cmp(a, &vs[vi].val, &vs[vi].hi)
 					if not ok then
 						st.*.oom = 1
 						return abi.ARITH_ERR
 					end
 					if c > 0 then
+						is_v = true
+						vlo = false
+					end
+				end
+				if is_v then
+					if use_bland then
 						bad_v = vi
-						viol_lo = false
+						viol_lo = vlo
 						break
+					else
+						local rl = rs[vs[vi].row_id].len
+						if (bad_v == abi.ID_NONE) or (rl < bad_rlen) then
+							bad_v = vi
+							bad_rlen = rl
+							viol_lo = vlo
+							if rl <= 2 then
+								break
+							end
+						end
 					end
 				end
 			end
@@ -2341,11 +2466,12 @@ function _simplex_solve(st: *abi.ArithState): u32
 			return abi.ARITH_SAT
 		end
 
-		// Scan row for smallest-index non-basic variable x_j that can fix bad_v
+		// Scan row for best entering non-basic variable x_j (minimum column frequency in fast phase, smallest index in Bland phase)
 		local rid = vs[bad_v].row_id
 		local es = rs[rid].entries as *const RowEntry
 		local rlen = rs[rid].len
 		local best_j: u32 = abi.ID_NONE
+		local best_freq: u32 = 0xffffffff
 		local k: u32 = 0
 		while k < rlen do
 			local j = es[k].var_id
@@ -2410,8 +2536,21 @@ function _simplex_solve(st: *abi.ArithState): u32
 					end
 				end
 			end
-			if can_use and ((best_j == abi.ID_NONE) or (j < best_j)) then
-				best_j = j
+			if can_use then
+				if use_bland then
+					if (best_j == abi.ID_NONE) or (j < best_j) then
+						best_j = j
+					end
+				else
+					local fr = _col_freq(st, j)
+					if (best_j == abi.ID_NONE) or (fr < best_freq) or ((fr == best_freq) and (j < best_j)) then
+						best_j = j
+						best_freq = fr
+						if fr <= 1 then
+							break
+						end
+					end
+				end
 			end
 			k = k + 1
 		end

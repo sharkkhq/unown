@@ -268,6 +268,26 @@ function _heap_pop(s: *abi.SatSolver): u32
 	return top_v
 end
 
+function _heap_remove(s: *abi.SatSolver, v: u32)
+	local pos = s.*.heap_pos as *u32
+	local p = pos[v]
+	if p == abi.HEAP_NONE then
+		return
+	end
+	local hp = s.*.heap as *u32
+	local nlen = s.*.heap_len - 1
+	local last_v = hp[nlen]
+	s.*.heap_len = nlen
+	pos[v] = abi.HEAP_NONE
+	if p < nlen then
+		hp[p] = last_v
+		pos[last_v] = p
+		_heap_sift_up(s, p)
+		local np = pos[last_v]
+		_heap_sift_down(s, np)
+	end
+end
+
 function _rescale_var_activities(s: *abi.SatSolver)
 	local act = s.*.activity as *u64
 	local nv = s.*.num_vars
@@ -645,7 +665,10 @@ function _cancel_until(s: *abi.SatSolver, target_lvl: u32)
 		i = i - 1
 		local lit = tr[i]
 		local v = lit >> 1
-		ph[v] = vals[v]
+		// Preserve dead-popped-scope sentinel 255 across backtracking.
+		if ph[v] ~= 255 then
+			ph[v] = vals[v]
+		end
 		vals[v] = abi.VAL_UNDEF
 		lvl[v] = 0
 		rsn[v] = abi.CREF_NONE
@@ -895,6 +918,20 @@ function _compact_clauses(s: *abi.SatSolver): bool
 	if s.*.decision_level ~= 0 then
 		return true
 	end
+	local nv = s.*.num_vars
+	if nv == 0 then
+		return true
+	end
+	// Temporary per-variable live-clause occurrence bitset (0 = mentioned by zero surviving clauses).
+	local a = s.*.alloc as *seg.SegAlloc
+	local live_ptr = seg.seg_alloc(a, nv as usize)
+	if (live_ptr as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	_zero_mem(live_ptr, nv as usize)
+	defer seg.seg_free(a, live_ptr)
+	local live = live_ptr as *u8
 	// Emit explicit DRAT units for ALL level-0 trail literals justified by ANY clause (original or learned)
 	// before clearing level-0 reasons and deleting level-0-satisfied clauses, keeping DRAT 100% RUP-sound!
 	local tr = s.*.trail as *const u32
@@ -950,6 +987,11 @@ function _compact_clauses(s: *abi.SatSolver): bool
 					k = k + 1
 				end
 			end
+			local mk: u32 = 0
+			while mk < clen do
+				live[cl[w + 3 + mk] >> 1] = 1
+				mk = mk + 1
+			end
 			if not _attach_clause(s, w) then
 				s.*.oom = 1
 				return false
@@ -965,6 +1007,23 @@ function _compact_clauses(s: *abi.SatSolver): bool
 	end
 	s.*.clause_len = w
 	s.*.deleted_words = 0
+	// Retire dead popped-scope variables (saved_phase sentinel 255) mentioned by ZERO surviving live clauses!
+	// Skip when a DRAT proof stream is attached to keep the proof 100% untouched.
+	if s.*.proof == 0 then
+		local vals = s.*.val as *const u8
+		local ph = s.*.saved_phase as *u8
+		local v: u32 = 0
+		while v < nv do
+			if (ph[v] == 255) and (live[v] == 0) then
+				if vals[v] == abi.VAL_UNDEF then
+					_enqueue(s, (v << 1) | 1, abi.CREF_NONE)
+				end
+				ph[v] = abi.VAL_FALSE
+				_heap_remove(s, v)
+			end
+			v = v + 1
+		end
+	end
 	return true
 end
 
@@ -1007,6 +1066,14 @@ export function scope_pop(s: *abi.SatSolver): bool
 	local sc = s.*.scopes as *const u32
 	local act_var = sc[nlen]
 	s.*.scopes_len = nlen
+	// Mark every variable allocated inside this popped scope as a dead-pop candidate (saved_phase 255).
+	local ph = s.*.saved_phase as *u8
+	local nv = s.*.num_vars
+	local mv: u32 = act_var + 1
+	while mv < nv do
+		ph[mv] = 255
+		mv = mv + 1
+	end
 	// Permanently falsify popped scope activation var at level 0 to deactivate scoped clauses.
 	local unit_lit: u32 = (act_var << 1) | 1
 	if s.*.unsat_permanent ~= 0 then
@@ -1025,6 +1092,14 @@ export function scope_pop(s: *abi.SatSolver): bool
 	if _propagate(s) ~= abi.CREF_NONE then
 		s.*.unsat_permanent = 1
 		_drat_emit(s, false, 0 as *const u32, 0)
+		return true
+	end
+	// Amortized level-0 compaction: trigger once per 64 newly allocated variables (or large popped scope).
+	local span = s.*.num_vars - act_var
+	if (span >= 64) or (((s.*.num_vars - 1) >> 6) > (act_var >> 6)) then
+		if not _compact_clauses(s) then
+			return false
+		end
 	end
 	return true
 end
