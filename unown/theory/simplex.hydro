@@ -42,9 +42,12 @@ struct ArithVar
 	lo_reason: u32 // SAT lit that forced lo, or LIT_TRUE if unconditional
 	has_hi:    u32
 	hi_reason: u32 // SAT lit that forced hi, or LIT_TRUE if unconditional
-	val:       abi.DeltaRat
-	lo:        abi.DeltaRat
-	hi:        abi.DeltaRat
+	val:           abi.DeltaRat
+	lo:            abi.DeltaRat
+	hi:            abi.DeltaRat
+	col_rows:      u64 // *u32: row indices r where this var appears in rs[r].entries
+	col_rows_len:  u32
+	col_rows_cap:  u32
 end
 
 // Sparse tableau row entry: coeff * var
@@ -155,6 +158,86 @@ function _grow_bytes(a: *seg.SegAlloc, old: *u8, old_cap: u32, req: u32, elem_sz
 		return 0 as *u8, old_cap
 	end
 	return np, ncap
+end
+
+// ============================================================================
+// Column Occurrence Lists & Unit-Rational Fast-Path Helpers
+// ============================================================================
+
+function _col_add(st: *abi.ArithState, vid: u32, rid: u32): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	local vs = st.*.vars as *ArithVar
+	local np, nc = _grow_bytes(a, vs[vid].col_rows as *u8, vs[vid].col_rows_cap, vs[vid].col_rows_len + 1, 4)
+	if (np as u64) == 0 then
+		return false
+	end
+	vs = st.*.vars as *ArithVar
+	vs[vid].col_rows = np as u64
+	vs[vid].col_rows_cap = nc
+	local col = np as *u32
+	local idx = vs[vid].col_rows_len
+	col[idx] = rid
+	vs[vid].col_rows_len = idx + 1
+	return true
+end
+
+function _col_del(st: *abi.ArithState, vid: u32, rid: u32)
+	local vs = st.*.vars as *ArithVar
+	local n = vs[vid].col_rows_len
+	if n == 0 then
+		return
+	end
+	local col = vs[vid].col_rows as *u32
+	local i: u32 = 0
+	while i < n do
+		if col[i] == rid then
+			local last = n - 1
+			if i ~= last then
+				col[i] = col[last]
+			end
+			vs[vid].col_rows_len = last
+			return
+		end
+		i = i + 1
+	end
+end
+
+function _col_rename(st: *abi.ArithState, vid: u32, old_rid: u32, new_rid: u32)
+	local vs = st.*.vars as *ArithVar
+	local n = vs[vid].col_rows_len
+	local col = vs[vid].col_rows as *u32
+	local i: u32 = 0
+	while i < n do
+		if col[i] == old_rid then
+			col[i] = new_rid
+			return
+		end
+		i = i + 1
+	end
+end
+
+function _br_unit_sign(r: *const abi.BigRat): i32
+	if (r.*.n_sign == 0) or (r.*.n_len ~= 0) or (r.*.n_val ~= 1) then
+		return 0
+	end
+	if (r.*.d_sign ~= 1) or (r.*.d_len ~= 0) or (r.*.d_val ~= 1) then
+		return 0
+	end
+	if r.*.n_sign == 1 then
+		return 1
+	end
+	if r.*.n_sign == -1 then
+		return -1
+	end
+	return 0
+end
+
+// dst += y (exact DeltaRat addition without br_mul scratch)
+function _dr_add(a: *seg.SegAlloc, dst: *abi.DeltaRat, x: *const abi.DeltaRat, y: *const abi.DeltaRat): bool
+	if not bn.br_add(a, bn.dr_v(dst), bn.dr_v_c(x), bn.dr_v_c(y)) then
+		return false
+	end
+	return bn.br_add(a, bn.dr_d(dst), bn.dr_d_c(x), bn.dr_d_c(y))
 end
 
 // ============================================================================
@@ -300,6 +383,7 @@ function _free_contents(st: *abi.ArithState)
 			bn.dr_free(a, &vs[i].val)
 			bn.dr_free(a, &vs[i].lo)
 			bn.dr_free(a, &vs[i].hi)
+			seg.seg_free(a, vs[i].col_rows as *u8)
 			i = i + 1
 		end
 		seg.seg_free(a, st.*.vars as *u8)
@@ -493,21 +577,8 @@ export function pop(st: *abi.ArithState)
 		if vs[v].is_basic == 0 then
 			local rs_c = st.*.rows as *const TableauRow
 			local found: u32 = abi.ID_NONE
-			local r: u32 = 0
-			while r < st.*.rows_len do
-				local es_search = rs_c[r].entries as *const RowEntry
-				local k: u32 = 0
-				while k < rs_c[r].len do
-					if (es_search[k].var_id == v) and (not bn.br_is_zero(&es_search[k].coeff)) then
-						found = r
-						break
-					end
-					k = k + 1
-				end
-				if found ~= abi.ID_NONE then
-					break
-				end
-				r = r + 1
+			if vs[v].col_rows_len > 0 then
+				found = (vs[v].col_rows as *const u32)[0]
 			end
 			if found ~= abi.ID_NONE then
 				local bvar = rs_c[found].basic_var
@@ -535,6 +606,7 @@ export function pop(st: *abi.ArithState)
 					local es_rm = rs_m[rid].entries as *RowEntry
 					local j: u32 = 0
 					while j < rs_m[rid].len do
+						_col_del(st, es_rm[j].var_id, rid)
 						bn.br_free(a, &es_rm[j].coeff)
 						j = j + 1
 					end
@@ -543,7 +615,14 @@ export function pop(st: *abi.ArithState)
 				local last_r = st.*.rows_len - 1
 				if rid ~= last_r then
 					rs_m[rid] = rs_m[last_r]
-					vs[rs_m[rid].basic_var].row_id = rid
+					local moved_bvar = rs_m[rid].basic_var
+					vs[moved_bvar].row_id = rid
+					local moved_es = rs_m[rid].entries as *const RowEntry
+					local mj: u32 = 0
+					while mj < rs_m[rid].len do
+						_col_rename(st, moved_es[mj].var_id, last_r, rid)
+						mj = mj + 1
+					end
 				end
 				rs_m[last_r].basic_var = 0
 				rs_m[last_r].len = 0
@@ -557,6 +636,7 @@ export function pop(st: *abi.ArithState)
 		bn.dr_free(a, &vs[v].val)
 		bn.dr_free(a, &vs[v].lo)
 		bn.dr_free(a, &vs[v].hi)
+		seg.seg_free(a, vs[v].col_rows as *u8)
 		st.*.vars_len = v
 	end
 end
@@ -623,6 +703,9 @@ function _new_var(st: *abi.ArithState, term_id: u32, is_int: u32): u32
 	bn.dr_init(&vs[vid].val)
 	bn.dr_init(&vs[vid].lo)
 	bn.dr_init(&vs[vid].hi)
+	vs[vid].col_rows = 0
+	vs[vid].col_rows_len = 0
+	vs[vid].col_rows_cap = 0
 	st.*.vars_len = vid + 1
 	return vid
 end
@@ -782,6 +865,11 @@ function _add_slack_var(st: *abi.ArithState, e: *const LinExpr, is_int: u32): u3
 			dst_e[i]._pad = 0
 			bn.br_init(&dst_e[i].coeff)
 			if not bn.br_copy(a, &dst_e[i].coeff, &src_e[i].coeff) then
+				rows[rid].len = i + 1
+				st.*.oom = 1
+				return abi.ID_NONE
+			end
+			if not _col_add(st, src_e[i].var_id, rid) then
 				rows[rid].len = i + 1
 				st.*.oom = 1
 				return abi.ID_NONE
@@ -2011,8 +2099,11 @@ function _update_nonbasic(st: *abi.ArithState, nb_var: u32, new_val: *const abi.
 	local a = st.*.alloc as *seg.SegAlloc
 	local vs = st.*.vars as *ArithVar
 	local delta: abi.DeltaRat
+	local neg_delta: abi.DeltaRat
 	bn.dr_init(&delta)
+	bn.dr_init(&neg_delta)
 	defer bn.dr_free(a, &delta)
+	defer bn.dr_free(a, &neg_delta)
 	if not bn.dr_sub(a, &delta, new_val, &vs[nb_var].val) then
 		st.*.oom = 1
 		return false
@@ -2024,15 +2115,33 @@ function _update_nonbasic(st: *abi.ArithState, nb_var: u32, new_val: *const abi.
 		st.*.oom = 1
 		return false
 	end
+	if not bn.dr_copy(a, &neg_delta, &delta) then
+		st.*.oom = 1
+		return false
+	end
+	bn.br_neg(bn.dr_v(&neg_delta))
+	bn.br_neg(bn.dr_d(&neg_delta))
 	local rs = st.*.rows as *const TableauRow
-	local r: u32 = 0
-	while r < st.*.rows_len do
+	local col = vs[nb_var].col_rows as *const u32
+	local clen = vs[nb_var].col_rows_len
+	local ci: u32 = 0
+	while ci < clen do
+		local r = col[ci]
 		local es = rs[r].entries as *const RowEntry
 		local k: u32 = 0
 		while k < rs[r].len do
 			if es[k].var_id == nb_var then
 				local bvar = rs[r].basic_var
-				if not bn.dr_add_mul(a, &vs[bvar].val, &delta, &es[k].coeff) then
+				local us = _br_unit_sign(&es[k].coeff)
+				local ok_u = false
+				if us > 0 then
+					ok_u = _dr_add(a, &vs[bvar].val, &vs[bvar].val, &delta)
+				elseif us < 0 then
+					ok_u = _dr_add(a, &vs[bvar].val, &vs[bvar].val, &neg_delta)
+				else
+					ok_u = bn.dr_add_mul(a, &vs[bvar].val, &delta, &es[k].coeff)
+				end
+				if not ok_u then
 					st.*.oom = 1
 					return false
 				end
@@ -2040,7 +2149,7 @@ function _update_nonbasic(st: *abi.ArithState, nb_var: u32, new_val: *const abi.
 			end
 			k = k + 1
 		end
-		r = r + 1
+		ci = ci + 1
 	end
 	return true
 end
@@ -2057,7 +2166,10 @@ function _row_find(row: *const TableauRow, vid: u32): u32
 	return abi.ID_NONE
 end
 
-function _row_add_entry(a: *seg.SegAlloc, row: *TableauRow, vid: u32, coeff: *const abi.BigRat): bool
+function _row_add_entry(st: *abi.ArithState, rid: u32, vid: u32, coeff: *const abi.BigRat): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	local rs = st.*.rows as *TableauRow
+	local row = &rs[rid]
 	if bn.br_is_zero(coeff) then
 		return true
 	end
@@ -2075,6 +2187,7 @@ function _row_add_entry(a: *seg.SegAlloc, row: *TableauRow, vid: u32, coeff: *co
 					es[i] = es[last]
 				end
 				row.*.len = last
+				_col_del(st, vid, rid)
 			end
 			return true
 		end
@@ -2092,6 +2205,10 @@ function _row_add_entry(a: *seg.SegAlloc, row: *TableauRow, vid: u32, coeff: *co
 	es[idx]._pad = 0
 	bn.br_init(&es[idx].coeff)
 	if not bn.br_copy(a, &es[idx].coeff, coeff) then
+		bn.br_free(a, &es[idx].coeff)
+		return false
+	end
+	if not _col_add(st, vid, rid) then
 		bn.br_free(a, &es[idx].coeff)
 		return false
 	end
@@ -2116,77 +2233,136 @@ function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_v
 	local inv_a: abi.BigRat
 	local neg_inv: abi.BigRat
 	local one: abi.BigRat
+	local c_rj: abi.BigRat
+	local prod: abi.BigRat
+	local neg_c: abi.BigRat
 	local diff_i: abi.DeltaRat
 	local theta: abi.DeltaRat
+	local neg_theta: abi.DeltaRat
 	bn.br_init(&a_ij)
 	bn.br_init(&inv_a)
 	bn.br_init(&neg_inv)
 	bn.br_init(&one)
+	bn.br_init(&c_rj)
+	bn.br_init(&prod)
+	bn.br_init(&neg_c)
 	bn.dr_init(&diff_i)
 	bn.dr_init(&theta)
+	bn.dr_init(&neg_theta)
 	defer bn.br_free(a, &a_ij)
 	defer bn.br_free(a, &inv_a)
 	defer bn.br_free(a, &neg_inv)
 	defer bn.dr_free(a, &diff_i)
 	defer bn.dr_free(a, &theta)
+	defer bn.dr_free(a, &neg_theta)
+	defer bn.br_free(a, &c_rj)
+	defer bn.br_free(a, &prod)
+	defer bn.br_free(a, &neg_c)
 	local _o = bn.br_set_i64(a, &one, 1, 1)
 
 	local es = rs[rid].entries as *RowEntry
-	if (not bn.br_copy(a, &a_ij, &es[pos].coeff)) or (not bn.br_div(a, &inv_a, &one, &a_ij)) then
+	local ua = _br_unit_sign(&es[pos].coeff)
+	if ua ~= 0 then
+		if (not bn.br_set_i64(a, &inv_a, ua as i64, 1)) or (not bn.br_set_i64(a, &neg_inv, (0 - ua) as i64, 1)) then
+			st.*.oom = 1
+			return false
+		end
+		if ua > 0 then
+			if not bn.dr_sub(a, &theta, target_val, &vs[i_var].val) then
+				st.*.oom = 1
+				return false
+			end
+		else
+			if not bn.dr_sub(a, &theta, &vs[i_var].val, target_val) then
+				st.*.oom = 1
+				return false
+			end
+		end
+	else
+		if (not bn.br_copy(a, &a_ij, &es[pos].coeff)) or (not bn.br_div(a, &inv_a, &one, &a_ij)) then
+			st.*.oom = 1
+			return false
+		end
+		if (not bn.br_copy(a, &neg_inv, &inv_a)) or (not bn.dr_sub(a, &diff_i, target_val, &vs[i_var].val)) then
+			st.*.oom = 1
+			return false
+		end
+		bn.br_neg(&neg_inv)
+		if not bn.dr_add_mul(a, &theta, &diff_i, &inv_a) then
+			st.*.oom = 1
+			return false
+		end
+	end
+	if (not bn.dr_copy(a, &neg_theta, &theta)) then
 		st.*.oom = 1
 		return false
 	end
-	if (not bn.br_copy(a, &neg_inv, &inv_a)) or (not bn.dr_sub(a, &diff_i, target_val, &vs[i_var].val)) then
-		st.*.oom = 1
-		return false
-	end
-	bn.br_neg(&neg_inv)
-	if not bn.dr_add_mul(a, &theta, &diff_i, &inv_a) then
-		st.*.oom = 1
-		return false
-	end
+	bn.br_neg(bn.dr_v(&neg_theta))
+	bn.br_neg(bn.dr_d(&neg_theta))
 
 	// Update values: val[i_var] = target_val, val[j_var] += theta, and for all other rows r containing j_var: val[b_r] += a_{r,j} * theta!
 	if not bn.dr_copy(a, &vs[i_var].val, target_val) then
 		st.*.oom = 1
 		return false
 	end
-	if not bn.dr_add_mul(a, &vs[j_var].val, &theta, &one) then
+	if not _dr_add(a, &vs[j_var].val, &vs[j_var].val, &theta) then
 		st.*.oom = 1
 		return false
 	end
-	local r: u32 = 0
-	while r < st.*.rows_len do
+	local colj = vs[j_var].col_rows as *const u32
+	local colj_len = vs[j_var].col_rows_len
+	local ci: u32 = 0
+	while ci < colj_len do
+		local r = colj[ci]
 		if r ~= rid then
 			local p2 = _row_find(&rs[r], j_var)
 			if p2 ~= abi.ID_NONE then
-				local re2 = (rs[r].entries as *const RowEntry)[p2]
-				if not bn.dr_add_mul(a, &vs[rs[r].basic_var].val, &theta, &re2.coeff) then
+				local re_es = rs[r].entries as *const RowEntry
+				local coeff_rj = &re_es[p2].coeff
+				local bvar = rs[r].basic_var
+				local us = _br_unit_sign(coeff_rj)
+				local ok_u = false
+				if us > 0 then
+					ok_u = _dr_add(a, &vs[bvar].val, &vs[bvar].val, &theta)
+				elseif us < 0 then
+					ok_u = _dr_add(a, &vs[bvar].val, &vs[bvar].val, &neg_theta)
+				else
+					ok_u = bn.dr_add_mul(a, &vs[bvar].val, &theta, coeff_rj)
+				end
+				if not ok_u then
 					st.*.oom = 1
 					return false
 				end
 			end
 		end
-		r = r + 1
+		ci = ci + 1
 	end
 
 	// Rewrite pivot row rid: x_j = (1/a_ij) * x_i + sum_{k != j} (-a_ik / a_ij) * x_k
 	// Remove j_var from rs[rid], multiply remaining entries by (-1/a_ij), insert (i_var, 1/a_ij)!
 	bn.br_free(a, &es[pos].coeff)
+	_col_del(st, j_var, rid)
 	local last = rs[rid].len - 1
 	if pos ~= last then
 		es[pos] = es[last]
 	end
 	rs[rid].len = last
 	local k: u32 = 0
-	while k < rs[rid].len do
-		if not bn.br_mul(a, &es[k].coeff, &es[k].coeff, &neg_inv) then
-			st.*.oom = 1
-			return false
+	if ua == 0 then
+		while k < rs[rid].len do
+			if not bn.br_mul(a, &es[k].coeff, &es[k].coeff, &neg_inv) then
+				st.*.oom = 1
+				return false
+			end
+			k = k + 1
 		end
-		k = k + 1
+	elseif ua > 0 then
+		while k < rs[rid].len do
+			bn.br_neg(&es[k].coeff)
+			k = k + 1
+		end
 	end
-	if not _row_add_entry(a, &rs[rid], i_var, &inv_a) then
+	if not _row_add_entry(st, rid, i_var, &inv_a) then
 		st.*.oom = 1
 		return false
 	end
@@ -2199,43 +2375,52 @@ function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_v
 	// Substitute x_j in every other row r containing j_var!
 	local piv_es = rs[rid].entries as *const RowEntry
 	local piv_len = rs[rid].len
-	r = 0
-	while r < st.*.rows_len do
-		if r ~= rid then
-			local p2 = _row_find(&rs[r], j_var)
-			if p2 ~= abi.ID_NONE then
-				local r_es = rs[r].entries as *RowEntry
-				local c_rj: abi.BigRat
-				bn.br_init(&c_rj)
-				if not bn.br_copy(a, &c_rj, &r_es[p2].coeff) then
-					bn.br_free(a, &c_rj)
-					st.*.oom = 1
-					return false
-				end
-				bn.br_free(a, &r_es[p2].coeff)
-				local rlast = rs[r].len - 1
-				if p2 ~= rlast then
-					r_es[p2] = r_es[rlast]
-				end
-				rs[r].len = rlast
-
-				k = 0
-				while k < piv_len do
-					local prod: abi.BigRat
-					bn.br_init(&prod)
-					local ok_p = bn.br_mul(a, &prod, &c_rj, &piv_es[k].coeff) and _row_add_entry(a, &rs[r], piv_es[k].var_id, &prod)
-					bn.br_free(a, &prod)
-					if not ok_p then
-						bn.br_free(a, &c_rj)
-						st.*.oom = 1
-						return false
-					end
-					k = k + 1
-				end
-				bn.br_free(a, &c_rj)
-			end
+	vs = st.*.vars as *ArithVar
+	while vs[j_var].col_rows_len > 0 do
+		local r = (vs[j_var].col_rows as *const u32)[0]
+		local p2 = _row_find(&rs[r], j_var)
+		if p2 == abi.ID_NONE then
+			_col_del(st, j_var, r)
+			continue
 		end
-		r = r + 1
+		local r_es = rs[r].entries as *RowEntry
+		if not bn.br_copy(a, &c_rj, &r_es[p2].coeff) then
+			st.*.oom = 1
+			return false
+		end
+		bn.br_free(a, &r_es[p2].coeff)
+		local rlast = rs[r].len - 1
+		if p2 ~= rlast then
+			r_es[p2] = r_es[rlast]
+		end
+		rs[r].len = rlast
+		_col_del(st, j_var, r)
+
+		k = 0
+		while k < piv_len do
+			local pv_var = piv_es[k].var_id
+			local psgn = _br_unit_sign(&piv_es[k].coeff)
+			local ok_k = false
+			if psgn == 1 then
+				ok_k = _row_add_entry(st, r, pv_var, &c_rj)
+			elseif psgn == -1 then
+				ok_k = bn.br_copy(a, &neg_c, &c_rj)
+				if ok_k then
+					bn.br_neg(&neg_c)
+					ok_k = _row_add_entry(st, r, pv_var, &neg_c)
+				end
+			else
+				ok_k = bn.br_mul(a, &prod, &c_rj, &piv_es[k].coeff)
+				if ok_k then
+					ok_k = _row_add_entry(st, r, pv_var, &prod)
+				end
+			end
+			if not ok_k then
+				st.*.oom = 1
+				return false
+			end
+			k = k + 1
+		end
 	end
 
 	st.*.pivots_run = st.*.pivots_run + 1
@@ -2390,16 +2575,7 @@ end
 // Dual Simplex feasibility loop (Bland's rule).
 // Returns: ARITH_SAT, ARITH_REFINED (Farkas conflict emitted), ARITH_UNSAT (empty conflict), ARITH_UNKNOWN, ARITH_ERR
 function _col_freq(st: *const abi.ArithState, var_id: u32): u32
-	local rs = st.*.rows as *const TableauRow
-	local r: u32 = 0
-	local cnt: u32 = 0
-	while r < st.*.rows_len do
-		if _row_find(&rs[r], var_id) ~= abi.ID_NONE then
-			cnt = cnt + 1
-		end
-		r = r + 1
-	end
-	return cnt
+	return ((st.*.vars as *const ArithVar)[var_id]).col_rows_len
 end
 
 function _simplex_solve(st: *abi.ArithState): u32
@@ -4333,8 +4509,11 @@ function _opt_ratio(st: *abi.ArithState, j: u32, dir: i32, out_theta: *abi.Delta
 	end
 
 	local rs = st.*.rows as *const TableauRow
-	local r: u32 = 0
-	while r < st.*.rows_len do
+	local col = vs[j].col_rows as *const u32
+	local clen = vs[j].col_rows_len
+	local ci: u32 = 0
+	while ci < clen do
+		local r = col[ci]
 		local es = rs[r].entries as *const RowEntry
 		local rlen = rs[r].len
 		local pos: u32 = abi.ID_NONE
@@ -4427,7 +4606,7 @@ function _opt_ratio(st: *abi.ArithState, j: u32, dir: i32, out_theta: *abi.Delta
 				end
 			end
 		end
-		r = r + 1
+		ci = ci + 1
 	end
 
 	if not has_best then
