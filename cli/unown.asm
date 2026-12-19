@@ -5,6 +5,9 @@ import "std/host_exe.asm" as host
 import "std/os/io.asm" as osio
 import "std/os/fs.asm" as osfs
 import "std/os/vm.asm" as osvm
+import "std/atomic.asm" as satom
+import "std/os/sync.asm" as ossync
+import "std/os/thread.asm" as osthr
 import "std/alloc/seg.asm" as seg
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
@@ -22,7 +25,9 @@ import "build/asm/unown/proof/dt_eval.asm" as dteval
 import "build/asm/unown/proof/str_eval.asm" as streval
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/sat/cdcl.asm" as cdcl
+import "build/asm/unown/sat/inproc.asm" as inproc
 import "build/asm/unown/sat/dimacs.asm" as dimacs
+import "build/asm/unown/host/portfolio.asm" as portfolio
 import "build/asm/unown/theory/euf.asm" as euf
 import "build/asm/unown/theory/bus.asm" as tbus
 import "build/asm/unown/theory/dt.asm" as tdt
@@ -52,6 +57,9 @@ main:
 emit osio.text
 emit osfs.text
 emit osvm.text
+emit satom.text
+emit ossync.text
+emit osthr.text
 emit seg.text
 emit smem.text
 emit sfmt.text
@@ -74,7 +82,9 @@ emit streval.text
 emit streval.rodata
 emit mchk.text
 emit cdcl.text
+emit inproc.text
 emit dimacs.text
+emit portfolio.text
 emit euf.text
 emit tbus.text
 emit tdt.text

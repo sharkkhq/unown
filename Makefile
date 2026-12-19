@@ -42,7 +42,9 @@ HYDRO_SRCS := \
 	unown/proof/str_eval.hydro \
 	unown/proof/model_check.hydro \
 	unown/sat/cdcl.hydro \
+	unown/sat/inproc.hydro \
 	unown/sat/dimacs.hydro \
+	unown/host/portfolio.hydro \
 	unown/theory/euf.hydro \
 	unown/theory/bus.hydro \
 	unown/theory/dt.hydro \
@@ -238,6 +240,21 @@ $(BUILD_DIR)/asm/unown/smt2/parser.asm: unown/smt2/parser.hydro \
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
+$(BUILD_DIR)/asm/unown/sat/inproc.asm: unown/sat/inproc.hydro \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
+$(BUILD_DIR)/asm/unown/host/portfolio.asm: unown/host/portfolio.hydro \
+		unown/host/os_bridge.asm \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/sat/inproc.asm \
+		$(BUILD_DIR)/asm/unown/proof/drat.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
 $(BUILD_DIR)/asm/cli/main.asm: cli/main.hydro \
 		$(BUILD_DIR)/asm/unown/core/arena.asm \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
@@ -245,7 +262,9 @@ $(BUILD_DIR)/asm/cli/main.asm: cli/main.hydro \
 		$(BUILD_DIR)/asm/unown/smt2/lexer.asm \
 		$(BUILD_DIR)/asm/unown/proof/drat.asm \
 		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/sat/inproc.asm \
 		$(BUILD_DIR)/asm/unown/sat/dimacs.asm \
+		$(BUILD_DIR)/asm/unown/host/portfolio.asm \
 		$(BUILD_DIR)/asm/unown/smt2/session.asm \
 		$(BUILD_DIR)/asm/unown/smt2/parser.asm \
 		$(HYDRO)
@@ -287,6 +306,7 @@ test: build check
 	bash tests/test_m9a.sh
 	bash tests/test_m9b.sh
 	bash tests/test_m9c.sh
+	bash tests/test_m10.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown

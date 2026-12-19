@@ -14,8 +14,10 @@ import "build/asm/unown/smt2/lexer.asm" as lexer
 import "build/asm/unown/smt2/session.asm" as smtsess
 import "build/asm/unown/smt2/parser.asm" as smtparse
 import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/sat/inproc.asm" as inproc
 import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/sat/dimacs.asm" as dimacs
+import "build/asm/unown/host/portfolio.asm" as portfolio
 
 region text
 
@@ -55,12 +57,12 @@ function _write_u64(fd: i64, val: u64)
 end
 
 function _print_version()
-	local msg = "unown 0.1.0 (M2 — pure Sapphire/Hydro SMT/SAT solver)\n"
+	local msg = "unown 1.0.0 (M10 — pure Sapphire/Hydro Total SMT/SAT solver)\n"
 	_write_cstr(1, &msg[0])
 end
 
 function _print_help()
-	local msg = "Unown — Pure-Sapphire / Hydro Total SMT Solver\nUsage:\n  unown [options] [<file.smt2|file.cnf>]\n\nOptions:\n  -h, --help         Show this help\n  -V, --version      Show version\n  -smt2              SMT-LIB 2.6 input mode (default)\n  -dimacs, --dimacs  DIMACS CNF SAT mode\n  --check-drat       Record & independently verify DRAT proof on UNSAT\n  --drat <file>      Write ASCII DRAT proof to file on UNSAT\n  --stats            Print solver statistics\n  -in, -             Read input from stdin\n"
+	local msg = "Unown — Pure-Sapphire / Hydro Total SMT Solver\nUsage:\n  unown [options] [<file.smt2|file.cnf>]\n\nOptions:\n  -h, --help         Show this help\n  -V, --version      Show version\n  -smt2              SMT-LIB 2.6 input mode (default)\n  -dimacs, --dimacs  DIMACS CNF SAT mode\n  -j, --threads <N>  Parallel portfolio workers for DIMACS SAT (0=auto, default=1)\n  --no-inproc        Disable SAT inprocessing (FLP/Vivification/Subsumption/BVE)\n  --check-drat       Record & independently verify DRAT proof on UNSAT\n  --drat <file>      Write ASCII DRAT proof to file on UNSAT\n  --stats            Print solver statistics\n  -in, -             Read input from stdin\n"
 	_write_cstr(1, &msg[0])
 end
 
@@ -181,7 +183,10 @@ function _print_sat_stats(s: *const abi.SatSolver)
 end
 
 // Execute DIMACS CNF SAT mode with mandatory independent model checking & optional DRAT verification.
-function _run_dimacs(src: *const u8, len: usize, check_drat: bool, drat_path: *const u8, show_stats: bool): i64
+function _run_dimacs(src: *const u8, len: usize, drat_path: *const u8, flags: u32, threads: u32): i64
+	local check_drat = (flags & 1) ~= 0
+	local show_stats = (flags & 2) ~= 0
+	local no_inproc = (flags & 4) ~= 0
 	local alloc: seg.SegAlloc
 	if not host.host_seg_init(&alloc) then
 		local e0 = "error: allocator initialization failed\n"
@@ -201,6 +206,96 @@ function _run_dimacs(src: *const u8, len: usize, check_drat: bool, drat_path: *c
 		return 1
 	end
 
+	// Multi-threaded parallel portfolio path when `-j N` / `--threads N` requests >= 2 workers (or 0=auto with >1 cores)!
+	local eff_threads = portfolio.resolve_threads(threads)
+	if (threads ~= 1) and (eff_threads > 1) then
+		local pflags: u32 = 0
+		if check_drat then
+			pflags = pflags | 1
+		end
+		if no_inproc then
+			pflags = pflags | 2
+		end
+		if (drat_path as u64) ~= 0 then
+			pflags = pflags | 4
+		end
+		local pres: portfolio.PortfolioResult
+		local mbuf_raw, nvars = portfolio.solve_log(&alloc, &log, max_vars, eff_threads, pflags, &pres)
+		if show_stats then
+			local l1 = "c portfolio_winner "
+			local l2 = "\nc conflicts        "
+			local l3 = "\nc decisions        "
+			local l4 = "\nc propagations     "
+			local l5 = "\nc restarts         "
+			local l6 = "\nc inproc_rounds    "
+			local nl = "\n"
+			_write_cstr(1, &l1[0])
+			_write_u64(1, pres.winner_id as u64)
+			_write_cstr(1, &l2[0])
+			_write_u64(1, pres.conflicts)
+			_write_cstr(1, &l3[0])
+			_write_u64(1, pres.decisions)
+			_write_cstr(1, &l4[0])
+			_write_u64(1, pres.propagations)
+			_write_cstr(1, &l5[0])
+			_write_u64(1, pres.restarts)
+			_write_cstr(1, &l6[0])
+			_write_u64(1, pres.inproc_rounds)
+			_write_cstr(1, &nl[0])
+		end
+		if pres.status == abi.STATUS_SAT then
+			if (pres.num_vars > 0) and (((mbuf_raw as u64) == 0) or (nvars ~= pres.num_vars)) then
+				if (mbuf_raw as u64) ~= 0 then
+					seg.seg_free(&alloc, mbuf_raw)
+				end
+				local em0 = "error: failed to capture portfolio SAT model\n"
+				_write_cstr(2, &em0[0])
+				return 1
+			end
+			local mbuf, mlen = dimacs.format_model(mbuf_raw as *const u8, nvars, &alloc)
+			seg.seg_free(&alloc, mbuf_raw)
+			if (mbuf as u64) == 0 then
+				local em1 = "error: failed to format SAT model\n"
+				_write_cstr(2, &em1[0])
+				return 1
+			end
+			local s_sat_p = "s SATISFIABLE\n"
+			_write_cstr(1, &s_sat_p[0])
+			_write_str(1, mbuf, mlen)
+			seg.seg_free(&alloc, mbuf)
+			return 0
+		elseif pres.status == abi.STATUS_UNSAT then
+			if (drat_path as u64) ~= 0 then
+				if pres.drat_buf == 0 then
+					local ef0 = "error: failed to format portfolio DRAT proof\n"
+					_write_cstr(2, &ef0[0])
+					return 1
+				end
+				local wrc0 = host.write_file(drat_path, pres.drat_buf as *const u8, pres.drat_len as usize)
+				seg.seg_free(&alloc, pres.drat_buf as *u8)
+				if wrc0 < 0 then
+					local ew0 = "error: failed to write DRAT proof file\n"
+					_write_cstr(2, &ew0[0])
+					return 1
+				end
+			elseif pres.drat_buf ~= 0 then
+				seg.seg_free(&alloc, pres.drat_buf as *u8)
+			end
+			local s_unsat_p = "s UNSATISFIABLE\n"
+			_write_cstr(1, &s_unsat_p[0])
+			return 0
+		end
+		if (mbuf_raw as u64) ~= 0 then
+			seg.seg_free(&alloc, mbuf_raw)
+		end
+		if pres.drat_buf ~= 0 then
+			seg.seg_free(&alloc, pres.drat_buf as *u8)
+		end
+		local s_unk_p = "s UNKNOWN\n"
+		_write_cstr(1, &s_unk_p[0])
+		return 0
+	end
+
 	local record_drat = check_drat or ((drat_path as u64) ~= 0)
 	local proof: abi.DratProof
 	drat.proof_init(&proof, &alloc, record_drat)
@@ -209,6 +304,9 @@ function _run_dimacs(src: *const u8, len: usize, check_drat: bool, drat_path: *c
 	local solver: abi.SatSolver
 	sat.init(&solver, &alloc)
 	defer sat.destroy(&solver)
+	if no_inproc then
+		sat.set_inproc_disabled(&solver, true)
+	end
 	if record_drat then
 		sat.set_proof(&solver, &proof)
 	end
@@ -233,7 +331,7 @@ function _run_dimacs(src: *const u8, len: usize, check_drat: bool, drat_path: *c
 		ci = ci + 1
 	end
 
-	local status = sat.solve(&solver)
+	local status = inproc.solve(&solver, not no_inproc)
 	if show_stats then
 		_print_sat_stats(&solver)
 	end
@@ -296,6 +394,8 @@ export function unown_main(argc: i64, argv: **const u8): i64
 	local dimacs_mode = false
 	local check_drat = false
 	local show_stats = false
+	local no_inproc = false
+	local threads: u32 = 1
 	local i: i64 = 1
 
 	local f_h = "-h"
@@ -308,6 +408,9 @@ export function unown_main(argc: i64, argv: **const u8): i64
 	local f_cdrat = "--check-drat"
 	local f_drat = "--drat"
 	local f_stats = "--stats"
+	local f_noinp = "--no-inproc"
+	local f_j = "-j"
+	local f_thr = "--threads"
 	local f_in = "-in"
 	local f_dash = "-"
 
@@ -325,6 +428,23 @@ export function unown_main(argc: i64, argv: **const u8): i64
 			dimacs_mode = true
 		elseif _cstr_eq(arg, &f_cdrat[0], 12) then
 			check_drat = true
+		elseif _cstr_eq(arg, &f_noinp[0], 11) then
+			no_inproc = true
+		elseif _cstr_eq(arg, &f_j[0], 2) or _cstr_eq(arg, &f_thr[0], 9) then
+			if (i + 1) >= argc then
+				local ej = "error: --threads requires a thread count\n"
+				_write_cstr(2, &ej[0])
+				return 1
+			end
+			i = i + 1
+			local tstr = argv[i]
+			local tval, tok = sfmt.parse_u64(tstr, _cstr_len(tstr))
+			if (not tok) or (tval > 64) then
+				local ej2 = "error: invalid --threads count\n"
+				_write_cstr(2, &ej2[0])
+				return 1
+			end
+			threads = tval as u32
 		elseif _cstr_eq(arg, &f_drat[0], 6) then
 			if (i + 1) >= argc then
 				local em = "error: --drat requires a file path\n"
@@ -376,7 +496,17 @@ export function unown_main(argc: i64, argv: **const u8): i64
 	end
 
 	if dimacs_mode then
-		return _run_dimacs(src, slen, check_drat, drat_path, show_stats)
+		local dflags: u32 = 0
+		if check_drat then
+			dflags = dflags | 1
+		end
+		if show_stats then
+			dflags = dflags | 2
+		end
+		if no_inproc then
+			dflags = dflags | 4
+		end
+		return _run_dimacs(src, slen, drat_path, dflags, threads)
 	end
 	return _run_smt2(src, slen, check_drat)
 end

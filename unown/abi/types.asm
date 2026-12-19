@@ -347,9 +347,15 @@ struct SatSolver, layout=c
 	unsat_permanent:         u32
 	oom:                     u32
 	assump_active:           u32
+	inproc_disabled:         u32
+	skip_cref:               u32
 	_pad_end:                u32
+	cancel_ptr:              u64
+	seed:                    u64
+	next_inproc:             u64
+	inproc_rounds:           u64
 end
-assert SatSolver.SIZE == 464
+assert SatSolver.SIZE == 504
 
 // ============================================================================
 // M2: Hash-Consed AST DAG, Model Checker & SMT-LIB 2.6 Session Wire Types

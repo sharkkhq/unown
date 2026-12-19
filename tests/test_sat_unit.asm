@@ -6,6 +6,7 @@ import "std/os/fs.asm" as osfs
 import "std/os/vm.asm" as osvm
 import "std/alloc/seg.asm" as seg
 import "std/mem.asm" as smem
+import "std/atomic.asm" as satom
 import "std/fmt.asm" as sfmt
 
 import "unown/host/os_bridge.asm" as host_os
@@ -28,6 +29,7 @@ emit osfs.text
 emit osvm.text
 emit seg.text
 emit smem.text
+emit satom.text
 emit sfmt.text
 emit host_os.text
 

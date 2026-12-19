@@ -8,7 +8,7 @@ TMP="$(mktemp -d /tmp/opencode/unown_m0.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "=== 1. CLI --version & --help ==="
-"$UNOWN" --version | grep -q "unown 0.1.0"
+"$UNOWN" --version | grep -qE "unown [0-9]+\.[0-9]+\.[0-9]+"
 "$UNOWN" --help | grep -q "Unown"
 echo "  PASS: --version & --help"
 

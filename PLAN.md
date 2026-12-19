@@ -158,12 +158,12 @@ L3 (Standalone CLI & portfolio)
   - *(M9C Complete)* Deletion-based MUS Minimal Unsat Cores (`get-unsat-core`, `:minimal-unsat-cores`), DRAT-backed Alethe Proof Certificates (`get-proof`, `:produce-proofs`, freestanding structural self-checker `alethe.verify_syntax`), and Constrained Horn Clauses (`set-logic HORN`, PDR/IC3 inductive invariant synthesizer with half-space & relational MIC generalization, certified `(get-model)` invariants, and BMC counterexample traces).
 - **VAPOR Gate:** Quantified, MaxSMT, unsat-core, and CHC benchmark suites vs Z3 (`0` disagreements).
 
-### M10 — Performance Engineering, Inprocessing & Parallel Portfolio
-- **Modules:** `unown/sat/inproc.hydro`, `unown/host/portfolio.hydro`.
+### M10 — Performance Engineering, Inprocessing & Parallel Portfolio *(Complete)*
+- **Modules:** `unown/sat/inproc.hydro`, `unown/host/portfolio.hydro`, `tools/dashboard_vs_z3.py`.
 - **Features:**
-  - CaDiCaL-grade SAT inprocessing: bounded variable elimination (BVE), subsumption & self-subsumption, vivification, failed-literal probing, chronological backtracking.
-  - Multi-threaded portfolio / cube-and-conquer solving via `std/os/thread.asm`.
-  - Full SMT-COMP performance & soundness regression dashboard comparing Unown vs Z3 & Bitwuzla.
+  - CaDiCaL-grade DRAT RUP-certified SAT inprocessing: failed-literal probing + double-lookahead common consequents, clause vivification (`skip_cref`), forward subsumption + self-subsuming resolution (with learned promotion), and bounded variable elimination (`BVE`) with exact reverse-LIFO witness model reconstruction.
+  - Zero-libc multi-threaded parallel SAT portfolio (`-j` / `--threads <N>`, `0` = auto `cpu_count`) via `std/os/thread.asm` + `std/atomic.asm` acquire/release cooperative cancellation, isolated per-worker `SegAlloc`/`SatSolver`/`DratProof`, diversified worker seeds & BVE parity, and mandatory winning model/DRAT verification.
+  - Full 14-theory Unown-vs-Z3 Wall/CPU/RSS & soundness benchmark dashboard (`tools/dashboard_vs_z3.py`) + Sapphire default-solver integration.
 
 ---
 

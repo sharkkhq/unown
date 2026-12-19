@@ -15,6 +15,7 @@ module_version 0, 1, 0
 import "unown/abi/types.asm" as abi
 import "std/alloc/seg.asm" as seg
 import "std/mem.asm" as smem
+import "std/atomic.asm" as atom
 
 region text
 
@@ -371,6 +372,8 @@ export function init(s: *abi.SatSolver, alloc: *seg.SegAlloc)
 	s.*.cla_inc = 4096
 	s.*.next_reduce = 2000
 	s.*.reduce_interval = 300
+	s.*.next_inproc = 2000
+	s.*.skip_cref = abi.CREF_NONE
 	s.*.luby_index = 1
 end
 
@@ -587,7 +590,7 @@ export function ensure_vars(s: *abi.SatSolver, n: u32): bool
 	local v = old_n
 	while v < n do
 		vals[v] = abi.VAL_UNDEF
-		ph[v] = abi.VAL_FALSE
+		ph[v] = abi.VAL_UNDEF
 		seen[v] = 0
 		lvl[v] = 0
 		rsn[v] = abi.CREF_NONE
@@ -690,11 +693,19 @@ function _propagate(s: *abi.SatSolver): u32
 				wdata[j].cref = raw_cref
 				j = j + 1
 			elseif (raw_cref & 0x80000000) ~= 0 then
-				// Binary clause watch fast-path (binary clauses are never deleted by _reduce_db)
+				// Binary clause watch fast-path (supports lazy deletion & vivification skip_cref!)
 				local bcref = raw_cref & 0x7fffffff
+				local bmeta = cl[bcref + 1]
+				if (bmeta & abi.CLAUSE_DELETED) ~= 0 then
+					// Drop watch for deleted binary clause
+					continue
+				end
 				wdata[j].blocker = blk
 				wdata[j].cref = raw_cref
 				j = j + 1
+				if bcref == s.*.skip_cref then
+					continue
+				end
 				if bv == 0 then
 					// Keep propagated literal at slot 0 so _analyze/_lit_redundant k=1 invariant holds
 					cl[bcref + 3] = blk
@@ -716,6 +727,12 @@ function _propagate(s: *abi.SatSolver): u32
 				local clen = cl[cref]
 				local cmeta = cl[cref + 1]
 				if (cmeta & abi.CLAUSE_DELETED) == 0 then
+					if cref == s.*.skip_cref then
+						wdata[j].blocker = blk
+						wdata[j].cref = raw_cref
+						j = j + 1
+						continue
+					end
 					local cbase = cref + 3
 					if cl[cbase] == false_lit then
 						cl[cbase] = cl[cbase + 1]
@@ -1736,12 +1753,19 @@ end
 function _pick_branch_lit(s: *abi.SatSolver): u32
 	local vals = s.*.val as *const u8
 	local ph = s.*.saved_phase as *const u8
+	local sd = s.*.seed
 	while s.*.heap_len > 0 do
 		local v = _heap_pop(s)
 		if vals[v] == abi.VAL_UNDEF then
 			if ph[v] == abi.VAL_TRUE then
 				return v << 1
+			elseif ph[v] == abi.VAL_FALSE then
+				return (v << 1) | 1
 			else
+				// Diversified initial polarity for portfolio workers (seed == 0 keeps deterministic false!)
+				if (sd == 1) or ((sd >= 2) and ((((v as u64) ^ sd) & 1) ~= 0)) then
+					return v << 1
+				end
 				return (v << 1) | 1
 			end
 		end
@@ -1860,6 +1884,12 @@ export function solve_with_assumptions(s: *abi.SatSolver, assumps: *const u32, n
 				_cancel_until(s, 0)
 				return abi.STATUS_UNKNOWN
 			end
+			if ((s.*.conflicts & 255) == 0) and (s.*.cancel_ptr ~= 0) then
+				if atom.load_acquire_u32(s.*.cancel_ptr as *const u32) ~= 0 then
+					_cancel_until(s, 0)
+					return abi.STATUS_UNKNOWN
+				end
+			end
 
 			local bt_level, lbd = _analyze(s, confl)
 			if s.*.oom ~= 0 then
@@ -1974,6 +2004,154 @@ end
 
 export function unsat_core_ptr(s: *const abi.SatSolver): (*const u32, u32)
 	return s.*.unsat_core as *const u32, s.*.unsat_core_len
+end
+
+// ============================================================================
+// M10: Inprocessing & Portfolio Primitives (zero globals, DRAT-aware)
+// ============================================================================
+
+export function set_cancel_ptr(s: *abi.SatSolver, ptr: *const u32)
+	s.*.cancel_ptr = ptr as u64
+end
+
+export function set_seed(s: *abi.SatSolver, seed: u64)
+	s.*.seed = seed
+end
+
+export function set_inproc_disabled(s: *abi.SatSolver, disabled: bool)
+	if disabled then
+		s.*.inproc_disabled = 1
+	else
+		s.*.inproc_disabled = 0
+	end
+end
+
+export function probe_set_skip(s: *abi.SatSolver, cref: u32)
+	s.*.skip_cref = cref
+end
+
+export function probe_new_level(s: *abi.SatSolver)
+	_new_decision_level(s)
+end
+
+export function probe_enqueue(s: *abi.SatSolver, lit: u32)
+	_enqueue(s, lit, abi.CREF_NONE)
+end
+
+export function probe_propagate(s: *abi.SatSolver): u32
+	return _propagate(s)
+end
+
+export function probe_cancel(s: *abi.SatSolver, lvl: u32)
+	_cancel_until(s, lvl)
+end
+
+export function probe_emit_drat(s: *abi.SatSolver, is_del: bool, lits: *const u32, len: u32)
+	_drat_emit(s, is_del, lits, len)
+end
+
+// Assert a DRAT-certified RUP unit literal at decision level 0 and propagate!
+// Returns false iff UNSAT (sets unsat_permanent = 1 + DRAT empty clause) or OOM!
+export function probe_unit_l0(s: *abi.SatSolver, lit: u32): bool
+	if s.*.decision_level > 0 then
+		_cancel_until(s, 0)
+	end
+	if _is_true(s, lit) then
+		return true
+	end
+	if _is_false(s, lit) then
+		s.*.unsat_permanent = 1
+		_drat_emit(s, false, 0 as *const u32, 0)
+		return false
+	end
+	local u: [1]u32
+	u[0] = lit
+	_drat_emit(s, false, &u[0], 1)
+	_enqueue(s, lit, abi.CREF_NONE)
+	local confl = _propagate(s)
+	if confl ~= abi.CREF_NONE then
+		s.*.unsat_permanent = 1
+		_drat_emit(s, false, 0 as *const u32, 0)
+		return false
+	end
+	return s.*.oom == 0
+end
+
+// Add a DRAT-certified RUP clause at decision level 0 (len >= 0); returns new cref or CREF_NONE!
+export function probe_add_clause(s: *abi.SatSolver, lits: *const u32, len: u32, learned: bool): u32
+	if s.*.decision_level > 0 then
+		_cancel_until(s, 0)
+	end
+	if len == 0 then
+		s.*.unsat_permanent = 1
+		_drat_emit(s, false, 0 as *const u32, 0)
+		return abi.CREF_NONE
+	end
+	if len == 1 then
+		local _ = probe_unit_l0(s, lits[0])
+		return abi.CREF_NONE
+	end
+	_drat_emit(s, false, lits, len)
+	local lbd: u32 = len
+	if lbd > 16 then
+		lbd = 16
+	end
+	local cref = _alloc_clause(s, lits, len, lbd, learned)
+	if cref == abi.CREF_NONE then
+		return abi.CREF_NONE
+	end
+	if not _attach_clause(s, cref) then
+		return abi.CREF_NONE
+	end
+	if learned then
+		if not _push_u32(s, &s.*.learned_data, &s.*.learned_len, &s.*.learned_cap, cref) then
+			return abi.CREF_NONE
+		end
+	end
+	return cref
+end
+
+// Delete clause `cref` at decision level 0 (marks CLAUSE_DELETED + emits DRAT DEL)!
+export function probe_del_clause(s: *abi.SatSolver, cref: u32)
+	local cl = s.*.clauses as *u32
+	if (cl[cref + 1] & abi.CLAUSE_DELETED) ~= 0 then
+		return
+	end
+	local clen = cl[cref]
+	_drat_emit(s, true, &cl[cref + 3], clen)
+	cl[cref + 1] = cl[cref + 1] | abi.CLAUSE_DELETED
+	s.*.deleted_words = s.*.deleted_words + clen + 3
+end
+
+// Ensure trail_lim can hold `min_dl` levels before probing!
+export function probe_ensure_dl(s: *abi.SatSolver, min_dl: u32): bool
+	if min_dl <= s.*.trail_lim_cap then
+		return true
+	end
+	local a = s.*.alloc as *seg.SegAlloc
+	local ncap = s.*.trail_lim_cap
+	if ncap < 64 then
+		ncap = 64
+	end
+	while ncap < min_dl do
+		ncap = ncap * 2
+	end
+	local p = seg.seg_realloc(a, s.*.trail_lim as *u8, (ncap as usize) * 4)
+	if (p as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	s.*.trail_lim = p as u64
+	s.*.trail_lim_cap = ncap
+	return true
+end
+
+// Re-insert unassigned variables into VSIDS heap & set model value (for BVE reconstruction!)
+export function set_model_val(s: *abi.SatSolver, v: u32, val: u8)
+	if v < s.*.num_vars then
+		local vals = s.*.val as *u8
+		vals[v] = val
+	end
 end
 
 end

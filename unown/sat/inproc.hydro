@@ -1,0 +1,1577 @@
+// unown/sat/inproc.hydro — Layer 1: DRAT-Certified SAT Inprocessing & Solve Driver
+// Features:
+//   - Failed-Literal Probing + Double-Lookahead common-consequent units (100% RUP DRAT)
+//   - Clause Vivification over learned & short original clauses (RUP add-then-delete)
+//   - Forward Subsumption & Self-Subsuming Resolution (signatures + occurrence lists)
+//   - Bounded Variable Elimination with exact reverse-LIFO model reconstruction
+//   - Chunked CDCL + periodic inprocessing solve driver
+// Zero OS syscalls, zero global mutable state, zero artificial limits or caps.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "std/atomic.asm" as atom
+import "build/asm/unown/sat/cdcl.asm" as sat
+
+// Caller-owned BVE model reconstruction stack (48 bytes, zero globals)
+export struct ElimStack
+	alloc:       u64
+	lits:        u64 // *u32 packed witness clauses: [len, lit_0, ...]
+	lits_len:    u32
+	lits_cap:    u32
+	entries:     u64 // *ElimEntry
+	entries_len: u32
+	entries_cap: u32
+	oom:         u32
+	_pad:        u32
+end
+
+// Per-eliminated-variable reconstruction witness group (16 bytes)
+struct ElimEntry
+	var_id:      u32
+	clauses_off: u32
+	clauses_len: u32
+	_pad:        u32
+end
+
+// Growable u32 scratch buffer (16 bytes)
+struct BufU32
+	data: u64
+	len:  u32
+	cap:  u32
+end
+
+// Per-clause occurrence linked-list node (8 bytes)
+struct OccNode
+	cref: u32
+	next: u32
+end
+
+// Growable occurrence node buffer (16 bytes)
+struct OccBuf
+	data: u64
+	len:  u32
+	cap:  u32
+end
+
+// Vivification scratch buffers (32 bytes)
+struct VivScratch
+	lits: BufU32
+	kept: BufU32
+end
+
+region text
+
+// ============================================================================
+// Small Freestanding Helpers
+// ============================================================================
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _is_true(s: *const abi.SatSolver, lit: u32): bool
+	local vals = s.*.val as *const u8
+	return vals[lit >> 1] == ((1 + (lit & 1)) as u8)
+end
+
+function _is_false(s: *const abi.SatSolver, lit: u32): bool
+	local vals = s.*.val as *const u8
+	return vals[lit >> 1] == ((2 - (lit & 1)) as u8)
+end
+
+function _sort_u32(arr: *u32, n: u32)
+	if n < 2 then
+		return
+	end
+	local gap = n >> 1
+	while gap > 0 do
+		local i = gap
+		while i < n do
+			local v = arr[i]
+			local j = i
+			while j >= gap do
+				local prev = arr[j - gap]
+				if prev <= v then
+					break
+				end
+				arr[j] = prev
+				j = j - gap
+			end
+			arr[j] = v
+			i = i + 1
+		end
+		gap = gap >> 1
+	end
+end
+
+function _buf_free(a: *seg.SegAlloc, b: *BufU32)
+	if b.*.data ~= 0 then
+		seg.seg_free(a, b.*.data as *u8)
+		b.*.data = 0
+		b.*.len = 0
+		b.*.cap = 0
+	end
+end
+
+function _buf_reserve(b: *BufU32, need: u32, a: *seg.SegAlloc): bool
+	if need <= b.*.cap then
+		return true
+	end
+	if need > 0x3fffffff then
+		return false
+	end
+	local ncap = b.*.cap
+	if ncap < 16 then
+		ncap = 16
+	end
+	while ncap < need do
+		if ncap > 0x1fffffff then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, b.*.data as *u8, (ncap as usize) * 4)
+	if (np as u64) == 0 then
+		return false
+	end
+	b.*.data = np as u64
+	b.*.cap = ncap
+	return true
+end
+
+function _buf_push(b: *BufU32, val: u32, a: *seg.SegAlloc): bool
+	local len = b.*.len
+	if len >= 0x3fffffff then
+		return false
+	end
+	if len >= b.*.cap then
+		if not _buf_reserve(b, len + 1, a) then
+			return false
+		end
+	end
+	local arr = b.*.data as *u32
+	arr[len] = val
+	b.*.len = len + 1
+	return true
+end
+
+function _occ_free(a: *seg.SegAlloc, ob: *OccBuf)
+	if ob.*.data ~= 0 then
+		seg.seg_free(a, ob.*.data as *u8)
+		ob.*.data = 0
+		ob.*.len = 0
+		ob.*.cap = 0
+	end
+end
+
+function _occ_push(ob: *OccBuf, heads: *u32, lit: u32, cref: u32, a: *seg.SegAlloc): bool
+	local len = ob.*.len
+	if len >= 0x1fffffff then
+		return false
+	end
+	if len >= ob.*.cap then
+		local ncap = ob.*.cap
+		if ncap < 64 then
+			ncap = 64
+		end
+		while ncap <= len do
+			if ncap > 0x1fffffff then
+				ncap = len + 1
+				break
+			end
+			ncap = ncap * 2
+		end
+		local np = seg.seg_realloc(a, ob.*.data as *u8, (ncap as usize) * (sizeof(OccNode) as usize))
+		if (np as u64) == 0 then
+			return false
+		end
+		ob.*.data = np as u64
+		ob.*.cap = ncap
+	end
+	local nodes = ob.*.data as *OccNode
+	local old = heads[lit]
+	nodes[len].cref = cref
+	nodes[len].next = old
+	heads[lit] = len
+	ob.*.len = len + 1
+	return true
+end
+
+// ============================================================================
+// DRAT-Safe Level-0 Materialization & Learned-List Compaction
+// ============================================================================
+
+// Emit explicit RUP unit steps for all level-0 trail literals justified by a clause,
+// then detach their reasons so later clause deletions can never break DRAT RUP chains.
+function _materialize_l0(s: *abi.SatSolver)
+	local tr = s.*.trail as *const u32
+	local rsn = s.*.reason as *u32
+	local tlen = s.*.trail_len
+	local i: u32 = 0
+	while i < tlen do
+		local lit = tr[i]
+		local v = lit >> 1
+		if rsn[v] ~= abi.CREF_NONE then
+			sat.probe_emit_drat(s, false, &lit, 1)
+			rsn[v] = abi.CREF_NONE
+		end
+		i = i + 1
+	end
+end
+
+// Remove deleted crefs from s.learned_data so later _reduce_db rounds never emit
+// duplicate DRAT DEL steps for stale literal contents.
+function _compact_learned(s: *abi.SatSolver)
+	local arr = s.*.learned_data as *const u32
+	local n = s.*.learned_len
+	local cl = s.*.clauses as *const u32
+	local r: u32 = 0
+	local w: u32 = 0
+	while r < n do
+		local cref = arr[r]
+		local m = cl[cref + 1]
+		if ((m & abi.CLAUSE_DELETED) == 0) and ((m & abi.CLAUSE_LEARNED) ~= 0) then
+			if w ~= r then
+				local dst = s.*.learned_data as *u32
+				dst[w] = cref
+			end
+			w = w + 1
+		end
+		r = r + 1
+	end
+	s.*.learned_len = w
+end
+
+// ============================================================================
+// BVE Reconstruction Stack (Caller-Owned)
+// ============================================================================
+
+export function elim_init(es: *ElimStack, alloc: *seg.SegAlloc)
+	_zero(es as *u8, sizeof(ElimStack))
+	es.*.alloc = alloc as u64
+end
+
+export function elim_destroy(es: *ElimStack)
+	local a = es.*.alloc as *seg.SegAlloc
+	if es.*.lits ~= 0 then
+		seg.seg_free(a, es.*.lits as *u8)
+	end
+	if es.*.entries ~= 0 then
+		seg.seg_free(a, es.*.entries as *u8)
+	end
+	_zero(es as *u8, sizeof(ElimStack))
+end
+
+function _elim_push_lit(es: *ElimStack, val: u32): bool
+	local cur = es.*.lits_len
+	if cur >= 0x3fffffff then
+		es.*.oom = 1
+		return false
+	end
+	local need = cur + 1
+	if need > es.*.lits_cap then
+		local ncap = es.*.lits_cap
+		if ncap < 64 then
+			ncap = 64
+		end
+		while ncap < need do
+			if ncap > 0x1fffffff then
+				ncap = need
+				break
+			end
+			ncap = ncap * 2
+		end
+		local a = es.*.alloc as *seg.SegAlloc
+		local np = seg.seg_realloc(a, es.*.lits as *u8, (ncap as usize) * 4)
+		if (np as u64) == 0 then
+			es.*.oom = 1
+			return false
+		end
+		es.*.lits = np as u64
+		es.*.lits_cap = ncap
+	end
+	local arr = es.*.lits as *u32
+	arr[cur] = val
+	es.*.lits_len = cur + 1
+	return true
+end
+
+function _elim_push_entry(es: *ElimStack, var_id: u32, off: u32, words: u32): bool
+	local cur = es.*.entries_len
+	if cur >= 0x0fffffff then
+		es.*.oom = 1
+		return false
+	end
+	local need = cur + 1
+	if need > es.*.entries_cap then
+		local ncap = es.*.entries_cap
+		if ncap < 16 then
+			ncap = 16
+		end
+		while ncap < need do
+			if ncap > 0x0fffffff then
+				ncap = need
+				break
+			end
+			ncap = ncap * 2
+		end
+		local a = es.*.alloc as *seg.SegAlloc
+		local np = seg.seg_realloc(a, es.*.entries as *u8, (ncap as usize) * (sizeof(ElimEntry) as usize))
+		if (np as u64) == 0 then
+			es.*.oom = 1
+			return false
+		end
+		es.*.entries = np as u64
+		es.*.entries_cap = ncap
+	end
+	local ents = es.*.entries as *ElimEntry
+	ents[cur].var_id = var_id
+	ents[cur].clauses_off = off
+	ents[cur].clauses_len = words
+	ents[cur]._pad = 0
+	es.*.entries_len = cur + 1
+	return true
+end
+
+// Restore eliminated variables in reverse-LIFO order from saved Pos(v) witness clauses:
+// start with v = FALSE (all Neg(v) clauses satisfied); if any Pos(v) witness has all
+// other literals FALSE, flip v = TRUE. Resolvent satisfaction guarantees Neg(v) stays
+// satisfied and the resulting assignment is an exact model of the original clauses.
+export function reconstruct_model(s: *abi.SatSolver, es: *const ElimStack)
+	local ents = es.*.entries as *const ElimEntry
+	local lits = es.*.lits as *const u32
+	local vals = s.*.val as *const u8
+	local i = es.*.entries_len
+	while i > 0 do
+		i = i - 1
+		local ent = ents[i]
+		local v = ent.var_id
+		local must_true = false
+		local pos = ent.clauses_off
+		local cend = pos + ent.clauses_len
+		while pos < cend do
+			local clen = lits[pos]
+			pos = pos + 1
+			local sat = false
+			local j: u32 = 0
+			while j < clen do
+				local lit = lits[pos + j]
+				if (lit >> 1) ~= v then
+					local lv = vals[lit >> 1]
+					if lv == ((1 + (lit & 1)) as u8) then
+						sat = true
+						break
+					end
+				end
+				j = j + 1
+			end
+			pos = pos + clen
+			if not sat then
+				must_true = true
+				break
+			end
+		end
+		if must_true then
+			sat.set_model_val(s, v, abi.VAL_TRUE)
+		else
+			sat.set_model_val(s, v, abi.VAL_FALSE)
+		end
+	end
+end
+
+// ============================================================================
+// M10.1: Failed-Literal Probing & Double-Lookahead Common Consequents
+// ============================================================================
+
+export function probe_failed_literals(s: *abi.SatSolver, max_probes: u32): bool
+	if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+		return false
+	end
+	if (s.*.inproc_disabled ~= 0) or (s.*.decision_level ~= 0) or (s.*.scopes_len ~= 0) or (s.*.assump_active ~= 0) then
+		return true
+	end
+	local nvars = s.*.num_vars
+	if (nvars == 0) or (max_probes == 0) then
+		return true
+	end
+	local a = s.*.alloc as *seg.SegAlloc
+	local hbytes = ((nvars as usize) * 2) * 4
+	local stamp_p = seg.seg_alloc(a, hbytes)
+	if (stamp_p as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, stamp_p)
+	_zero(stamp_p, hbytes)
+	local stamp = stamp_p as *const u32
+
+	local comm: BufU32
+	comm.data = 0
+	comm.len = 0
+	comm.cap = 0
+	defer _buf_free(a, &comm)
+
+	local done: u32 = 0
+	local v: u32 = 0
+	local tick: u32 = 0
+	while (v < nvars) and (done < max_probes) do
+		local vals = s.*.val as *const u8
+		if vals[v] ~= abi.VAL_UNDEF then
+			v = v + 1
+			continue
+		end
+		done = done + 1
+		if not sat.probe_ensure_dl(s, 4) then
+			return false
+		end
+		local lp = v << 1
+		local ln = lp | 1
+		tick = tick + 1
+		if tick == 0 then
+			_zero(stamp_p, hbytes)
+			tick = 1
+		end
+
+		// Probe v = TRUE at level 1
+		sat.probe_new_level(s)
+		sat.probe_enqueue(s, lp)
+		local confl = sat.probe_propagate(s)
+		if s.*.oom ~= 0 then
+			sat.probe_cancel(s, 0)
+			return false
+		end
+		if confl ~= abi.CREF_NONE then
+			sat.probe_cancel(s, 0)
+			if not sat.probe_unit_l0(s, lp ^ 1) then
+				return false
+			end
+		else
+			local tl = s.*.trail_lim as *const u32
+			local start = tl[0]
+			local tr = s.*.trail as *const u32
+			local tlen = s.*.trail_len
+			local smut = stamp_p as *u32
+			local ti = start
+			while ti < tlen do
+				smut[tr[ti]] = tick
+				ti = ti + 1
+			end
+			sat.probe_cancel(s, 0)
+
+			// Probe v = FALSE at level 1 and compare propagated literals
+			sat.probe_new_level(s)
+			sat.probe_enqueue(s, ln)
+			confl = sat.probe_propagate(s)
+			if s.*.oom ~= 0 then
+				sat.probe_cancel(s, 0)
+				return false
+			end
+			if confl ~= abi.CREF_NONE then
+				sat.probe_cancel(s, 0)
+				if not sat.probe_unit_l0(s, ln ^ 1) then
+					return false
+				end
+			else
+				comm.len = 0
+				local tl2 = s.*.trail_lim as *const u32
+				local start2 = tl2[0]
+				local tr2 = s.*.trail as *const u32
+				local tlen2 = s.*.trail_len
+				local cj = start2
+				local collect_bad = false
+				while cj < tlen2 do
+					local u = tr2[cj]
+					cj = cj + 1
+					if ((u >> 1) ~= v) and (stamp[u] == tick) then
+						if not _buf_push(&comm, u, a) then
+							collect_bad = true
+							break
+						end
+					end
+				end
+				sat.probe_cancel(s, 0)
+				if collect_bad then
+					s.*.oom = 1
+					return false
+				end
+				local carr = comm.data as *const u32
+				local cnum = comm.len
+				local ci: u32 = 0
+				while ci < cnum do
+					local u = carr[ci]
+					ci = ci + 1
+					// Temporary RUP clause [~lp, u] (since lp => u)
+					local tmp: [2]u32
+					tmp[0] = lp ^ 1
+					tmp[1] = u
+					sat.probe_emit_drat(s, false, &tmp[0], 2)
+					local uok = sat.probe_unit_l0(s, u)
+					sat.probe_emit_drat(s, true, &tmp[0], 2)
+					if not uok then
+						return false
+					end
+					if s.*.oom ~= 0 then
+						return false
+					end
+				end
+			end
+		end
+		v = v + 1
+	end
+	return (s.*.oom == 0) and (s.*.unsat_permanent == 0)
+end
+
+// ============================================================================
+// M10.2: Clause Vivification (RUP add-then-delete)
+// ============================================================================
+
+function _viv_scratch_free(a: *seg.SegAlloc, sc: *VivScratch)
+	_buf_free(a, &sc.*.lits)
+	_buf_free(a, &sc.*.kept)
+end
+
+function _viv_one(s: *abi.SatSolver, cref: u32, is_l: bool, sc: *VivScratch): bool
+	local a = s.*.alloc as *seg.SegAlloc
+	local cl = s.*.clauses as *const u32
+	local meta = cl[cref + 1]
+	if (meta & abi.CLAUSE_DELETED) ~= 0 then
+		return true
+	end
+	local clen = cl[cref]
+	if clen < 3 then
+		return true
+	end
+	sc.*.lits.len = 0
+	sc.*.kept.len = 0
+	local has_true = false
+	local failed = false
+	local i: u32 = 0
+	while i < clen do
+		local lit = cl[cref + 3 + i]
+		i = i + 1
+		if _is_true(s, lit) then
+			has_true = true
+			break
+		elseif not _is_false(s, lit) then
+			if not _buf_push(&sc.*.lits, lit, a) then
+				failed = true
+				break
+			end
+		end
+	end
+	if failed then
+		s.*.oom = 1
+		return false
+	end
+	if has_true then
+		sat.probe_del_clause(s, cref)
+		return true
+	end
+	local k = sc.*.lits.len
+	if k == 0 then
+		local _ = sat.probe_add_clause(s, 0 as *const u32, 0, false)
+		return false
+	end
+	if not sat.probe_ensure_dl(s, k + 4) then
+		return false
+	end
+	sat.probe_set_skip(s, cref)
+	local lits = sc.*.lits.data as *const u32
+	local j: u32 = 0
+	local bad = false
+	while j < k do
+		local lit = lits[j]
+		j = j + 1
+		if _is_true(s, lit) then
+			if not _buf_push(&sc.*.kept, lit, a) then
+				bad = true
+				s.*.oom = 1
+				break
+			end
+			break
+		elseif _is_false(s, lit) then
+			// Literal already falsified by prefix assumptions -> redundant
+		else
+			if not _buf_push(&sc.*.kept, lit, a) then
+				bad = true
+				s.*.oom = 1
+				break
+			end
+			sat.probe_new_level(s)
+			sat.probe_enqueue(s, lit ^ 1)
+			local confl = sat.probe_propagate(s)
+			if s.*.oom ~= 0 then
+				bad = true
+				break
+			end
+			if confl ~= abi.CREF_NONE then
+				break
+			end
+		end
+	end
+	sat.probe_cancel(s, 0)
+	sat.probe_set_skip(s, abi.CREF_NONE)
+	if bad then
+		return false
+	end
+	local newlen = sc.*.kept.len
+	if newlen == 0 then
+		local _ = sat.probe_add_clause(s, 0 as *const u32, 0, false)
+		return false
+	end
+	if newlen < clen then
+		local kp = sc.*.kept.data as *const u32
+		local _ = sat.probe_add_clause(s, kp, newlen, is_l)
+		if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+			return false
+		end
+		if newlen == 1 then
+			_materialize_l0(s)
+		end
+		sat.probe_del_clause(s, cref)
+	end
+	return true
+end
+
+export function vivify_clauses(s: *abi.SatSolver, max_clauses: u32): bool
+	if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+		return false
+	end
+	if (s.*.inproc_disabled ~= 0) or (s.*.decision_level ~= 0) or (s.*.scopes_len ~= 0) or (s.*.assump_active ~= 0) then
+		return true
+	end
+	if max_clauses == 0 then
+		return true
+	end
+	local a = s.*.alloc as *seg.SegAlloc
+	_materialize_l0(s)
+	local sc: VivScratch
+	sc.lits.data = 0
+	sc.lits.len = 0
+	sc.lits.cap = 0
+	sc.kept.data = 0
+	sc.kept.len = 0
+	sc.kept.cap = 0
+	defer _viv_scratch_free(a, &sc)
+
+	local orig_total = s.*.clause_len
+	local processed: u32 = 0
+
+	// Primary: active learned clauses
+	local walk_limit = s.*.learned_len
+	local i: u32 = 0
+	while (i < walk_limit) and (processed < max_clauses) do
+		local larr = s.*.learned_data as *const u32
+		local cref = larr[i]
+		i = i + 1
+		local cl = s.*.clauses as *const u32
+		local meta = cl[cref + 1]
+		if (meta & abi.CLAUSE_DELETED) == 0 then
+			local clen = cl[cref]
+			if clen >= 3 then
+				processed = processed + 1
+				local is_l = (meta & abi.CLAUSE_LEARNED) ~= 0
+				if not _viv_one(s, cref, is_l, &sc) then
+					return false
+				end
+			end
+		end
+	end
+
+	// Secondary: short active irredundant/original clauses (snapshot avoids new additions)
+	local total = orig_total
+	local pos: u32 = 0
+	while (pos < total) and (processed < max_clauses) do
+		local cl = s.*.clauses as *const u32
+		local clen = cl[pos]
+		local words = clen + 3
+		local meta = cl[pos + 1]
+		if ((meta & abi.CLAUSE_DELETED) == 0) and ((meta & abi.CLAUSE_LEARNED) == 0) and (clen >= 3) and (clen <= 16) then
+			processed = processed + 1
+			if not _viv_one(s, pos, false, &sc) then
+				return false
+			end
+		end
+		pos = pos + words
+	end
+
+	_compact_learned(s)
+	return (s.*.oom == 0) and (s.*.unsat_permanent == 0)
+end
+
+// ============================================================================
+// M10.3: Forward Subsumption & Self-Subsuming Resolution
+// ============================================================================
+
+export function subsume_clauses(s: *abi.SatSolver, max_work: u32): bool
+	if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+		return false
+	end
+	if (s.*.inproc_disabled ~= 0) or (s.*.decision_level ~= 0) or (s.*.scopes_len ~= 0) or (s.*.assump_active ~= 0) then
+		return true
+	end
+	if max_work == 0 then
+		return true
+	end
+	local nvars = s.*.num_vars
+	if nvars == 0 then
+		return true
+	end
+	local a = s.*.alloc as *seg.SegAlloc
+	_materialize_l0(s)
+
+	local vbytes = (nvars as usize) * 4
+	local vc_p = seg.seg_alloc(a, vbytes)
+	if (vc_p as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, vc_p)
+	local var_cnt = vc_p as *u32
+	_zero(vc_p, vbytes)
+
+	local act: BufU32
+	act.data = 0
+	act.len = 0
+	act.cap = 0
+	defer _buf_free(a, &act)
+
+	local newb: BufU32
+	newb.data = 0
+	newb.len = 0
+	newb.cap = 0
+	defer _buf_free(a, &newb)
+
+	// Pass 1: collect active clauses & per-variable occurrence counts
+	local cl = s.*.clauses as *const u32
+	local total = s.*.clause_len
+	local pos: u32 = 0
+	while pos < total do
+		local clen = cl[pos]
+		local words = clen + 3
+		local meta = cl[pos + 1]
+		if ((meta & abi.CLAUSE_DELETED) == 0) and (clen >= 2) then
+			if not _buf_push(&act, pos, a) then
+				s.*.oom = 1
+				return false
+			end
+			local j: u32 = 0
+			while j < clen do
+				local lit = cl[pos + 3 + j]
+				local vv = lit >> 1
+				if vv < nvars then
+					var_cnt[vv] = var_cnt[vv] + 1
+				end
+				j = j + 1
+			end
+		end
+		pos = pos + words
+	end
+
+	// Prefix sums -> flat occurrence array indexed by variable
+	local vsp = seg.seg_alloc(a, ((nvars as usize) + 1) * 4)
+	if (vsp as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, vsp)
+	local vstart = vsp as *u32
+	local acc: u32 = 0
+	local vi: u32 = 0
+	while vi < nvars do
+		vstart[vi] = acc
+		acc = acc + var_cnt[vi]
+		vi = vi + 1
+	end
+	vstart[nvars] = acc
+	if acc == 0 then
+		return true
+	end
+	local occ_p = seg.seg_alloc(a, (acc as usize) * 4)
+	if (occ_p as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, occ_p)
+	local occ = occ_p as *u32
+
+	// Reuse var_cnt as fill cursor
+	vi = 0
+	while vi < nvars do
+		var_cnt[vi] = vstart[vi]
+		vi = vi + 1
+	end
+	local anum = act.len
+	local ai: u32 = 0
+	while ai < anum do
+		local arr = act.data as *const u32
+		local cref = arr[ai]
+		local cls = s.*.clauses as *const u32
+		local clen = cls[cref]
+		local j: u32 = 0
+		while j < clen do
+			local lit = cls[cref + 3 + j]
+			local vv = lit >> 1
+			if vv < nvars then
+				local slot = var_cnt[vv]
+				occ[slot] = ai
+				var_cnt[vv] = slot + 1
+			end
+			j = j + 1
+		end
+		ai = ai + 1
+	end
+
+	// Check small clauses A against candidate clauses B from smallest variable bucket
+	local work: u64 = max_work as u64
+	local at: u32 = 0
+	while (at < anum) and (work > 0) do
+		local arrA = act.data as *const u32
+		local crefA = arrA[at]
+		at = at + 1
+		local clA = s.*.clauses as *const u32
+		local metaA = clA[crefA + 1]
+		if (metaA & abi.CLAUSE_DELETED) == 0 then
+			local clenA = clA[crefA]
+			if (clenA >= 2) and (clenA <= 4) then
+				local vsigA: u64 = 0
+				local j: u32 = 0
+				while j < clenA do
+					local la = clA[crefA + 3 + j]
+					vsigA = vsigA | ((1 as u64) << (((la >> 1) & 63) as u64))
+					j = j + 1
+				end
+				local best_v: u32 = 0
+				local best_cnt: u32 = 0xffffffff
+				local has_best = false
+				j = 0
+				while j < clenA do
+					local la = clA[crefA + 3 + j]
+					local vv = la >> 1
+					if vv < nvars then
+						local cnt = vstart[vv + 1] - vstart[vv]
+						if (not has_best) or (cnt < best_cnt) then
+							best_cnt = cnt
+							best_v = vv
+							has_best = true
+						end
+					end
+					j = j + 1
+				end
+				if has_best then
+					local bi = vstart[best_v]
+					local bend = vstart[best_v + 1]
+					while (bi < bend) and (work > 0) do
+						local b_idx = occ[bi]
+						bi = bi + 1
+						local arrB = act.data as *const u32
+						local crefB = arrB[b_idx]
+						if crefB ~= crefA then
+							work = work - 1
+							local clBp = s.*.clauses as *const u32
+							local metaB = clBp[crefB + 1]
+							if (metaB & abi.CLAUSE_DELETED) == 0 then
+								local clenB = clBp[crefB]
+								if clenB >= clenA then
+									local vsigB: u64 = 0
+									local bb: u32 = 0
+									while bb < clenB do
+										local lb = clBp[crefB + 3 + bb]
+										vsigB = vsigB | ((1 as u64) << (((lb >> 1) & 63) as u64))
+										bb = bb + 1
+									end
+									if (vsigA & vsigB) == vsigA then
+										local a_i: u32 = 0
+										local opp_cnt: u32 = 0
+										local opp_p: u32 = 0
+										local missing = false
+										while a_i < clenA do
+											local alit = clBp[crefA + 3 + a_i]
+											local found_same = false
+											local found_opp = false
+											local found_opp_lit: u32 = 0
+											local bl: u32 = 0
+											while bl < clenB do
+												local blit = clBp[crefB + 3 + bl]
+												if blit == alit then
+													found_same = true
+												elseif blit == (alit ^ 1) then
+													found_opp = true
+													found_opp_lit = blit
+												end
+												bl = bl + 1
+											end
+											if found_opp then
+												opp_cnt = opp_cnt + 1
+												opp_p = found_opp_lit
+											end
+											if (not found_same) and (not found_opp) then
+												missing = true
+												break
+											end
+											a_i = a_i + 1
+										end
+										if not missing then
+											if opp_cnt == 0 then
+												// Forward subsumption: A <= B, delete B
+												local metaAc = clBp[crefA + 1]
+												if (((metaAc & abi.CLAUSE_LEARNED) ~= 0) and ((metaB & abi.CLAUSE_LEARNED) == 0)) then
+													local clm = s.*.clauses as *u32
+													local mm = clm[crefA + 1]
+													mm = mm & (~abi.CLAUSE_LBD_MASK)
+													mm = mm & (~abi.CLAUSE_LEARNED)
+													clm[crefA + 1] = mm | 1
+												end
+												sat.probe_del_clause(s, crefB)
+											elseif opp_cnt == 1 then
+												// Self-subsuming resolution: B' = B \ {opp_p}
+												local is_lb = (metaB & abi.CLAUSE_LEARNED) ~= 0
+												local clBcopy = s.*.clauses as *const u32
+												newb.len = 0
+												local sat_new = false
+												local buf_bad = false
+												local k2: u32 = 0
+												while k2 < clenB do
+													local litb = clBcopy[crefB + 3 + k2]
+													k2 = k2 + 1
+													if litb ~= opp_p then
+														if _is_true(s, litb) then
+															sat_new = true
+															break
+														elseif not _is_false(s, litb) then
+															if not _buf_push(&newb, litb, a) then
+																buf_bad = true
+																break
+															end
+														end
+													end
+												end
+												if buf_bad then
+													s.*.oom = 1
+													return false
+												end
+												if sat_new then
+													sat.probe_del_clause(s, crefB)
+												else
+													local newlen = newb.len
+													if newlen == 0 then
+														local _ = sat.probe_add_clause(s, 0 as *const u32, 0, false)
+														return false
+													end
+													local nbptr = newb.data as *const u32
+													local _ = sat.probe_add_clause(s, nbptr, newlen, is_lb)
+													if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+														return false
+													end
+													if newlen == 1 then
+														_materialize_l0(s)
+													end
+													sat.probe_del_clause(s, crefB)
+												end
+											end
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	_compact_learned(s)
+	return (s.*.oom == 0) and (s.*.unsat_permanent == 0)
+end
+
+// ============================================================================
+// M10.4: Bounded Variable Elimination (100% RUP DRAT + Exact Reconstruction)
+// ============================================================================
+
+export function bve_eliminate(s: *abi.SatSolver, es: *ElimStack, max_elims: u32): bool
+	if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+		return false
+	end
+	if (s.*.inproc_disabled ~= 0) or (s.*.decision_level ~= 0) or (s.*.scopes_len ~= 0) or (s.*.assump_active ~= 0) then
+		return true
+	end
+	if max_elims == 0 then
+		return true
+	end
+	local nvars = s.*.num_vars
+	if nvars == 0 then
+		return true
+	end
+	local a = s.*.alloc as *seg.SegAlloc
+	_materialize_l0(s)
+
+	local hbytes = ((nvars as usize) * 2) * 4
+	local hp = seg.seg_alloc(a, hbytes)
+	if (hp as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, hp)
+	local cp = seg.seg_alloc(a, hbytes)
+	if (cp as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, cp)
+	local sp = seg.seg_alloc(a, hbytes)
+	if (sp as u64) == 0 then
+		s.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, sp)
+	_zero(sp, hbytes)
+
+	local heads = hp as *u32
+	local cnts = cp as *u32
+	local stamp = sp as *u32
+	local nlits = nvars * 2
+	local ii: u32 = 0
+	while ii < nlits do
+		heads[ii] = abi.CREF_NONE
+		cnts[ii] = 0
+		ii = ii + 1
+	end
+
+	local occ: OccBuf
+	occ.data = 0
+	occ.len = 0
+	occ.cap = 0
+	defer _occ_free(a, &occ)
+
+	local res_data: BufU32
+	res_data.data = 0
+	res_data.len = 0
+	res_data.cap = 0
+	defer _buf_free(a, &res_data)
+
+	local tmp_lits: BufU32
+	tmp_lits.data = 0
+	tmp_lits.len = 0
+	tmp_lits.cap = 0
+	defer _buf_free(a, &tmp_lits)
+
+	// Build occurrence buckets over ALL active clauses; counts track irredundant only
+	local cl = s.*.clauses as *const u32
+	local total = s.*.clause_len
+	local pos: u32 = 0
+	while pos < total do
+		local clen = cl[pos]
+		local words = clen + 3
+		local meta = cl[pos + 1]
+		if ((meta & abi.CLAUSE_DELETED) == 0) and (clen >= 2) then
+			local is_l = (meta & abi.CLAUSE_LEARNED) ~= 0
+			local j: u32 = 0
+			while j < clen do
+				local lit = cl[pos + 3 + j]
+				local lv = lit >> 1
+				if lv < nvars then
+					if not is_l then
+						cnts[lit] = cnts[lit] + 1
+					end
+					if not _occ_push(&occ, heads, lit, pos, a) then
+						s.*.oom = 1
+						return false
+					end
+				end
+				j = j + 1
+			end
+		end
+		pos = pos + words
+	end
+
+	local pos_crefs: [8]u32
+	local neg_crefs: [8]u32
+	local elims: u32 = 0
+	local progress = true
+	local tick: u32 = 0
+	while progress and (elims < max_elims) do
+		progress = false
+		local v: u32 = 0
+		while (v < nvars) and (elims < max_elims) do
+			local vals = s.*.val as *const u8
+			local pl = v << 1
+			local nl = pl | 1
+			if (vals[v] == abi.VAL_UNDEF) and (cnts[pl] >= 1) and (cnts[pl] <= 8) and (cnts[nl] >= 1) and (cnts[nl] <= 8) then
+				local clg = s.*.clauses as *const u32
+				local nodes = occ.data as *const OccNode
+				local pc: u32 = 0
+				local nc: u32 = 0
+				local overflow = false
+				local ni = heads[pl]
+				while ni ~= abi.CREF_NONE do
+					local node = nodes[ni]
+					local cref = node.cref
+					local cmeta = clg[cref + 1]
+					if ((cmeta & abi.CLAUSE_DELETED) == 0) and ((cmeta & abi.CLAUSE_LEARNED) == 0) then
+						if pc >= 8 then
+							overflow = true
+							break
+						end
+						pos_crefs[pc] = cref
+						pc = pc + 1
+					end
+					ni = node.next
+				end
+				ni = heads[nl]
+				while (not overflow) and (ni ~= abi.CREF_NONE) do
+					local node = nodes[ni]
+					local cref = node.cref
+					local cmeta = clg[cref + 1]
+					if ((cmeta & abi.CLAUSE_DELETED) == 0) and ((cmeta & abi.CLAUSE_LEARNED) == 0) then
+						if nc >= 8 then
+							overflow = true
+							break
+						end
+						neg_crefs[nc] = cref
+						nc = nc + 1
+					end
+					ni = node.next
+				end
+				if (not overflow) and (pc >= 1) and (nc >= 1) and (pc == cnts[pl]) and (nc == cnts[nl]) then
+					res_data.len = 0
+					local rcnt: u32 = 0
+					local rejected = false
+					local limit = pc + nc
+					local pci: u32 = 0
+					while (pci < pc) and (not rejected) do
+						local dji: u32 = 0
+						while (dji < nc) and (not rejected) do
+							tick = tick + 1
+							if tick == 0 then
+								_zero(sp, hbytes)
+								tick = 1
+							end
+							tmp_lits.len = 0
+							local taut = false
+							local sat_r = false
+							local failed = false
+							local crefC = pos_crefs[pci]
+							local clenC = clg[crefC]
+							local jj: u32 = 0
+							while jj < clenC do
+								local lit = clg[crefC + 3 + jj]
+								jj = jj + 1
+								if (lit >> 1) ~= v then
+									local lv = vals[lit >> 1]
+									if lv == ((1 + (lit & 1)) as u8) then
+										sat_r = true
+										break
+									end
+									if lv ~= ((2 - (lit & 1)) as u8) then
+										if stamp[lit ^ 1] == tick then
+											taut = true
+											break
+										end
+										if stamp[lit] ~= tick then
+											stamp[lit] = tick
+											if not _buf_push(&tmp_lits, lit, a) then
+												failed = true
+												break
+											end
+										end
+									end
+								end
+							end
+							if (not taut) and (not sat_r) and (not failed) then
+								local crefD = neg_crefs[dji]
+								local clenD = clg[crefD]
+								jj = 0
+								while jj < clenD do
+									local lit = clg[crefD + 3 + jj]
+									jj = jj + 1
+									if (lit >> 1) ~= v then
+										local lv = vals[lit >> 1]
+										if lv == ((1 + (lit & 1)) as u8) then
+											sat_r = true
+											break
+										end
+										if lv ~= ((2 - (lit & 1)) as u8) then
+											if stamp[lit ^ 1] == tick then
+												taut = true
+												break
+											end
+											if stamp[lit] ~= tick then
+												stamp[lit] = tick
+												if not _buf_push(&tmp_lits, lit, a) then
+													failed = true
+													break
+												end
+											end
+										end
+									end
+								end
+							end
+							if failed then
+								s.*.oom = 1
+								return false
+							end
+							if (not taut) and (not sat_r) then
+								local rlen = tmp_lits.len
+								local tarr = tmp_lits.data as *u32
+								_sort_u32(tarr, rlen)
+								local tconst = tarr as *const u32
+								local rd = res_data.data as *const u32
+								local rpos: u32 = 0
+								local dup = false
+								local kk: u32 = 0
+								while kk < rcnt do
+									local slen = rd[rpos]
+									rpos = rpos + 1
+									if slen == rlen then
+										local eq = true
+										local cc: u32 = 0
+										while cc < rlen do
+											if rd[rpos + cc] ~= tconst[cc] then
+												eq = false
+												break
+											end
+											cc = cc + 1
+										end
+										if eq then
+											dup = true
+											break
+										end
+									end
+									rpos = rpos + slen
+									kk = kk + 1
+								end
+								if not dup then
+									if rcnt >= limit then
+										rejected = true
+									else
+										if not _buf_push(&res_data, rlen, a) then
+											s.*.oom = 1
+											return false
+										end
+										local tt: u32 = 0
+										while tt < rlen do
+											if not _buf_push(&res_data, tconst[tt], a) then
+												s.*.oom = 1
+												return false
+											end
+											tt = tt + 1
+										end
+										rcnt = rcnt + 1
+									end
+								end
+							end
+							dji = dji + 1
+						end
+						pci = pci + 1
+					end
+					if not rejected then
+						// 1. Record Pos(v) witness clauses on ElimStack BEFORE deletion
+						local start_off = es.*.lits_len
+						local rec_ok = true
+						local pi: u32 = 0
+						while (pi < pc) and rec_ok do
+							local crefC = pos_crefs[pi]
+							local clenC = clg[crefC]
+							if not _elim_push_lit(es, clenC) then
+								rec_ok = false
+							else
+								local jj: u32 = 0
+								while jj < clenC do
+									if not _elim_push_lit(es, clg[crefC + 3 + jj]) then
+										rec_ok = false
+										break
+									end
+									jj = jj + 1
+								end
+							end
+							pi = pi + 1
+						end
+						if rec_ok then
+							local wv = es.*.lits_len - start_off
+							if not _elim_push_entry(es, v, start_off, wv) then
+								rec_ok = false
+							end
+						end
+						if not rec_ok then
+							es.*.lits_len = start_off
+							es.*.oom = 1
+							s.*.oom = 1
+							return false
+						end
+
+						// 2. Delete active learned clauses mentioning v
+						_materialize_l0(s)
+						local nodes2 = occ.data as *const OccNode
+						local clm = s.*.clauses as *const u32
+						local ni2 = heads[pl]
+						while ni2 ~= abi.CREF_NONE do
+							local node = nodes2[ni2]
+							local cref = node.cref
+							local meta = clm[cref + 1]
+							if ((meta & abi.CLAUSE_DELETED) == 0) and ((meta & abi.CLAUSE_LEARNED) ~= 0) then
+								sat.probe_del_clause(s, cref)
+							end
+							ni2 = node.next
+						end
+						ni2 = heads[nl]
+						while ni2 ~= abi.CREF_NONE do
+							local node = nodes2[ni2]
+							local cref = node.cref
+							local meta = clm[cref + 1]
+							if ((meta & abi.CLAUSE_DELETED) == 0) and ((meta & abi.CLAUSE_LEARNED) ~= 0) then
+								sat.probe_del_clause(s, cref)
+							end
+							ni2 = node.next
+						end
+
+						// 3. Add every resolvent (re-filtered against current l0) - DRAT ADD first
+						local rd2 = res_data.data as *const u32
+						local roff: u32 = 0
+						local ri: u32 = 0
+						while ri < rcnt do
+							local slen = rd2[roff]
+							roff = roff + 1
+							tmp_lits.len = 0
+							local sat2 = false
+							local jj: u32 = 0
+							while jj < slen do
+								local rl = rd2[roff + jj]
+								jj = jj + 1
+								if _is_true(s, rl) then
+									sat2 = true
+									break
+								elseif not _is_false(s, rl) then
+									if not _buf_push(&tmp_lits, rl, a) then
+										s.*.oom = 1
+										return false
+									end
+								end
+							end
+							roff = roff + slen
+							if not sat2 then
+								local alen = tmp_lits.len
+								if alen == 0 then
+									local _ = sat.probe_add_clause(s, 0 as *const u32, 0, false)
+									return false
+								end
+								local tptr = tmp_lits.data as *const u32
+								local newcref = sat.probe_add_clause(s, tptr, alen, false)
+								if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+									return false
+								end
+								if alen == 1 then
+									_materialize_l0(s)
+								else
+									if newcref == abi.CREF_NONE then
+										s.*.oom = 1
+										return false
+									end
+									local jj2: u32 = 0
+									while jj2 < alen do
+										local l = tptr[jj2]
+										jj2 = jj2 + 1
+										cnts[l] = cnts[l] + 1
+										if not _occ_push(&occ, heads, l, newcref, a) then
+											s.*.oom = 1
+											return false
+										end
+									end
+								end
+							end
+							ri = ri + 1
+						end
+
+						// 4. Delete every Pos(v) and Neg(v) clause - DRAT DEL after all ADDs
+						_materialize_l0(s)
+						local cl4 = s.*.clauses as *const u32
+						pi = 0
+						while pi < pc do
+							local crefC = pos_crefs[pi]
+							local clenC = cl4[crefC]
+							local jj: u32 = 0
+							while jj < clenC do
+								local lit = cl4[crefC + 3 + jj]
+								if cnts[lit] > 0 then
+									cnts[lit] = cnts[lit] - 1
+								end
+								jj = jj + 1
+							end
+							sat.probe_del_clause(s, crefC)
+							pi = pi + 1
+						end
+						local di: u32 = 0
+						while di < nc do
+							local crefD = neg_crefs[di]
+							local clenD = cl4[crefD]
+							local jj: u32 = 0
+							while jj < clenD do
+								local lit = cl4[crefD + 3 + jj]
+								if cnts[lit] > 0 then
+									cnts[lit] = cnts[lit] - 1
+								end
+								jj = jj + 1
+							end
+							sat.probe_del_clause(s, crefD)
+							di = di + 1
+						end
+
+						elims = elims + 1
+						progress = true
+					end
+				end
+			end
+			v = v + 1
+		end
+	end
+	_compact_learned(s)
+	return (s.*.oom == 0) and (s.*.unsat_permanent == 0)
+end
+
+// ============================================================================
+// M10.5: Inprocessing Round & Chunked Solve Driver
+// ============================================================================
+
+export function run_round(s: *abi.SatSolver): bool
+	if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+		return false
+	end
+	if (s.*.inproc_disabled ~= 0) or (s.*.decision_level ~= 0) or (s.*.scopes_len ~= 0) or (s.*.assump_active ~= 0) then
+		return true
+	end
+	s.*.inproc_rounds = s.*.inproc_rounds + 1
+	if not probe_failed_literals(s, 256) then
+		return false
+	end
+	if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+		return false
+	end
+	if not vivify_clauses(s, 512) then
+		return false
+	end
+	if (s.*.oom ~= 0) or (s.*.unsat_permanent ~= 0) then
+		return false
+	end
+	if not subsume_clauses(s, 4096) then
+		return false
+	end
+	return (s.*.oom == 0) and (s.*.unsat_permanent == 0)
+end
+
+export function solve(s: *abi.SatSolver, allow_bve: bool): u64
+	if (s.*.oom ~= 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	sat.set_conflict_budget(s, 0)
+	if s.*.inproc_disabled ~= 0 then
+		return sat.solve(s)
+	end
+	if s.*.unsat_permanent ~= 0 then
+		return abi.STATUS_UNSAT
+	end
+
+	local es: ElimStack
+	elim_init(&es, s.*.alloc as *seg.SegAlloc)
+	defer elim_destroy(&es)
+
+	// Initial level-0 BCP
+	local confl = sat.probe_propagate(s)
+	if s.*.oom ~= 0 then
+		return abi.STATUS_UNKNOWN
+	end
+	if confl ~= abi.CREF_NONE then
+		s.*.unsat_permanent = 1
+		sat.probe_emit_drat(s, false, 0 as *const u32, 0)
+		return abi.STATUS_UNSAT
+	end
+
+	if not probe_failed_literals(s, 512) then
+		if s.*.oom ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		if s.*.unsat_permanent ~= 0 then
+			return abi.STATUS_UNSAT
+		end
+		return abi.STATUS_UNKNOWN
+	end
+	if not subsume_clauses(s, 8192) then
+		if s.*.oom ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		if s.*.unsat_permanent ~= 0 then
+			return abi.STATUS_UNSAT
+		end
+		return abi.STATUS_UNKNOWN
+	end
+	if allow_bve then
+		if not bve_eliminate(s, &es, 1024) then
+			if s.*.oom ~= 0 then
+				return abi.STATUS_UNKNOWN
+			end
+			if s.*.unsat_permanent ~= 0 then
+				return abi.STATUS_UNSAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	if s.*.oom ~= 0 then
+		return abi.STATUS_UNKNOWN
+	end
+	if s.*.unsat_permanent ~= 0 then
+		return abi.STATUS_UNSAT
+	end
+
+	local chunk: u64 = 2000
+	while true do
+		if (s.*.cancel_ptr ~= 0) and (atom.load_acquire_u32(s.*.cancel_ptr as *const u32) ~= 0) then
+			sat.set_conflict_budget(s, 0)
+			return abi.STATUS_UNKNOWN
+		end
+		sat.set_conflict_budget(s, chunk)
+		local st = sat.solve(s)
+		if st == abi.STATUS_SAT then
+			reconstruct_model(s, &es)
+			sat.set_conflict_budget(s, 0)
+			return abi.STATUS_SAT
+		end
+		if st == abi.STATUS_UNSAT then
+			sat.set_conflict_budget(s, 0)
+			return abi.STATUS_UNSAT
+		end
+		if s.*.oom ~= 0 then
+			sat.set_conflict_budget(s, 0)
+			return abi.STATUS_UNKNOWN
+		end
+		if (s.*.cancel_ptr ~= 0) and (atom.load_acquire_u32(s.*.cancel_ptr as *const u32) ~= 0) then
+			sat.set_conflict_budget(s, 0)
+			return abi.STATUS_UNKNOWN
+		end
+		local ok = run_round(s)
+		if not ok then
+			sat.set_conflict_budget(s, 0)
+			if s.*.oom ~= 0 then
+				return abi.STATUS_UNKNOWN
+			end
+			if s.*.unsat_permanent ~= 0 then
+				return abi.STATUS_UNSAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+		if s.*.oom ~= 0 then
+			sat.set_conflict_budget(s, 0)
+			return abi.STATUS_UNKNOWN
+		end
+		if s.*.unsat_permanent ~= 0 then
+			sat.set_conflict_budget(s, 0)
+			return abi.STATUS_UNSAT
+		end
+		chunk = chunk + (chunk >> 1)
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+end

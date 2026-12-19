@@ -1,0 +1,301 @@
+// unown/host/portfolio.hydro — Layer 2: Zero-Libc Multi-Threaded Parallel SAT Portfolio
+// Features:
+//   - Portable cross-OS threading via `std/os/thread.asm` (raw Linux clone / Darwin / Win32)
+//   - Completely isolated per-worker `SegAlloc`, `SatSolver`, and optional `DratProof` (zero data races!)
+//   - Diversified worker strategies (polarity, VSIDS seed, BVE vs pure-vivification profiles)
+//   - Cooperative lock-free `cancel_flag` abort within <= 256 conflicts once ANY worker wins
+//   - Mandatory independent model verification (`drat.check_model`) & DRAT verification (`drat.verify`)
+// Zero libc, zero global mutable state, zero leaks.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "unown/host/os_bridge.asm" as host
+import "std/os/thread.asm" as thr
+import "std/atomic.asm" as atom
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/sat/inproc.asm" as inproc
+import "build/asm/unown/proof/drat.asm" as drat
+
+const WORKER_STACK_SIZE: usize = 2097152 // 2 MiB per worker thread stack
+const MAX_WORKERS: u32 = 64
+
+struct WorkerCtx
+	log_ptr:         u64 // *const abi.ClauseLog (read-only shared parsed clauses)
+	cancel_ptr:      u64 // *u32 (shared volatile winner flag)
+	max_vars:        u32
+	worker_id:       u32
+	record_drat:     u32
+	check_drat:      u32
+	inproc_disabled: u32
+	init_ok:         u32
+	status:          u64 // abi.STATUS_SAT / STATUS_UNSAT / STATUS_UNKNOWN
+	conflicts:       u64
+	decisions:       u64
+	propagations:    u64
+	restarts:        u64
+	inproc_rounds:   u64
+	num_vars:        u32
+	drat_ok:         u32
+	// Owned per-worker solver & proof (destroyed by main thread after join!)
+	w_alloc:         seg.SegAlloc
+	w_sat:           abi.SatSolver
+	w_proof:         abi.DratProof
+end
+
+export struct PortfolioResult
+	status:        u64
+	winner_id:     u32
+	drat_ok:       u32
+	num_vars:      u32
+	_pad0:         u32
+	conflicts:     u64
+	decisions:     u64
+	propagations:  u64
+	restarts:      u64
+	inproc_rounds: u64
+	drat_buf:      u64 // optional ASCII DRAT buffer allocated on main_alloc when flag bit 2 set
+	drat_len:      u64
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _worker_entry(arg: *u8)
+	local w = arg as *WorkerCtx
+	w.*.status = abi.STATUS_UNKNOWN
+	if not host.host_seg_init(&w.*.w_alloc) then
+		return
+	end
+	sat.init(&w.*.w_sat, &w.*.w_alloc)
+	drat.proof_init(&w.*.w_proof, &w.*.w_alloc, w.*.record_drat ~= 0)
+	w.*.init_ok = 1
+
+	local cptr = w.*.cancel_ptr as *u32
+	sat.set_cancel_ptr(&w.*.w_sat, cptr as *const u32)
+	sat.set_seed(&w.*.w_sat, w.*.worker_id as u64)
+	if w.*.inproc_disabled ~= 0 then
+		sat.set_inproc_disabled(&w.*.w_sat, true)
+	end
+	if w.*.record_drat ~= 0 then
+		sat.set_proof(&w.*.w_sat, &w.*.w_proof)
+	end
+	if not sat.ensure_vars(&w.*.w_sat, w.*.max_vars) then
+		return
+	end
+
+	// Load read-only clauses from shared ClauseLog into this worker's private SatSolver!
+	local log = w.*.log_ptr as *const abi.ClauseLog
+	local words = log.*.words as *const u32
+	local pos: usize = 0
+	local ci: u64 = 0
+	while (ci < log.*.num_clauses) and (w.*.w_sat.unsat_permanent == 0) and (w.*.w_sat.oom == 0) do
+		local clen = words[pos]
+		pos = pos + 1
+		local lptr = (log.*.words + ((pos as u64) * 4)) as *const u32
+		local _ = sat.add_clause(&w.*.w_sat, lptr, clen)
+		pos = pos + (clen as usize)
+		ci = ci + 1
+	end
+
+	// Diversify BVE across portfolio workers: even workers enable BVE, odd workers focus on Vivification + FLP!
+	local allow_bve = (w.*.inproc_disabled == 0) and ((w.*.worker_id & 1) == 0)
+	local st = inproc.solve(&w.*.w_sat, allow_bve)
+
+	if st == abi.STATUS_SAT then
+		if drat.check_model(log, sat.model_ptr(&w.*.w_sat), w.*.w_sat.num_vars) then
+			w.*.status = abi.STATUS_SAT
+			w.*.num_vars = w.*.w_sat.num_vars
+			atom.store_release_u32(cptr, 1)
+		end
+	elseif st == abi.STATUS_UNSAT then
+		if w.*.check_drat ~= 0 then
+			if drat.verify(log, &w.*.w_proof, &w.*.w_alloc) then
+				w.*.drat_ok = 1
+				w.*.status = abi.STATUS_UNSAT
+				atom.store_release_u32(cptr, 1)
+			end
+		else
+			w.*.status = abi.STATUS_UNSAT
+			atom.store_release_u32(cptr, 1)
+		end
+	end
+	w.*.conflicts = w.*.w_sat.conflicts
+	w.*.decisions = w.*.w_sat.decisions
+	w.*.propagations = w.*.w_sat.propagations
+	w.*.restarts = w.*.w_sat.restarts
+	w.*.inproc_rounds = w.*.w_sat.inproc_rounds
+end
+
+// Resolve requested thread count (0 -> auto cpu_count clamped to [1, MAX_WORKERS])
+export function resolve_threads(req: u32): u32
+	local n = req
+	if n == 0 then
+		n = thr.cpu_count()
+	end
+	if n < 1 then
+		n = 1
+	end
+	if n > MAX_WORKERS then
+		n = MAX_WORKERS
+	end
+	return n
+end
+
+// Run parallel diversified SAT portfolio over pre-parsed ClauseLog with `num_threads` workers!
+// `flags`: bit 0 = check_drat, bit 1 = inproc_disabled, bit 2 = export_drat_ascii.
+// Returns `(model_buf_on_main_alloc, num_vars)` on SAT (or `(0, 0)` on UNSAT/UNKNOWN).
+export function solve_log(
+	main_alloc: *seg.SegAlloc,
+	log: *const abi.ClauseLog,
+	max_vars: u32,
+	num_threads: u32,
+	flags: u32,
+	out_res: *PortfolioResult
+): (*u8, u32)
+	_zero(out_res as *u8, sizeof(PortfolioResult))
+	out_res.*.status = abi.STATUS_UNKNOWN
+	local n = resolve_threads(num_threads)
+	local check_drat = flags & 1
+	local inproc_dis = (flags >> 1) & 1
+	local want_ascii = (flags >> 2) & 1
+	local rec_drat: u32 = 0
+	if (check_drat ~= 0) or (want_ascii ~= 0) then
+		rec_drat = 1
+	end
+
+	local w_bytes = (n as usize) * sizeof(WorkerCtx)
+	local t_bytes = (n as usize) * sizeof(thr.Thread)
+	local s_bytes = (n as usize) * 8
+	local w_ptr = seg.seg_alloc(main_alloc, w_bytes)
+	local t_ptr = seg.seg_alloc(main_alloc, t_bytes)
+	local stks_ptr = seg.seg_alloc(main_alloc, s_bytes)
+	if ((w_ptr as u64) == 0) or ((t_ptr as u64) == 0) or ((stks_ptr as u64) == 0) then
+		seg.seg_free(main_alloc, w_ptr)
+		seg.seg_free(main_alloc, t_ptr)
+		seg.seg_free(main_alloc, stks_ptr)
+		return 0 as *u8, 0
+	end
+	_zero(w_ptr, w_bytes)
+	_zero(t_ptr, t_bytes)
+	_zero(stks_ptr, s_bytes)
+	defer seg.seg_free(main_alloc, w_ptr)
+	defer seg.seg_free(main_alloc, t_ptr)
+	defer seg.seg_free(main_alloc, stks_ptr)
+
+	local ws = w_ptr as *WorkerCtx
+	local ts = t_ptr as *thr.Thread
+	local stks = stks_ptr as *u64
+	local cancel_flag: u32 = 0
+
+	// Spawn workers 1 .. n-1 on background OS threads; run worker 0 directly on the calling thread!
+	local spawned: u32 = 1
+	local i: u32 = 1
+	while i < n do
+		local sp = host.vm_alloc(WORKER_STACK_SIZE)
+		if (sp as u64) == 0 then
+			break
+		end
+		stks[i] = sp as u64
+		ws[i].log_ptr = log as u64
+		ws[i].cancel_ptr = &cancel_flag as u64
+		ws[i].max_vars = max_vars
+		ws[i].worker_id = i
+		ws[i].record_drat = rec_drat
+		ws[i].check_drat = check_drat
+		ws[i].inproc_disabled = inproc_dis
+		local desc: thr.ThreadStack
+		desc.base = sp as u64
+		desc.size = WORKER_STACK_SIZE as u64
+		local rc = thr.spawn(&ts[i], _worker_entry as *const u8, (&ws[i]) as *u8, &desc)
+		if rc ~= 0 then
+			local _f = host.vm_free(sp, WORKER_STACK_SIZE)
+			stks[i] = 0
+			break
+		end
+		spawned = spawned + 1
+		i = i + 1
+	end
+
+	ws[0].log_ptr = log as u64
+	ws[0].cancel_ptr = &cancel_flag as u64
+	ws[0].max_vars = max_vars
+	ws[0].worker_id = 0
+	ws[0].record_drat = rec_drat
+	ws[0].check_drat = check_drat
+	ws[0].inproc_disabled = inproc_dis
+	_worker_entry((&ws[0]) as *u8)
+
+	// Join every spawned worker thread & free its 2 MiB stack!
+	i = 1
+	while i < spawned do
+		local _j = thr.join(&ts[i])
+		if stks[i] ~= 0 then
+			local _f = host.vm_free(stks[i] as *u8, WORKER_STACK_SIZE)
+			stks[i] = 0
+		end
+		i = i + 1
+	end
+
+	// Select winning worker (lowest worker_id with verified SAT/UNSAT!)
+	local win: u32 = abi.ID_NONE
+	i = 0
+	while i < spawned do
+		if (ws[i].status == abi.STATUS_SAT) or (ws[i].status == abi.STATUS_UNSAT) then
+			win = i
+			break
+		end
+		i = i + 1
+	end
+
+	local out_model: *u8 = 0 as *u8
+	local out_nvars: u32 = 0
+	if win ~= abi.ID_NONE then
+		out_res.*.status = ws[win].status
+		out_res.*.winner_id = win
+		out_res.*.drat_ok = ws[win].drat_ok
+		out_res.*.num_vars = ws[win].num_vars
+		out_res.*.conflicts = ws[win].conflicts
+		out_res.*.decisions = ws[win].decisions
+		out_res.*.propagations = ws[win].propagations
+		out_res.*.restarts = ws[win].restarts
+		out_res.*.inproc_rounds = ws[win].inproc_rounds
+		if (ws[win].status == abi.STATUS_SAT) and (ws[win].num_vars > 0) then
+			local mv = seg.seg_alloc(main_alloc, ws[win].num_vars as usize)
+			if (mv as u64) ~= 0 then
+				local _cp = smem.copy(mv, sat.model_ptr(&ws[win].w_sat), ws[win].num_vars as usize)
+				out_model = mv
+				out_nvars = ws[win].num_vars
+			else
+				// Fail closed on model-copy OOM: NEVER emit SAT with a missing/empty model!
+				out_res.*.status = abi.STATUS_UNKNOWN
+				out_res.*.num_vars = 0
+			end
+		elseif (ws[win].status == abi.STATUS_UNSAT) and (want_ascii ~= 0) then
+			local dbuf, dlen = drat.format_ascii(&ws[win].w_proof, main_alloc)
+			out_res.*.drat_buf = dbuf as u64
+			out_res.*.drat_len = dlen as u64
+		end
+	end
+
+	// Destroy every worker arena (zero leaks!)
+	i = 0
+	while i < spawned do
+		if ws[i].init_ok ~= 0 then
+			drat.proof_free(&ws[i].w_proof)
+			sat.destroy(&ws[i].w_sat)
+			seg.seg_destroy(&ws[i].w_alloc)
+		end
+		i = i + 1
+	end
+	return out_model, out_nvars
+end
+
+end
