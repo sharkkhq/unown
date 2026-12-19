@@ -609,8 +609,9 @@ struct SmtSession, layout=c
 	chc_preds_cap:       u32
 	auflia_model:        u64 // *abi.AufliaModelView (owned when non-zero)
 	ufbv_model:          u64 // opaque *UfbvModel handle (owned when non-zero)
+	auflia_inc:          u64 // opaque *LocalSolver persistent incremental AUFLIA handle (owned when non-zero)
 end
-assert SmtSession.SIZE == 392
+assert SmtSession.SIZE == 400
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus

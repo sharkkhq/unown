@@ -435,6 +435,13 @@ function _free_auflia_model(sess: *abi.SmtSession)
 	end
 end
 
+function _free_auflia_inc(sess: *abi.SmtSession)
+	if sess.*.auflia_inc ~= 0 then
+		tauflia.inc_destroy(sess.*.alloc as *seg.SegAlloc, sess.*.auflia_inc)
+		sess.*.auflia_inc = 0
+	end
+end
+
 export function destroy(sess: *abi.SmtSession)
 	if (sess as u64) == 0 then
 		return
@@ -446,6 +453,7 @@ export function destroy(sess: *abi.SmtSession)
 	_free_drat(sess)
 	_free_nla_alg(sess)
 	_free_auflia_model(sess)
+	_free_auflia_inc(sess)
 	_free_objs_from(sess, 0)
 	_free_softs_from(sess, 0)
 	seg.seg_free(a, sess.*.objs as *u8)
@@ -542,6 +550,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	_free_objs_from(sess, 0)
 	_free_softs_from(sess, 0)
 	_free_auflia_model(sess)
+	_free_auflia_inc(sess)
 	sess.*.asserts_len = 0
 	sess.*.named_len = 0
 	sess.*.chc_preds_len = 0
@@ -2812,6 +2821,11 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 		arr[idx].objs_len = sess.*.objs_len
 		arr[idx].softs_len = sess.*.softs_len
 		sess.*.scopes_len = idx + 1
+		if sess.*.auflia_inc ~= 0 then
+			if not tauflia.inc_push(sess.*.auflia_inc) then
+				_free_auflia_inc(sess)
+			end
+		end
 		i = i + 1
 	end
 	sess.*.last_status = abi.STATUS_UNKNOWN
@@ -2869,6 +2883,11 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 
 		_free_nla_alg(sess)
 		_free_auflia_model(sess)
+		if sess.*.auflia_inc ~= 0 then
+			if not tauflia.inc_pop(sess.*.auflia_inc) then
+				_free_auflia_inc(sess)
+			end
+		end
 		if sess.*.str_st ~= 0 then
 			tstr.reset(sess.*.str_st as *abi.StrState)
 		end
@@ -6060,12 +6079,34 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 					local _ = hsh.out_cstr(out, &s_unk[0])
 					return abi.STATUS_UNKNOWN
 				end
-				local sq: tauflia.SolveQuery
-				sq.asserts = sess.*.asserts
-				sq.assumps = assumps as u64
-				sq.asserts_len = sess.*.asserts_len
-				sq.num_assumps = num_assumps
-				local ax_st = tauflia.solve_model(a_au, actx, &sq, mv_ptr as *abi.AufliaModelView)
+				local iq: tauflia.IncSolveQuery
+				iq.asserts = sess.*.asserts
+				iq.assumps = assumps as u64
+				iq.asserts_len = sess.*.asserts_len
+				iq.num_assumps = num_assumps
+				iq.scopes_len = sess.*.scopes_len
+				iq._pad = 0
+				local marks_ptr: *u8 = 0 as *u8
+				if sess.*.scopes_len > 0 then
+					marks_ptr = seg.seg_alloc(a_au, (sess.*.scopes_len as usize) * 4)
+					if (marks_ptr as u64) == 0 then
+						seg.seg_free(a_au, mv_ptr)
+						sess.*.oom = 1
+						sess.*.last_status = abi.STATUS_UNKNOWN
+						local _ = hsh.out_cstr(out, &s_unk[0])
+						return abi.STATUS_UNKNOWN
+					end
+					local mp = marks_ptr as *u32
+					local sc_arr = sess.*.scopes as *const abi.ScopeFrame
+					local smi: u32 = 0
+					while smi < sess.*.scopes_len do
+						mp[smi] = sc_arr[smi].asserts_len
+						smi = smi + 1
+					end
+				end
+				iq.scope_marks = marks_ptr as u64
+				local ax_st = tauflia.solve_model_inc(a_au, actx, &iq, &sess.*.auflia_inc, mv_ptr as *abi.AufliaModelView)
+				seg.seg_free(a_au, marks_ptr)
 				if ax_st == abi.STATUS_SAT then
 					sess.*.last_status = abi.STATUS_SAT
 					sess.*.auflia_model = mv_ptr as u64

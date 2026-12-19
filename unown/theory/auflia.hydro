@@ -105,6 +105,26 @@ struct MbPair
 	v2: u32
 end
 
+// Persistent incremental push/pop scope watermarks on LocalSolver
+struct AufliaScope
+	asserts_synced: u32
+	stores_seeded:  u32
+	ufs_len:        u32
+	uf_args_len:    u32
+	sels_len:       u32
+	stores_len:     u32
+	carrs_len:      u32
+	arr_t_len:      u32
+	dt_t_len:       u32
+	dt_c_len:       u32
+	dt_s_len:       u32
+	dt_te_len:      u32
+	ttl_trail_len:  u32
+	pmap_trail_len: u32
+	lemmas_len:     u32
+	_pad:           u32
+end
+
 // Local self-contained solver state (zero globals, destroyed cleanly on exit)
 struct LocalSolver
 	alloc:        u64
@@ -163,6 +183,18 @@ struct LocalSolver
 	amv_idx:      u64 // *u32: tid -> idx into ArithModelView.entries (O(1) per-round cache)
 	amv_idx_len:  u32
 	amv_idx_cap:  u32
+	// Persistent incremental scope watermarks & undo trails
+	ttl_trail:      u64 // *u32
+	ttl_trail_len:  u32
+	ttl_trail_cap:  u32
+	pmap_trail:     u64 // *u32
+	pmap_trail_len: u32
+	pmap_trail_cap: u32
+	scopes:         u64 // *AufliaScope
+	scopes_len:     u32
+	scopes_cap:     u32
+	asserts_synced: u32
+	stores_seeded:  u32
 end
 
 region text
@@ -235,6 +267,34 @@ function _ensure_pmap(ls: *LocalSolver, need: u32): bool
 		m[i] = abi.ID_NONE
 		i = i + 1
 	end
+	return true
+end
+
+function _ttl_set(ls: *LocalSolver, tid: u32, lit: u32): bool
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _grow(a, &ls.*.ttl_trail, &ls.*.ttl_trail_cap, ls.*.ttl_trail_len + 1, 4) then
+		ls.*.oom = 1
+		return false
+	end
+	local tr = ls.*.ttl_trail as *u32
+	tr[ls.*.ttl_trail_len] = tid
+	ls.*.ttl_trail_len = ls.*.ttl_trail_len + 1
+	local tw = ls.*.ttl as *u32
+	tw[tid] = lit
+	return true
+end
+
+function _pmap_set(ls: *LocalSolver, tid: u32, val: u32): bool
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _grow(a, &ls.*.pmap_trail, &ls.*.pmap_trail_cap, ls.*.pmap_trail_len + 1, 4) then
+		ls.*.oom = 1
+		return false
+	end
+	local tr = ls.*.pmap_trail as *u32
+	tr[ls.*.pmap_trail_len] = tid
+	ls.*.pmap_trail_len = ls.*.pmap_trail_len + 1
+	local pm = ls.*.pmap as *u32
+	pm[tid] = val
 	return true
 end
 
@@ -612,8 +672,10 @@ function _ensure_dt_bool_term(ls: *LocalSolver, tid: u32): bool
 			return false
 		end
 	end
-	local tw = ls.*.ttl as *u32
-	tw[tid] = lit
+	if not _ttl_set(ls, tid, lit) then
+		ls.*.dt_oom = 1
+		return false
+	end
 	return true
 end
 
@@ -994,8 +1056,9 @@ function _purify_term(ls: *LocalSolver, root: u32, extra_p: *u64, extra_len: *u3
 					return abi.ID_NONE
 				end
 			end
-			local pm = ls.*.pmap as *u32
-			pm[tid] = tid
+			if not _pmap_set(ls, tid, tid) then
+				return abi.ID_NONE
+			end
 			sp = top
 			continue
 		end
@@ -1156,8 +1219,9 @@ function _purify_term(ls: *LocalSolver, root: u32, extra_p: *u64, extra_len: *u3
 		if not _ensure_pmap(ls, actx.*.terms_len) then
 			return abi.ID_NONE
 		end
-		local pm = ls.*.pmap as *u32
-		pm[tid] = res
+		if not _pmap_set(ls, tid, res) then
+			return abi.ID_NONE
+		end
 		sp = top
 	end
 	return (ls.*.pmap as *const u32)[root]
@@ -1300,13 +1364,15 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 		end
 		local nd = (actx.*.terms as *const abi.TermNode)[tid]
 		if nd.kind == abi.EXPR_TRUE then
-			local tw0 = ls.*.ttl as *u32
-			tw0[tid] = SAT_TRUE_LIT
+			if not _ttl_set(ls, tid, SAT_TRUE_LIT) then
+				return abi.LIT_NONE
+			end
 			sp = top
 			continue
 		elseif nd.kind == abi.EXPR_FALSE then
-			local tw1 = ls.*.ttl as *u32
-			tw1[tid] = SAT_FALSE_LIT
+			if not _ttl_set(ls, tid, SAT_FALSE_LIT) then
+				return abi.LIT_NONE
+			end
 			sp = top
 			continue
 		elseif nd.kind == abi.EXPR_CONST then
@@ -1314,8 +1380,9 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 			if lit == abi.LIT_NONE then
 				return abi.LIT_NONE
 			end
-			local tw = ls.*.ttl as *u32
-			tw[tid] = lit
+			if not _ttl_set(ls, tid, lit) then
+				return abi.LIT_NONE
+			end
 			sp = top
 			continue
 		elseif (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.DT_OP_TESTER) or ((nd.aux == abi.DT_OP_SEL) and (nd.sort == actx.*.bool_sort))) then
@@ -1335,16 +1402,18 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 			if not _ensure_ttl(ls, actx.*.terms_len) then
 				return abi.LIT_NONE
 			end
-			local tw = ls.*.ttl as *u32
-			tw[tid] = lit
+			if not _ttl_set(ls, tid, lit) then
+				return abi.LIT_NONE
+			end
 			sp = top
 			continue
 		elseif (nd.kind == abi.EXPR_EQ) and (nd.args_len == 2) then
 			local c0 = (actx.*.term_args as *const u32)[nd.args_off]
 			local c1 = (actx.*.term_args as *const u32)[nd.args_off + 1]
 			if c0 == c1 then
-				local tw_r = ls.*.ttl as *u32
-				tw_r[tid] = SAT_TRUE_LIT
+				if not _ttl_set(ls, tid, SAT_TRUE_LIT) then
+					return abi.LIT_NONE
+				end
 				sp = top
 				continue
 			end
@@ -1360,8 +1429,9 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 				if not _ensure_ttl(ls, actx.*.terms_len) then
 					return abi.LIT_NONE
 				end
-				local tw = ls.*.ttl as *u32
-				tw[tid] = lit
+				if not _ttl_set(ls, tid, lit) then
+					return abi.LIT_NONE
+				end
 				sp = top
 				continue
 			elseif cs ~= actx.*.bool_sort then
@@ -1379,8 +1449,9 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 						return abi.LIT_NONE
 					end
 				end
-				local tw = ls.*.ttl as *u32
-				tw[tid] = lit
+				if not _ttl_set(ls, tid, lit) then
+					return abi.LIT_NONE
+				end
 				sp = top
 				continue
 			end
@@ -1389,8 +1460,9 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 			// Expand pairwise `distinct(a_0, ..., a_{m-1})` into `(and (not (= a_i a_j)) ...)`!
 			local m = nd.args_len
 			if m <= 1 then
-				local tw = ls.*.ttl as *u32
-				tw[tid] = SAT_TRUE_LIT
+				if not _ttl_set(ls, tid, SAT_TRUE_LIT) then
+					return abi.LIT_NONE
+				end
 				sp = top
 				continue
 			end
@@ -1433,8 +1505,9 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 			if (clit == abi.LIT_NONE) or (not _ensure_ttl(ls, actx.*.terms_len)) then
 				return abi.LIT_NONE
 			end
-			local tw = ls.*.ttl as *u32
-			tw[tid] = clit
+			if not _ttl_set(ls, tid, clit) then
+				return abi.LIT_NONE
+			end
 			sp = top
 			continue
 		elseif (nd.kind == abi.EXPR_EQ) and (nd.args_len > 2) then
@@ -1467,8 +1540,9 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 			if (clit == abi.LIT_NONE) or (not _ensure_ttl(ls, actx.*.terms_len)) then
 				return abi.LIT_NONE
 			end
-			local tw = ls.*.ttl as *u32
-			tw[tid] = clit
+			if not _ttl_set(ls, tid, clit) then
+				return abi.LIT_NONE
+			end
 			sp = top
 			continue
 		end
@@ -1613,8 +1687,9 @@ function _encode_bool(ls: *LocalSolver, root: u32): u32
 		if not _ensure_ttl(ls, actx.*.terms_len) then
 			return abi.LIT_NONE
 		end
-		local tw = ls.*.ttl as *u32
-		tw[tid] = out_lit
+		if not _ttl_set(ls, tid, out_lit) then
+			return abi.LIT_NONE
+		end
 		sp = top
 	end
 	return (ls.*.ttl as *const u32)[root]
@@ -4486,6 +4561,9 @@ function _destroy_local(ls: *LocalSolver)
 	seg.seg_free(alloc, ls.*.dt_sels as *u8)
 	seg.seg_free(alloc, ls.*.dt_testers as *u8)
 	seg.seg_free(alloc, ls.*.amv_idx as *u8)
+	seg.seg_free(alloc, ls.*.ttl_trail as *u8)
+	seg.seg_free(alloc, ls.*.pmap_trail as *u8)
+	seg.seg_free(alloc, ls.*.scopes as *u8)
 	seg.seg_free(alloc, ls as *u8)
 end
 
@@ -4960,6 +5038,787 @@ export function solve_model(
 		return abi.STATUS_UNKNOWN
 	end
 	return abi.STATUS_UNKNOWN
+end
+
+// ============================================================================
+// Persistent Incremental LocalSolver (push / pop / check-sat-assuming)
+// ============================================================================
+
+function _new_local(alloc: *seg.SegAlloc, actx: *abi.AstContext): u64
+	local ls_ptr = seg.seg_alloc(alloc, sizeof(LocalSolver))
+	if (ls_ptr as u64) == 0 then
+		return 0
+	end
+	_zero(ls_ptr, sizeof(LocalSolver))
+	local ls = ls_ptr as *LocalSolver
+	ls.*.alloc = alloc as u64
+	ls.*.ast = actx as u64
+	sat.init(&ls.*.sat, alloc)
+	if not tbus.init(&ls.*.bus, alloc, actx) then
+		sat.destroy(&ls.*.sat)
+		seg.seg_free(alloc, ls_ptr)
+		return 0
+	end
+	if not tarith.init(&ls.*.arith, alloc, actx, &ls.*.sat) then
+		tbus.destroy(&ls.*.bus)
+		sat.destroy(&ls.*.sat)
+		seg.seg_free(alloc, ls_ptr)
+		return 0
+	end
+	local v0 = sat.new_var(&ls.*.sat)
+	if v0 == abi.ID_NONE then
+		tarith.destroy(&ls.*.arith)
+		tbus.destroy(&ls.*.bus)
+		sat.destroy(&ls.*.sat)
+		seg.seg_free(alloc, ls_ptr)
+		return 0
+	end
+	local u0: [1]u32
+	u0[0] = SAT_TRUE_LIT
+	if not sat.add_clause(&ls.*.sat, &u0[0], 1) then
+		tarith.destroy(&ls.*.arith)
+		tbus.destroy(&ls.*.bus)
+		sat.destroy(&ls.*.sat)
+		seg.seg_free(alloc, ls_ptr)
+		return 0
+	end
+	return ls as u64
+end
+
+function _assert_terms_range(ls: *LocalSolver, terms: *const u32, from_idx: u32, to_idx: u32): bool
+	if to_idx < from_idx then
+		return false
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	local ex_p: u64 = 0
+	local ex_len: u32 = 0
+	local ex_cap: u32 = 0
+	defer seg.seg_free(a, ex_p as *u8)
+	local i = from_idx
+	while i < to_idx do
+		if ls.*.sat.unsat_permanent ~= 0 then
+			return true
+		end
+		local pt = _purify_term(ls, terms[i], &ex_p, &ex_len, &ex_cap)
+		if (pt == abi.ID_NONE) or (not _assert_bool(ls, pt)) then
+			return false
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < ex_len do
+		if ls.*.sat.unsat_permanent ~= 0 then
+			return true
+		end
+		if not _assert_bool(ls, (ex_p as *const u32)[i]) then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _seed_stores(ls: *LocalSolver): bool
+	if ls.*.sat.unsat_permanent ~= 0 then
+		ls.*.stores_seeded = ls.*.stores_len
+		return true
+	end
+	local actx = ls.*.ast as *abi.AstContext
+	local i = ls.*.stores_seeded
+	while i < ls.*.stores_len do
+		if ls.*.sat.unsat_permanent ~= 0 then
+			ls.*.stores_seeded = ls.*.stores_len
+			return true
+		end
+		local sr = (ls.*.stores as *const StoreRec)[i]
+		local _, vs = ast.sort_array_parts(actx, sr.sort_id)
+		local self_sel = _reg_select(ls, abi.ID_NONE, sr.orig_tid, sr.idx_tid, vs)
+		if self_sel == abi.ID_NONE then
+			return false
+		end
+		local eq_s = ast.mk_eq(actx, self_sel, sr.val_tid)
+		if (eq_s == abi.ID_NONE) or (not _assert_bool(ls, eq_s)) then
+			return false
+		end
+		i = i + 1
+	end
+	ls.*.stores_seeded = ls.*.stores_len
+	return true
+end
+
+function _sync_asserts_range(ls: *LocalSolver, asserts: *const u32, from_idx: u32, to_idx: u32): bool
+	if not _assert_terms_range(ls, asserts, from_idx, to_idx) then
+		return false
+	end
+	if not _seed_stores(ls) then
+		return false
+	end
+	ls.*.asserts_synced = to_idx
+	return true
+end
+
+function _push_scope(ls: *LocalSolver): bool
+	if ls.*.oom ~= 0 then
+		return false
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _grow(a, &ls.*.scopes, &ls.*.scopes_cap, ls.*.scopes_len + 1, sizeof(AufliaScope)) then
+		ls.*.oom = 1
+		return false
+	end
+	local idx = ls.*.scopes_len
+	local sc = ls.*.scopes as *AufliaScope
+	sc[idx].asserts_synced = ls.*.asserts_synced
+	sc[idx].stores_seeded = ls.*.stores_seeded
+	sc[idx].ufs_len = ls.*.ufs_len
+	sc[idx].uf_args_len = ls.*.uf_args_len
+	sc[idx].sels_len = ls.*.sels_len
+	sc[idx].stores_len = ls.*.stores_len
+	sc[idx].carrs_len = ls.*.carrs_len
+	sc[idx].arr_t_len = ls.*.arr_t_len
+	sc[idx].dt_t_len = ls.*.dt_t_len
+	sc[idx].dt_c_len = ls.*.dt_c_len
+	sc[idx].dt_s_len = ls.*.dt_s_len
+	sc[idx].dt_te_len = ls.*.dt_te_len
+	sc[idx].ttl_trail_len = ls.*.ttl_trail_len
+	sc[idx].pmap_trail_len = ls.*.pmap_trail_len
+	sc[idx].lemmas_len = ls.*.lemmas_len
+	sc[idx]._pad = 0
+	ls.*.scopes_len = idx + 1
+	if not sat.scope_push(&ls.*.sat) then
+		ls.*.scopes_len = idx
+		ls.*.oom = 1
+		return false
+	end
+	if not tbus.scope_push(&ls.*.bus) then
+		local _r1 = sat.scope_pop(&ls.*.sat)
+		ls.*.scopes_len = idx
+		ls.*.oom = 1
+		return false
+	end
+	if not tarith.push(&ls.*.arith) then
+		local _r2 = tbus.scope_pop(&ls.*.bus)
+		local _r3 = sat.scope_pop(&ls.*.sat)
+		ls.*.scopes_len = idx
+		ls.*.oom = 1
+		return false
+	end
+	return true
+end
+
+function _pop_scope(ls: *LocalSolver): bool
+	if (ls.*.oom ~= 0) or (ls.*.scopes_len == 0) then
+		return false
+	end
+	ls.*.scopes_len = ls.*.scopes_len - 1
+	local sc = (ls.*.scopes as *const AufliaScope)[ls.*.scopes_len]
+
+	local tt = ls.*.ttl_trail as *const u32
+	local ttl = ls.*.ttl as *u32
+	while ls.*.ttl_trail_len > sc.ttl_trail_len do
+		ls.*.ttl_trail_len = ls.*.ttl_trail_len - 1
+		local tid = tt[ls.*.ttl_trail_len]
+		ttl[tid] = abi.LIT_NONE
+	end
+	local pt = ls.*.pmap_trail as *const u32
+	local pm = ls.*.pmap as *u32
+	while ls.*.pmap_trail_len > sc.pmap_trail_len do
+		ls.*.pmap_trail_len = ls.*.pmap_trail_len - 1
+		local tid = pt[ls.*.pmap_trail_len]
+		pm[tid] = abi.ID_NONE
+	end
+
+	ls.*.asserts_synced = sc.asserts_synced
+	ls.*.stores_seeded = sc.stores_seeded
+	ls.*.ufs_len = sc.ufs_len
+	ls.*.uf_args_len = sc.uf_args_len
+	ls.*.sels_len = sc.sels_len
+	ls.*.stores_len = sc.stores_len
+	ls.*.carrs_len = sc.carrs_len
+	ls.*.arr_t_len = sc.arr_t_len
+	ls.*.dt_t_len = sc.dt_t_len
+	ls.*.dt_c_len = sc.dt_c_len
+	ls.*.dt_s_len = sc.dt_s_len
+	ls.*.dt_te_len = sc.dt_te_len
+	ls.*.lemmas_len = sc.lemmas_len
+
+	if ls.*.lem_ht_cap > 0 then
+		local ht = ls.*.lem_ht as *u32
+		_zero(ht as *u8, (ls.*.lem_ht_cap as usize) * 4)
+		local mask = (ls.*.lem_ht_cap - 1) as u64
+		local lks = ls.*.lemmas_seen as *const LemmaKey
+		local i: u32 = 0
+		while i < ls.*.lemmas_len do
+			local b = (_lkey_hash(&lks[i]) & mask) as u32
+			while ht[b] ~= 0 do
+				b = (b + 1) & (ls.*.lem_ht_cap - 1)
+			end
+			ht[b] = i + 1
+			i = i + 1
+		end
+	end
+
+	tarith.pop(&ls.*.arith)
+	local ok_b = tbus.scope_pop(&ls.*.bus)
+	local ok_s = sat.scope_pop(&ls.*.sat)
+	if (not ok_b) or (not ok_s) then
+		ls.*.oom = 1
+		return false
+	end
+	return true
+end
+
+export function inc_push(handle: u64): bool
+	if handle == 0 then
+		return false
+	end
+	return _push_scope(handle as *LocalSolver)
+end
+
+export function inc_pop(handle: u64): bool
+	if handle == 0 then
+		return false
+	end
+	return _pop_scope(handle as *LocalSolver)
+end
+
+export function inc_destroy(alloc: *seg.SegAlloc, handle: u64)
+	if handle == 0 then
+		return
+	end
+	if (alloc as u64) == 0 then
+		return
+	end
+	_destroy_local(handle as *LocalSolver)
+end
+
+export struct IncSolveQuery
+	asserts:          u64 // *const u32 (session.asserts[])
+	assumps:          u64 // *const u32 (check-sat-assuming)
+	scope_marks:      u64 // *const u32 (array of length scopes_len: asserts_len at each user push!)
+	asserts_len:      u32
+	num_assumps:      u32
+	scopes_len:       u32
+	_pad:             u32
+end
+
+function _sync_initial_scopes(ls: *LocalSolver, q: *const IncSolveQuery): bool
+	local asserts = q.*.asserts as *const u32
+	local asserts_len = q.*.asserts_len
+	local scopes_len = q.*.scopes_len
+	if (asserts_len > 0) and ((asserts as u64) == 0) then
+		return false
+	end
+	if (q.*.num_assumps > 0) and (q.*.assumps == 0) then
+		return false
+	end
+	if scopes_len == 0 then
+		return _sync_asserts_range(ls, asserts, 0, asserts_len)
+	end
+	if q.*.scope_marks == 0 then
+		return false
+	end
+	local marks = q.*.scope_marks as *const u32
+	local m0 = marks[0]
+	if m0 > asserts_len then
+		return false
+	end
+	local prev = m0
+	local k: u32 = 1
+	while k < scopes_len do
+		local mk = marks[k]
+		if (mk < prev) or (mk > asserts_len) then
+			return false
+		end
+		prev = mk
+		k = k + 1
+	end
+	if not _sync_asserts_range(ls, asserts, 0, m0) then
+		return false
+	end
+	local s: u32 = 0
+	while s < scopes_len do
+		if not _push_scope(ls) then
+			return false
+		end
+		local start_m = marks[s]
+		local end_m = asserts_len
+		if (s + 1) < scopes_len then
+			end_m = marks[s + 1]
+		end
+		if not _sync_asserts_range(ls, asserts, start_m, end_m) then
+			return false
+		end
+		s = s + 1
+	end
+	return true
+end
+
+function _inc_state_ok(ls: *const LocalSolver, q: *const IncSolveQuery): bool
+	if (ls.*.oom ~= 0) or (ls.*.dt_oom ~= 0) then
+		return false
+	end
+	if ls.*.scopes_len ~= q.*.scopes_len then
+		return false
+	end
+	if ls.*.asserts_synced > q.*.asserts_len then
+		return false
+	end
+	if q.*.scopes_len > 0 then
+		if q.*.scope_marks == 0 then
+			return false
+		end
+		local marks = q.*.scope_marks as *const u32
+		if marks[q.*.scopes_len - 1] > ls.*.asserts_synced then
+			return false
+		end
+	end
+	return true
+end
+
+function _run_cegar_loop(
+	ls: *LocalSolver,
+	q_asserts: *const u32,
+	q_asserts_len: u32,
+	q_assumps: *const u32,
+	q_num_assumps: u32,
+	out_mv: *abi.AufliaModelView
+): u64
+	if ls.*.sat.unsat_permanent ~= 0 then
+		return abi.STATUS_UNSAT
+	end
+	local alloc = ls.*.alloc as *seg.SegAlloc
+	local actx = ls.*.ast as *abi.AstContext
+	local round: u32 = 0
+	while round < 512 do
+		round = round + 1
+		tbus.invalidate_model(&ls.*.bus)
+		if ls.*.arith.non_linear_seen ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		tarith.begin_check(&ls.*.arith)
+		local st = sat.solve(&ls.*.sat)
+		if st == abi.STATUS_UNSAT then
+			return abi.STATUS_UNSAT
+		elseif st ~= abi.STATUS_SAT then
+			return abi.STATUS_UNKNOWN
+		end
+
+		local ares = tarith.check_and_refine(&ls.*.arith, ls.*.ttl as *const u32, ls.*.ttl_cap)
+		if ares == abi.ARITH_REFINED then
+			continue
+		elseif ares ~= abi.ARITH_SAT then
+			return abi.STATUS_UNKNOWN
+		end
+
+		local bres = tbus.check_full_inc(&ls.*.bus, &ls.*.sat)
+		if bres == abi.BUS_CONFLICT then
+			local larr = ls.*.bus.lemma as *const u32
+			local pos: u32 = 0
+			local llen = ls.*.bus.lemma_len
+			while pos < llen do
+				local cl_len = larr[pos]
+				pos = pos + 1
+				if (pos + cl_len) > llen then
+					return abi.STATUS_UNKNOWN
+				end
+				if not sat.add_clause(&ls.*.sat, &larr[pos], cl_len) then
+					if ls.*.sat.unsat_permanent ~= 0 then
+						return abi.STATUS_UNSAT
+					end
+					return abi.STATUS_UNKNOWN
+				end
+				pos = pos + cl_len
+			end
+			continue
+		elseif bres ~= abi.BUS_SAT then
+			return abi.STATUS_UNKNOWN
+		end
+
+		local svals = sat.model_ptr(&ls.*.sat)
+		local amv: abi.ArithModelView
+		tarith.fill_model_view(&ls.*.arith, &ls.*.sat, ls.*.ttl as *const u32, ls.*.ttl_cap, &amv)
+		if not _refresh_amv_idx(ls, &amv) then
+			return abi.STATUS_UNKNOWN
+		end
+		local umv: abi.UfModelView
+		if not tbus.build_model(&ls.*.bus, ls.*.ttl as *const u32, svals, ls.*.sat.num_vars, &umv) then
+			return abi.STATUS_UNKNOWN
+		end
+
+		local refined = false
+
+		local dr = _dt_check_clash(ls)
+		if (dr == 0) and (ls.*.dt_oom == 0) then
+			dr = _dt_check_inject(ls, &amv, &umv)
+		end
+		if (dr == 0) and (ls.*.dt_oom == 0) then
+			dr = _dt_check_ctor_cong(ls, &amv, &umv)
+		end
+		if (dr == 0) and (ls.*.dt_oom == 0) then
+			dr = _dt_check_sel_collapse(ls, &amv, &umv)
+		end
+		if (dr == 0) and (ls.*.dt_oom == 0) then
+			dr = _dt_check_sel_cong(ls, &amv, &umv)
+		end
+		if (dr == 0) and (ls.*.dt_oom == 0) then
+			dr = _dt_check_testers(ls)
+		end
+		if (dr == 0) and (ls.*.dt_oom == 0) then
+			dr = _dt_check_acyc(ls)
+		end
+		if (dr == 0) and (ls.*.dt_oom == 0) then
+			dr = _dt_check_split(ls, 0)
+		end
+		if ls.*.dt_oom ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		if dr == 1 then
+			continue
+		elseif dr ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+
+		local ui: u32 = 0
+		while ui < ls.*.ufs_len do
+			local u1 = (ls.*.ufs as *const UfAppRec)[ui]
+			local uj = ui + 1
+			while uj < ls.*.ufs_len do
+				local u2 = (ls.*.ufs as *const UfAppRec)[uj]
+				if (u1.sym == u2.sym) and (u1.args_len == u2.args_len) then
+					local eq_r, ok_r = _eval_term_eq(ls, &amv, &umv, u1.proxy_tid, u2.proxy_tid)
+					if ok_r and (not eq_r) then
+						local all_eq = true
+						local uargs = ls.*.uf_args as *const u32
+						local k: u32 = 0
+						while k < u1.args_len do
+							local ea, oka = _eval_term_eq(ls, &amv, &umv, uargs[u1.args_off + k], uargs[u2.args_off + k])
+							if (not oka) or (not ea) then
+								all_eq = false
+								break
+							end
+							k = k + 1
+						end
+						if all_eq and _lem_mark_new(ls, 1, ui, uj, 0) then
+							local eqs = seg.seg_alloc(alloc, (u1.args_len as usize) * 4)
+							if (eqs as u64) == 0 then
+								return abi.STATUS_UNKNOWN
+							end
+							local ew = eqs as *u32
+							k = 0
+							while k < u1.args_len do
+								ew[k] = ast.mk_eq(actx, uargs[u1.args_off + k], uargs[u2.args_off + k])
+								k = k + 1
+							end
+							local ant = ast.mk_and(actx, ew as *const u32, u1.args_len)
+							local cons = ast.mk_eq(actx, u1.proxy_tid, u2.proxy_tid)
+							local imp = ast.mk_implies(actx, ant, cons)
+							seg.seg_free(alloc, eqs)
+							if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+								return abi.STATUS_UNKNOWN
+							end
+							refined = true
+						end
+					end
+				end
+				uj = uj + 1
+			end
+			ui = ui + 1
+		end
+		if refined then
+			continue
+		end
+
+		local si: u32 = 0
+		while si < ls.*.sels_len do
+			local sr = (ls.*.sels as *const SelRec)[si]
+			local ci: u32 = 0
+			while ci < ls.*.carrs_len do
+				local cr = (ls.*.carrs as *const ConstArrRec)[ci]
+				if ast.sort_of(actx, sr.arr_tid) == cr.sort_id then
+					local eq_a, ok_a = _eval_term_eq(ls, &amv, &umv, sr.arr_tid, cr.orig_tid)
+					if ok_a and eq_a then
+						local eq_v, ok_v = _eval_term_eq(ls, &amv, &umv, sr.proxy_tid, cr.val_tid)
+						if ok_v and (not eq_v) and _lem_mark_new(ls, 2, si, ci, 0) then
+							local eq1 = ast.mk_eq(actx, sr.arr_tid, cr.orig_tid)
+							local eq2 = ast.mk_eq(actx, sr.proxy_tid, cr.val_tid)
+							local imp = ast.mk_implies(actx, eq1, eq2)
+							if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+								return abi.STATUS_UNKNOWN
+							end
+							refined = true
+						end
+					end
+				end
+				ci = ci + 1
+			end
+			si = si + 1
+		end
+		if refined then
+			continue
+		end
+
+		si = 0
+		while si < ls.*.sels_len do
+			local s1 = (ls.*.sels as *const SelRec)[si]
+			local sj = si + 1
+			while sj < ls.*.sels_len do
+				local s2 = (ls.*.sels as *const SelRec)[sj]
+				if ast.sort_of(actx, s1.arr_tid) == ast.sort_of(actx, s2.arr_tid) then
+					local eq_a, ok_a = _eval_term_eq(ls, &amv, &umv, s1.arr_tid, s2.arr_tid)
+					local eq_i, ok_i = _eval_term_eq(ls, &amv, &umv, s1.idx_tid, s2.idx_tid)
+					if ok_a and ok_i and eq_a and eq_i then
+						local eq_v, ok_v = _eval_term_eq(ls, &amv, &umv, s1.proxy_tid, s2.proxy_tid)
+						if ok_v and (not eq_v) and _lem_mark_new(ls, 3, si, sj, 0) then
+							local eq1 = ast.mk_eq(actx, s1.arr_tid, s2.arr_tid)
+							local eq2 = ast.mk_eq(actx, s1.idx_tid, s2.idx_tid)
+							local a2: [2]u32
+							a2[0] = eq1
+							a2[1] = eq2
+							local ant = ast.mk_and(actx, &a2[0], 2)
+							local cons = ast.mk_eq(actx, s1.proxy_tid, s2.proxy_tid)
+							local imp = ast.mk_implies(actx, ant, cons)
+							if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+								return abi.STATUS_UNKNOWN
+							end
+							refined = true
+						end
+					end
+				end
+				sj = sj + 1
+			end
+			si = si + 1
+		end
+		if refined then
+			continue
+		end
+
+		local sti: u32 = 0
+		while sti < ls.*.stores_len do
+			local st_r = (ls.*.stores as *const StoreRec)[sti]
+			local _, vs = ast.sort_array_parts(actx, st_r.sort_id)
+			local s_cnt = ls.*.sels_len
+			si = 0
+			while si < s_cnt do
+				local sr = (ls.*.sels as *const SelRec)[si]
+				if ast.sort_of(actx, sr.arr_tid) == st_r.sort_id then
+					local eq_head, ok_h = _eval_term_eq(ls, &amv, &umv, sr.arr_tid, st_r.orig_tid)
+					local eq_base, ok_b = _eval_term_eq(ls, &amv, &umv, sr.arr_tid, st_r.arr_tid)
+					if (ok_h and eq_head) or (ok_b and eq_base) then
+						local eq_idx, ok_i = _eval_term_eq(ls, &amv, &umv, sr.idx_tid, st_r.idx_tid)
+						if ok_i and eq_idx and ok_h and eq_head then
+							local eq_v, ok_v = _eval_term_eq(ls, &amv, &umv, sr.proxy_tid, st_r.val_tid)
+							if ok_v and (not eq_v) and _lem_mark_new(ls, 4, sti, si, 0) then
+								local e1 = ast.mk_eq(actx, sr.arr_tid, st_r.orig_tid)
+								local e2 = ast.mk_eq(actx, sr.idx_tid, st_r.idx_tid)
+								local a2: [2]u32
+								a2[0] = e1
+								a2[1] = e2
+								local ant = ast.mk_and(actx, &a2[0], 2)
+								local cons = ast.mk_eq(actx, sr.proxy_tid, st_r.val_tid)
+								local imp = ast.mk_implies(actx, ant, cons)
+								if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+									return abi.STATUS_UNKNOWN
+								end
+								refined = true
+							end
+						elseif ok_i and (not eq_idx) then
+							if _lem_mark_new(ls, 5, sti, sr.idx_tid, 0) then
+								local s_top = _reg_select(ls, abi.ID_NONE, st_r.orig_tid, sr.idx_tid, vs)
+								local s_bot = _reg_select(ls, abi.ID_NONE, st_r.arr_tid, sr.idx_tid, vs)
+								if (s_top == abi.ID_NONE) or (s_bot == abi.ID_NONE) then
+									return abi.STATUS_UNKNOWN
+								end
+								local eq_ij = ast.mk_eq(actx, sr.idx_tid, st_r.idx_tid)
+								local neq_ij = ast.mk_not(actx, eq_ij)
+								local eq_sb = ast.mk_eq(actx, s_top, s_bot)
+								local imp = ast.mk_implies(actx, neq_ij, eq_sb)
+								if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+									return abi.STATUS_UNKNOWN
+								end
+								refined = true
+							end
+						end
+					end
+				end
+				si = si + 1
+			end
+			sti = sti + 1
+		end
+		if refined then
+			continue
+		end
+
+		local ai1: u32 = 0
+		while (ai1 < ls.*.arr_t_len) and (not refined) do
+			local a1 = (ls.*.arr_terms as *const u32)[ai1]
+			local s1 = ast.sort_of(actx, a1)
+			local ks, vs = ast.sort_array_parts(actx, s1)
+			local ai2 = ai1 + 1
+			while ai2 < ls.*.arr_t_len do
+				local a2 = (ls.*.arr_terms as *const u32)[ai2]
+				if ast.sort_of(actx, a2) == s1 then
+					local eq_ab, ok_ab = _eval_term_eq(ls, &amv, &umv, a1, a2)
+					if ok_ab and (not eq_ab) then
+						local has_diff = false
+						local s1i: u32 = 0
+						while (s1i < ls.*.sels_len) and (not has_diff) do
+							local r1 = (ls.*.sels as *const SelRec)[s1i]
+							local eq_r1a, ok_1a = _eval_term_eq(ls, &amv, &umv, r1.arr_tid, a1)
+							if ok_1a and eq_r1a then
+								local s2i: u32 = 0
+								while s2i < ls.*.sels_len do
+									local r2 = (ls.*.sels as *const SelRec)[s2i]
+									local eq_r2b, ok_2b = _eval_term_eq(ls, &amv, &umv, r2.arr_tid, a2)
+									local eq_idx, ok_idx = _eval_term_eq(ls, &amv, &umv, r1.idx_tid, r2.idx_tid)
+									if ok_2b and eq_r2b and ok_idx and eq_idx then
+										local eq_vv, ok_vv = _eval_term_eq(ls, &amv, &umv, r1.proxy_tid, r2.proxy_tid)
+										if ok_vv and (not eq_vv) then
+											has_diff = true
+											break
+										end
+									end
+									s2i = s2i + 1
+								end
+							end
+							s1i = s1i + 1
+						end
+						if (not has_diff) and _lem_mark_new(ls, 6, a1, a2, 0) then
+							local wk = _mk_fresh(ls, ks)
+							if wk == abi.ID_NONE then
+								return abi.STATUS_UNKNOWN
+							end
+							if _is_arr_sort(actx, ks) then
+								if not _reg_arr_term(ls, wk) then
+									return abi.STATUS_UNKNOWN
+								end
+							elseif _is_dt_sort(actx, ks) then
+								if not _reg_dt_term(ls, wk) then
+									return abi.STATUS_UNKNOWN
+								end
+							end
+							local sa = _reg_select(ls, abi.ID_NONE, a1, wk, vs)
+							local sb = _reg_select(ls, abi.ID_NONE, a2, wk, vs)
+							if (sa == abi.ID_NONE) or (sb == abi.ID_NONE) then
+								return abi.STATUS_UNKNOWN
+							end
+							local eq_arr = ast.mk_eq(actx, a1, a2)
+							local neq_arr = ast.mk_not(actx, eq_arr)
+							local eq_val = ast.mk_eq(actx, sa, sb)
+							local neq_val = ast.mk_not(actx, eq_val)
+							local imp = ast.mk_implies(actx, neq_arr, neq_val)
+							if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+								return abi.STATUS_UNKNOWN
+							end
+							refined = true
+							break
+						end
+					end
+				end
+				ai2 = ai2 + 1
+			end
+			ai1 = ai1 + 1
+		end
+		if refined then
+			continue
+		end
+
+		local vin: VerifyInputs
+		vin.asserts = q_asserts as u64
+		vin.assumps = q_assumps as u64
+		vin.asserts_len = q_asserts_len
+		vin.num_assumps = q_num_assumps
+		local vr = _verify_full_model(ls, &amv, &umv, &vin, out_mv)
+		if vr == 0 then
+			return abi.STATUS_SAT
+		elseif vr == 2 then
+			return abi.STATUS_UNKNOWN
+		end
+		local sp_force = _dt_check_split(ls, 1)
+		if ls.*.dt_oom ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		if sp_force == 1 then
+			continue
+		end
+		return abi.STATUS_UNKNOWN
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+export function solve_model_inc(
+	alloc: *seg.SegAlloc,
+	actx: *abi.AstContext,
+	q: *const IncSolveQuery,
+	handle_p: *u64,
+	out_mv: *abi.AufliaModelView
+): u64
+	local ls_u64 = handle_p.*
+	if ls_u64 ~= 0 then
+		local ls_old = ls_u64 as *LocalSolver
+		if _inc_state_ok(ls_old, q) then
+			local asserts_new = q.*.asserts as *const u32
+			if not _sync_asserts_range(ls_old, asserts_new, ls_old.*.asserts_synced, q.*.asserts_len) then
+				_destroy_local(ls_old)
+				handle_p.* = 0
+				return abi.STATUS_UNKNOWN
+			end
+		else
+			_destroy_local(ls_old)
+			handle_p.* = 0
+			ls_u64 = 0
+		end
+	end
+	if ls_u64 == 0 then
+		ls_u64 = _new_local(alloc, actx)
+		if ls_u64 == 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		local ls_init = ls_u64 as *LocalSolver
+		if not _sync_initial_scopes(ls_init, q) then
+			_destroy_local(ls_init)
+			return abi.STATUS_UNKNOWN
+		end
+		handle_p.* = ls_u64
+	end
+	local ls = ls_u64 as *LocalSolver
+	local pushed_tmp = false
+	if q.*.num_assumps > 0 then
+		if not _push_scope(ls) then
+			return abi.STATUS_UNKNOWN
+		end
+		pushed_tmp = true
+		if not _assert_terms_range(ls, q.*.assumps as *const u32, 0, q.*.num_assumps) then
+			if not _pop_scope(ls) then
+				_destroy_local(ls)
+				handle_p.* = 0
+			end
+			return abi.STATUS_UNKNOWN
+		end
+		if not _seed_stores(ls) then
+			if not _pop_scope(ls) then
+				_destroy_local(ls)
+				handle_p.* = 0
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	local res = _run_cegar_loop(
+		ls,
+		q.*.asserts as *const u32,
+		q.*.asserts_len,
+		q.*.assumps as *const u32,
+		q.*.num_assumps,
+		out_mv
+	)
+	if pushed_tmp then
+		local ok_pop = _pop_scope(ls)
+		if not ok_pop then
+			_destroy_local(ls)
+			handle_p.* = 0
+		end
+	end
+	return res
 end
 
 end
