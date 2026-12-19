@@ -1710,6 +1710,271 @@ function _assert_bool(ls: *LocalSolver, btid: u32): bool
 end
 
 // ============================================================================
+// Zero-Allocation Fast Arithmetic Evaluator (bounded-depth direct AST fold)
+// Mirrors mchk.eval_arith_term exactly for CONST, NUMERAL/DECIMAL, NEG, ADD, SUB, MUL.
+// Returns false for anything else so callers fall back to mchk.eval_arith_term.
+// ============================================================================
+
+const ARITH_FAST_MAX_DEPTH: u32 = 8
+
+function _fast_sort_kind(actx: *const abi.AstContext, sid: u32): u32
+	if sid >= actx.*.sorts_len then
+		return abi.ID_NONE
+	end
+	if actx.*.sorts == 0 then
+		return abi.ID_NONE
+	end
+	return (actx.*.sorts as *const abi.SortNode)[sid].kind
+end
+
+function _fast_operand_ok(ck: u32, rk: u32): bool
+	if rk == abi.SORT_INT then
+		return ck == abi.SORT_INT
+	elseif rk == abi.SORT_REAL then
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	end
+	return false
+end
+
+function _fast_entry_rat(amv: *const abi.ArithModelView, idx: u32): *const abi.BigRat
+	local base = amv.*.entries as *const u8
+	local off = ((idx as usize) * (sizeof(abi.ArithModelEntry) as usize)) + 8
+	return (&base[off]) as *const abi.BigRat
+end
+
+function _fast_set_const(ls: *const LocalSolver, amv: *const abi.ArithModelView, tid: u32, sort_k: u32, out_r: *abi.BigRat): bool
+	local a = ls.*.alloc as *seg.SegAlloc
+	local idx: u32 = abi.ID_NONE
+	local has_idx = false
+	if ls.*.amv_idx ~= 0 then
+		local idxp = ls.*.amv_idx as *const u32
+		if tid < ls.*.amv_idx_len then
+			has_idx = true
+			idx = idxp[tid]
+			if idx >= amv.*.entries_len then
+				idx = abi.ID_NONE
+			end
+		end
+	end
+	if idx == abi.ID_NONE then
+		if amv.*.entries_len == 0 then
+			return bn.br_set_i64(a, out_r, 0, 1)
+		end
+		if amv.*.entries == 0 then
+			return false
+		end
+		if (amv.*.valid ~= 0) and has_idx then
+			return bn.br_set_i64(a, out_r, 0, 1)
+		end
+		local ents = amv.*.entries as *const abi.ArithModelEntry
+		local i: u32 = 0
+		while i < amv.*.entries_len do
+			if ents[i].term_id == tid then
+				idx = i
+				break
+			end
+			i = i + 1
+		end
+		if idx == abi.ID_NONE then
+			return bn.br_set_i64(a, out_r, 0, 1)
+		end
+	end
+	if amv.*.entries == 0 then
+		return false
+	end
+	local er = _fast_entry_rat(amv, idx)
+	if sort_k == abi.SORT_INT then
+		if not bn.br_is_int(er) then
+			return false
+		end
+	end
+	return bn.br_copy(a, out_r, er)
+end
+
+function _fast_parse_lit(ls: *const LocalSolver, tid: u32, out_r: *abi.BigRat): bool
+	local actx = ls.*.ast as *const abi.AstContext
+	local nodes = actx.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local sym = node.sym
+	if sym >= actx.*.syms_len then
+		return false
+	end
+	if (actx.*.syms == 0) or (actx.*.str_bytes == 0) then
+		return false
+	end
+	local syms = actx.*.syms as *const abi.SymSpan
+	local span = syms[sym]
+	local endoff = span.off + (span.len as u64)
+	if endoff > actx.*.str_len then
+		return false
+	end
+	local len = span.len as usize
+	local sbuf = actx.*.str_bytes as *const u8
+	local ptr = &sbuf[span.off as usize]
+	local a = ls.*.alloc as *seg.SegAlloc
+	// Zero-allocation fast path for <= 18 plain decimal digits (fits i64)
+	local pos: usize = 0
+	local neg = false
+	if len > 0 then
+		if ptr[0] == 45 then
+			neg = true
+			pos = 1
+		end
+	end
+	local ndig: usize = 0
+	local all_digits = true
+	local acc: u64 = 0
+	while pos < len do
+		local ch = ptr[pos]
+		if (ch < 48) or (ch > 57) then
+			all_digits = false
+			break
+		end
+		ndig = ndig + 1
+		if ndig <= 18 then
+			acc = (acc * 10) + ((ch - 48) as u64)
+		end
+		pos = pos + 1
+	end
+	if all_digits and (ndig >= 1) and (ndig <= 18) then
+		local v = acc as i64
+		if neg then
+			v = 0 - v
+		end
+		return bn.br_set_i64(a, out_r, v, 1)
+	end
+	return bn.br_parse_dec(a, out_r, ptr, len)
+end
+
+function _eval_arith_fast_rec(ls: *const LocalSolver, amv: *const abi.ArithModelView, tid: u32, out_r: *abi.BigRat, depth: u32): bool
+	if depth > ARITH_FAST_MAX_DEPTH then
+		return false
+	end
+	local actx = ls.*.ast as *const abi.AstContext
+	if (actx as u64) == 0 then
+		return false
+	end
+	if (tid >= actx.*.terms_len) or (actx.*.terms == 0) then
+		return false
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local sk = _fast_sort_kind(actx, node.sort)
+	if (sk ~= abi.SORT_INT) and (sk ~= abi.SORT_REAL) then
+		return false
+	end
+	local kind = node.kind
+	if kind == abi.EXPR_CONST then
+		if node.args_len ~= 0 then
+			return false
+		end
+		return _fast_set_const(ls, amv, tid, sk, out_r)
+	elseif (kind == abi.EXPR_NUMERAL) or (kind == abi.EXPR_DECIMAL) then
+		if node.args_len ~= 0 then
+			return false
+		end
+		if not _fast_parse_lit(ls, tid, out_r) then
+			return false
+		end
+		if sk == abi.SORT_INT then
+			return bn.br_is_int(out_r)
+		end
+		return true
+	elseif kind == abi.EXPR_APPLY then
+		local op = node.aux
+		local args_off = node.args_off
+		local args_len = node.args_len
+		if ((args_off as u64) + (args_len as u64)) > (actx.*.term_args_len as u64) then
+			return false
+		end
+		if (args_len > 0) and (actx.*.term_args == 0) then
+			return false
+		end
+		local argp = actx.*.term_args as *const u32
+		if op == abi.ARITH_OP_NEG then
+			if args_len ~= 1 then
+				return false
+			end
+			local cid = argp[args_off]
+			if cid >= actx.*.terms_len then
+				return false
+			end
+			local ck = _fast_sort_kind(actx, nodes[cid].sort)
+			if not _fast_operand_ok(ck, sk) then
+				return false
+			end
+			if not _eval_arith_fast_rec(ls, amv, cid, out_r, depth + 1) then
+				return false
+			end
+			bn.br_neg(out_r)
+			if sk == abi.SORT_INT then
+				return bn.br_is_int(out_r)
+			end
+			return true
+		elseif (op == abi.ARITH_OP_ADD) or (op == abi.ARITH_OP_SUB) or (op == abi.ARITH_OP_MUL) then
+			if args_len < 2 then
+				return false
+			end
+			local j: u32 = 0
+			while j < args_len do
+				local cid = argp[args_off + j]
+				if cid >= actx.*.terms_len then
+					return false
+				end
+				local ck = _fast_sort_kind(actx, nodes[cid].sort)
+				if not _fast_operand_ok(ck, sk) then
+					return false
+				end
+				j = j + 1
+			end
+			local first = argp[args_off]
+			if not _eval_arith_fast_rec(ls, amv, first, out_r, depth + 1) then
+				return false
+			end
+			local a = ls.*.alloc as *seg.SegAlloc
+			local tmp: abi.BigRat
+			bn.br_init(&tmp)
+			local i: u32 = 1
+			while i < args_len do
+				if not _eval_arith_fast_rec(ls, amv, argp[args_off + i], &tmp, depth + 1) then
+					bn.br_free(a, &tmp)
+					return false
+				end
+				local okm = false
+				if op == abi.ARITH_OP_ADD then
+					okm = bn.br_add(a, out_r, out_r, &tmp)
+				elseif op == abi.ARITH_OP_SUB then
+					okm = bn.br_sub(a, out_r, out_r, &tmp)
+				else
+					okm = bn.br_mul(a, out_r, out_r, &tmp)
+				end
+				if not okm then
+					bn.br_free(a, &tmp)
+					return false
+				end
+				i = i + 1
+			end
+			bn.br_free(a, &tmp)
+			if sk == abi.SORT_INT then
+				return bn.br_is_int(out_r)
+			end
+			return true
+		end
+	end
+	return false
+end
+
+function _eval_arith_fast(ls: *const LocalSolver, amv: *const abi.ArithModelView, tid: u32, out_r: *abi.BigRat): bool
+	if ((ls as u64) == 0) or ((amv as u64) == 0) or ((out_r as u64) == 0) then
+		return false
+	end
+	if (ls.*.alloc as u64) == 0 then
+		return false
+	end
+	return _eval_arith_fast_rec(ls, amv, tid, out_r, 0)
+end
+
+// ============================================================================
 // Concrete Model Equality Helper (comparing two purified TermIds in live SAT+Arith+EUF model!)
 // ============================================================================
 
@@ -1844,6 +2109,8 @@ function _eval_term_eq(ls: *const LocalSolver, amv: *const abi.ArithModelView, u
 		if (e1 ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
 			local ents = amv.*.entries as *const abi.ArithModelEntry
 			ok1 = bn.br_copy(a, &r1, &ents[e1].val_raw[0] as *const abi.BigRat)
+		elseif _eval_arith_fast(ls, amv, t1, &r1) then
+			ok1 = true
 		else
 			local _, o1 = mchk.eval_arith_term(actx, amv, t1, &r1, a)
 			ok1 = o1
@@ -1851,6 +2118,8 @@ function _eval_term_eq(ls: *const LocalSolver, amv: *const abi.ArithModelView, u
 		if (e2 ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
 			local ents = amv.*.entries as *const abi.ArithModelEntry
 			ok2 = bn.br_copy(a, &r2, &ents[e2].val_raw[0] as *const abi.BigRat)
+		elseif _eval_arith_fast(ls, amv, t2, &r2) then
+			ok2 = true
 		else
 			local _, o2 = mchk.eval_arith_term(actx, amv, t2, &r2, a)
 			ok2 = o2
@@ -2914,9 +3183,11 @@ function _mb_eval_purified(
 		local r: abi.BigRat
 		bn.br_init(&r)
 		defer bn.br_free(a, &r)
-		local _, ok = mchk.eval_arith_term(actx, amv, tid, &r, a)
-		if not ok then
-			return abi.ID_NONE
+		if not _eval_arith_fast(ls, amv, tid, &r) then
+			local _, ok = mchk.eval_arith_term(actx, amv, tid, &r, a)
+			if not ok then
+				return abi.ID_NONE
+			end
 		end
 		return _mb_add_rat(mb, sid, &r)
 	elseif sk == abi.SORT_UNINTERP then

@@ -182,25 +182,18 @@ end
 // EVSIDS Binary Max-Heap (integer-exact deterministic activities)
 // ============================================================================
 
-function _heap_better(act: *const u64, va: u32, vb: u32): bool
-	local aa = act[va]
-	local ab = act[vb]
-	if aa ~= ab then
-		return aa > ab
-	end
-	return va < vb
-end
-
 function _heap_sift_up(s: *abi.SatSolver, idx_in: u32)
 	local hp = s.*.heap as *u32
 	local pos = s.*.heap_pos as *u32
 	local act = s.*.activity as *const u64
 	local idx = idx_in
 	local v = hp[idx]
+	local va = act[v]
 	while idx > 0 do
 		local par = (idx - 1) >> 1
 		local pv = hp[par]
-		if not _heap_better(act, v, pv) then
+		local pa = act[pv]
+		if (va < pa) or ((va == pa) and (v >= pv)) then
 			break
 		end
 		hp[idx] = pv
@@ -218,18 +211,26 @@ function _heap_sift_down(s: *abi.SatSolver, idx_in: u32)
 	local hlen = s.*.heap_len
 	local idx = idx_in
 	local v = hp[idx]
+	local va = act[v]
 	while true do
 		local left = (idx << 1) + 1
 		if left >= hlen then
 			break
 		end
 		local best = left
+		local bv = hp[left]
+		local ba = act[bv]
 		local right = left + 1
-		if (right < hlen) and _heap_better(act, hp[right], hp[left]) then
-			best = right
+		if right < hlen then
+			local rv = hp[right]
+			local ra = act[rv]
+			if (ra > ba) or ((ra == ba) and (rv < bv)) then
+				best = right
+				bv = rv
+				ba = ra
+			end
 		end
-		local bv = hp[best]
-		if not _heap_better(act, bv, v) then
+		if (ba < va) or ((ba == va) and (bv >= v)) then
 			break
 		end
 		hp[idx] = bv
@@ -238,6 +239,26 @@ function _heap_sift_down(s: *abi.SatSolver, idx_in: u32)
 	end
 	hp[idx] = v
 	pos[v] = idx
+end
+
+function _heap_remove_fast(s: *abi.SatSolver, v: u32)
+	local pos = s.*.heap_pos as *u32
+	local p = pos[v]
+	if p == abi.HEAP_NONE then
+		return
+	end
+	local hp = s.*.heap as *u32
+	local nlen = s.*.heap_len - 1
+	s.*.heap_len = nlen
+	pos[v] = abi.HEAP_NONE
+	if p < nlen then
+		local last_v = hp[nlen]
+		hp[p] = last_v
+		pos[last_v] = p
+		_heap_sift_up(s, p)
+		local np = pos[last_v]
+		_heap_sift_down(s, np)
+	end
 end
 
 function _heap_insert(s: *abi.SatSolver, v: u32)
@@ -1083,38 +1104,43 @@ export function scope_pop(s: *abi.SatSolver): bool
 		mv = mv + 1
 	end
 	// Permanently falsify popped scope activation var at level 0 to deactivate scoped clauses.
+	// Note: even if `~act_var` was ALREADY learned at level 0 (UNSAT inside pushed scope!), we MUST still
+	// retire `rv > act_var`, remove popped vars from the VSIDS heap, and check amortized compaction!
 	local unit_lit: u32 = (act_var << 1) | 1
 	if s.*.unsat_permanent ~= 0 then
 		return true
 	end
-	if _is_true(s, unit_lit) then
-		return true
-	end
-	if _is_false(s, unit_lit) then
-		s.*.unsat_permanent = 1
-		_drat_emit(s, false, 0 as *const u32, 0)
-		return true
-	end
-	_drat_emit(s, false, &unit_lit, 1)
-	_enqueue(s, unit_lit, abi.CREF_NONE)
-	if _propagate(s) ~= abi.CREF_NONE then
-		s.*.unsat_permanent = 1
-		_drat_emit(s, false, 0 as *const u32, 0)
-		return true
+	if not _is_true(s, unit_lit) then
+		if _is_false(s, unit_lit) then
+			s.*.unsat_permanent = 1
+			_drat_emit(s, false, 0 as *const u32, 0)
+			return true
+		end
+		_drat_emit(s, false, &unit_lit, 1)
+		_enqueue(s, unit_lit, abi.CREF_NONE)
+		if _propagate(s) ~= abi.CREF_NONE then
+			s.*.unsat_permanent = 1
+			_drat_emit(s, false, 0 as *const u32, 0)
+			return true
+		end
 	end
 	// Every variable `mv > act_var` was allocated inside the popped scope, so every clause mentioning `mv`
-	// carries `~act_var` (now TRUE at level 0). Retiring `mv` immediately at level 0 prevents VSIDS heap churn!
+	// carries `~act_var` (now TRUE at level 0). Retiring `mv` immediately at level 0 AND removing `nv-1..act_var`
+	// in reverse order from the VSIDS heap (O(1) tail-pop when at heap end!) eliminates dead-var heap churn!
 	if s.*.proof == 0 then
 		local vals = s.*.val as *const u8
-		local rv: u32 = act_var + 1
+		local rv: u32 = nv
 		local retired = false
-		while rv < nv do
-			if vals[rv] == abi.VAL_UNDEF then
-				_enqueue(s, (rv << 1) | 1, abi.CREF_NONE)
-				retired = true
+		while rv > act_var do
+			rv = rv - 1
+			_heap_remove_fast(s, rv)
+			if rv > act_var then
+				if vals[rv] == abi.VAL_UNDEF then
+					_enqueue(s, (rv << 1) | 1, abi.CREF_NONE)
+					retired = true
+				end
+				ph[rv] = abi.VAL_FALSE
 			end
-			ph[rv] = abi.VAL_FALSE
-			rv = rv + 1
 		end
 		if retired then
 			if _propagate(s) ~= abi.CREF_NONE then
@@ -1122,6 +1148,8 @@ export function scope_pop(s: *abi.SatSolver): bool
 				return true
 			end
 		end
+	else
+		_heap_remove_fast(s, act_var)
 	end
 	// Ratio-amortized level-0 arena compaction: reclaim dead clauses once per 2048-var stride.
 	if ((s.*.num_vars - 1) >> 11) > (act_var >> 11) then

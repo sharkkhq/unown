@@ -5118,6 +5118,7 @@ struct ArithState
 	memo_state:    u64
 	memo_rat:      u64
 	work:          u64
+	used_rats:     u64
 	str_len:       u64
 	terms_len:     u32
 	term_args_len: u32
@@ -5126,7 +5127,8 @@ struct ArithState
 	bool_sort:     u32
 	work_len:      u32
 	work_cap:      u32
-	_pad:          u32
+	used_rats_len: u32
+	used_rats_cap: u32
 end
 
 function _arith_state_init(st: *ArithState, ast: *const abi.AstContext, model: *const abi.ArithModelView, alloc: *seg.SegAlloc)
@@ -5154,14 +5156,23 @@ function _arith_state_destroy(st: *ArithState)
 	end
 	if st.*.memo_rat ~= 0 then
 		local rats = st.*.memo_rat as *abi.BigRat
-		local i: u32 = 0
-		while i < st.*.terms_len do
-			bn.br_free(alloc, &rats[i])
-			i = i + 1
+		if st.*.used_rats ~= 0 then
+			local used = st.*.used_rats as *const u32
+			local i: u32 = 0
+			while i < st.*.used_rats_len do
+				bn.br_free(alloc, &rats[used[i]])
+				i = i + 1
+			end
 		end
 		seg.seg_free(alloc, st.*.memo_rat as *u8)
 		st.*.memo_rat = 0
 	end
+	if st.*.used_rats ~= 0 then
+		seg.seg_free(alloc, st.*.used_rats as *u8)
+		st.*.used_rats = 0
+	end
+	st.*.used_rats_len = 0
+	st.*.used_rats_cap = 0
 	if st.*.memo_state ~= 0 then
 		seg.seg_free(alloc, st.*.memo_state as *u8)
 		st.*.memo_state = 0
@@ -5193,8 +5204,43 @@ function _arith_ensure_buffers(st: *ArithState): bool
 	if (rat_ptr as u64) == 0 then
 		return false
 	end
-	local _rz = smem.zero(rat_ptr, rat_bytes as usize)
 	st.*.memo_rat = rat_ptr as u64
+	return true
+end
+
+// Reserves capacity on the sparse used-slot trail (grow-by-2x)
+function _arith_reserve_used(st: *ArithState, need: u32): bool
+	if need <= st.*.used_rats_cap then
+		return true
+	end
+	local cap: u64 = st.*.used_rats_cap as u64
+	if cap == 0 then
+		cap = 16
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+	end
+	local bytes = cap * 4
+	local new_ptr = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.used_rats as *u8, bytes as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	st.*.used_rats = new_ptr as u64
+	st.*.used_rats_cap = cap as u32
+	return true
+end
+
+// Initializes one memo_rat slot on first use and records it on the used trail
+function _arith_slot_init(st: *ArithState, tid: u32): bool
+	local need = st.*.used_rats_len + 1
+	if not _arith_reserve_used(st, need) then
+		return false
+	end
+	local rats = st.*.memo_rat as *abi.BigRat
+	bn.br_init(&rats[tid])
+	local used = st.*.used_rats as *u32
+	used[st.*.used_rats_len] = tid
+	st.*.used_rats_len = need
 	return true
 end
 
@@ -5970,8 +6016,11 @@ function _arith_run(st: *ArithState, root: u32): bool
 				st.*.work_len = 0
 				return false
 			end
+			if not _arith_slot_init(st, tid) then
+				st.*.work_len = 0
+				return false
+			end
 			local dst = &memo_rat[tid]
-			bn.br_init(dst)
 			if kind == abi.EXPR_TRUE then
 				if (node.args_len ~= 0) or (nsort_k ~= abi.SORT_BOOL) then
 					st.*.work_len = 0
