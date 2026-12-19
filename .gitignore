@@ -3,6 +3,10 @@ build/
 *.bin
 *.exe
 *.defogger
+*.map
+*.lst
+*.data
+*.data.old
 *.smt2.tmp
 __pycache__/
 *.pyc

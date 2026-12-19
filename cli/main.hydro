@@ -57,7 +57,7 @@ function _write_u64(fd: i64, val: u64)
 end
 
 function _print_version()
-	local msg = "unown 1.0.0 (M10 — pure Sapphire/Hydro Total SMT/SAT solver)\n"
+	local msg = "unown 1.0.0 (pure Sapphire/Hydro SMT/SAT solver)\n"
 	_write_cstr(1, &msg[0])
 end
 

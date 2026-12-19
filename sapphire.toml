@@ -1,3 +1,16 @@
-# Unown workspace manifest
+# Unown — Sapphire v2 workspace manifest
+
 [packages]
 unown = "unown"
+
+[project]
+targets = ["sysv_x64", "aapcs64"]
+
+[check]
+lint = true
+fmt = true
+pin_safe = true
+
+[bin.unown]
+entry = "cli/unown.asm"
+out = "build/unown"

@@ -68,7 +68,7 @@ HYDRO_ASM := $(patsubst %.hydro,$(BUILD_DIR)/asm/%.asm,$(HYDRO_SRCS))
 
 $(HYDRO_ASM): $(L0_ASM)
 
-.PHONY: all build check test vapor vapor-sat vapor-bool vapor-uf vapor-bv vapor-abv vapor-lra vapor-lia vapor-nra vapor-nia vapor-fp clean
+.PHONY: all build check test install bench bench-steady bench-long vapor vapor-sat vapor-bool vapor-uf vapor-bv vapor-abv vapor-lra vapor-lia vapor-nra vapor-nia vapor-fp clean
 
 all: build
 
@@ -398,5 +398,21 @@ vapor-nra: build
 vapor-nia: build
 	python3 tools/vapor_diff.py --mode nia --unown $(BUILD_DIR)/unown --count 2000
 
+PREFIX ?= /usr/local
+
+install: build
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 $(BUILD_DIR)/unown "$(DESTDIR)$(PREFIX)/bin/unown"
+
+bench: build
+	python3 tools/bench_long_lived.py
+	python3 tools/bench_steady.py --count 50 --repeats 3 --mode both
+
+bench-steady: build
+	python3 tools/bench_steady.py --count 50 --repeats 3 --mode steady
+
+bench-long: build
+	python3 tools/bench_long_lived.py
+
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) tools/__pycache__
