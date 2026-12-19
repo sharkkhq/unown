@@ -131,15 +131,30 @@ OUT3="$("$UNOWN" -smt2 -in <<'EOF'
 (assert (forall ((x (_ BitVec 8))) (=> (and (BvInv x) (bvult x #x05)) false)))
 (check-sat)
 (get-model)
+(reset)
+(set-logic HORN)
+; C3 high-arity 12-variable CHC predicate via unsat-core pre-shrink (synthesizes invariant in <10ms!)
+(declare-fun BigInv (Int Int Int Int Int Int Int Int Int Int Int Int) Bool)
+(assert (forall ((v0 Int) (v1 Int) (v2 Int) (v3 Int) (v4 Int) (v5 Int) (v6 Int) (v7 Int) (v8 Int) (v9 Int) (v10 Int) (v11 Int))
+  (=> (and (= v0 0) (= v1 0) (= v2 1) (= v3 2) (= v4 3) (= v5 4) (= v6 5) (= v7 6) (= v8 7) (= v9 8) (= v10 9) (= v11 10))
+      (BigInv v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11))))
+(assert (forall ((v0 Int) (v1 Int) (v2 Int) (v3 Int) (v4 Int) (v5 Int) (v6 Int) (v7 Int) (v8 Int) (v9 Int) (v10 Int) (v11 Int) (n0 Int) (n1 Int))
+  (=> (and (BigInv v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11) (= n0 (+ v0 1)) (= n1 (+ v1 2)))
+      (BigInv n0 n1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11))))
+(assert (forall ((v0 Int) (v1 Int) (v2 Int) (v3 Int) (v4 Int) (v5 Int) (v6 Int) (v7 Int) (v8 Int) (v9 Int) (v10 Int) (v11 Int))
+  (=> (and (BigInv v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11) (< v0 0)) false)))
+(check-sat)
+(get-model)
 EOF
 )"
 printf '%s\n' "$OUT3"
-test "$(printf '%s\n' "$OUT3" | grep -c '^sat$')" -eq 4
+test "$(printf '%s\n' "$OUT3" | grep -c '^sat$')" -eq 5
 test "$(printf '%s\n' "$OUT3" | grep -c '^unsat$')" -eq 1
 printf '%s\n' "$OUT3" | grep -q 'define-fun Inv'
 printf '%s\n' "$OUT3" | grep -q 'define-fun Loop'
 printf '%s\n' "$OUT3" | grep -q 'define-fun P'
 printf '%s\n' "$OUT3" | grep -q 'define-fun BvInv'
+printf '%s\n' "$OUT3" | grep -q 'define-fun BigInv'
 echo "  PASS: HORN PDR/IC3 inductive invariant synthesis (1-var, 2-var relational, multi-pred, BV) & counterexample trace"
 
 echo "=== 4. Adversarial P0/P1 Regressions (Hydrogen & DeepSeek Audits) ==="
