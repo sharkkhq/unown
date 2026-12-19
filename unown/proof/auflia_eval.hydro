@@ -1,0 +1,2439 @@
+// unown/proof/auflia_eval.hydro — Layer 1: Independent Direct AST Model Evaluator
+// for QF_AX / QF_UFLIA / QF_UFLRA / QF_AUFLIA / QF_AUFLIRA.
+// Ruthless Soundness Invariant #1: ZERO unchecked sat. Every candidate model is
+// independently validated and evaluated against the original unsimplified AST.
+// Strictly iterative (zero recursion), zero OS syscalls, zero global mutable state.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/bignum.asm" as bn
+
+const MAX_ITEMS: u32 = 0x1fffffff
+
+// Non-sequential op codes keep lint enum heuristics quiet
+const EQ_OP_COMPARE: u32 = 101
+const EQ_OP_ARR:     u32 = 211
+const EQ_OP_SEL:     u32 = 307
+
+// Explicit iterative DFS stack entry for AST term evaluation (16 bytes)
+struct AufliaWorkEntry
+	tid:  u32
+	mode: u32
+	next: u32
+	_pad: u32
+end
+
+// Explicit iterative value/array equality continuation frame (52 bytes)
+struct EqFrame
+	op:    u32
+	state: u32
+	v1:    u32
+	v2:    u32
+	a1:    u32
+	a2:    u32
+	idx:   u32
+	count: u32
+	key:   u32
+	sel1:  u32
+	sel2:  u32
+	cur:   u32
+	_pad0: u32
+end
+
+// Independent AUFLIA evaluator state (caller-owned, zero globals)
+struct EvalPool
+	alloc:        u64
+	ast:          u64
+	vals:         u64
+	rats:         u64
+	arrs:         u64
+	pairs:        u64
+	uf_entries:   u64
+	uf_args:      u64
+	consts:       u64
+	memo_state:   u64
+	memo_val:     u64
+	work:         u64
+	eq_stack:     u64
+	def_sids:     u64
+	vals_len:     u32
+	vals_cap:     u32
+	rats_len:     u32
+	rats_cap:     u32
+	arrs_len:     u32
+	arrs_cap:     u32
+	pairs_len:    u32
+	pairs_cap:    u32
+	uf_len:       u32
+	uf_cap:       u32
+	uf_args_len:  u32
+	uf_args_cap:  u32
+	consts_len:   u32
+	consts_cap:   u32
+	work_len:     u32
+	work_cap:     u32
+	eq_len:       u32
+	eq_cap:       u32
+	def_len:      u32
+	def_cap:      u32
+	bool_false:   u32
+	bool_true:    u32
+	memo_ready:   u32
+	fail:         u32
+end
+
+region text
+
+// ============================================================================
+// Dynamic Capacity Helpers (grow-by-2x, zero globals)
+// ============================================================================
+
+function _grow(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return false
+	end
+	ptr_p.* = np as u64
+	cap_p.* = ncap
+	return true
+end
+
+// ============================================================================
+// Sort Helpers
+// ============================================================================
+
+function _sort_kind(actx: *const abi.AstContext, sid: u32): (u32, bool)
+	if sid >= actx.*.sorts_len then
+		return 0, false
+	end
+	if actx.*.sorts == 0 then
+		return 0, false
+	end
+	local sorts = actx.*.sorts as *const abi.SortNode
+	return sorts[sid].kind, true
+end
+
+function _kind_supported(k: u32): bool
+	if k == abi.SORT_BOOL then
+		return true
+	elseif k == abi.SORT_INT then
+		return true
+	elseif k == abi.SORT_REAL then
+		return true
+	elseif k == abi.SORT_UNINTERP then
+		return true
+	elseif k == abi.SORT_ARRAY then
+		return true
+	end
+	return false
+end
+
+function _sort_supported(actx: *const abi.AstContext, sid: u32): bool
+	local k, ok = _sort_kind(actx, sid)
+	if not ok then
+		return false
+	end
+	return _kind_supported(k)
+end
+
+function _sort_array_parts(actx: *const abi.AstContext, sid: u32): (u32, u32)
+	if sid >= actx.*.sorts_len then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	if actx.*.sorts == 0 then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local nd = sorts[sid]
+	if (nd.kind ~= abi.SORT_ARRAY) or (nd.args_len ~= 2) then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	if actx.*.sort_args == 0 then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	if ((nd.args_off as u64) + 2) > (actx.*.sort_args_len as u64) then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	local sargs = actx.*.sort_args as *const u32
+	return sargs[nd.args_off], sargs[nd.args_off + 1]
+end
+
+function _operand_kind_ok(ck: u32, rk: u32): bool
+	if rk == abi.SORT_INT then
+		return ck == abi.SORT_INT
+	elseif rk == abi.SORT_REAL then
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	end
+	return false
+end
+
+// ============================================================================
+// Pool Lifecycle
+// ============================================================================
+
+function _pool_destroy(p: *EvalPool)
+	local a = p.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	if p.*.rats ~= 0 then
+		local rs = p.*.rats as *abi.BigRat
+		local i: u32 = 0
+		while i < p.*.rats_len do
+			bn.br_free(a, &rs[i])
+			i = i + 1
+		end
+		seg.seg_free(a, p.*.rats as *u8)
+		p.*.rats = 0
+	end
+	if p.*.vals ~= 0 then
+		seg.seg_free(a, p.*.vals as *u8)
+		p.*.vals = 0
+	end
+	if p.*.arrs ~= 0 then
+		seg.seg_free(a, p.*.arrs as *u8)
+		p.*.arrs = 0
+	end
+	if p.*.pairs ~= 0 then
+		seg.seg_free(a, p.*.pairs as *u8)
+		p.*.pairs = 0
+	end
+	if p.*.uf_entries ~= 0 then
+		seg.seg_free(a, p.*.uf_entries as *u8)
+		p.*.uf_entries = 0
+	end
+	if p.*.uf_args ~= 0 then
+		seg.seg_free(a, p.*.uf_args as *u8)
+		p.*.uf_args = 0
+	end
+	if p.*.consts ~= 0 then
+		seg.seg_free(a, p.*.consts as *u8)
+		p.*.consts = 0
+	end
+	if p.*.memo_state ~= 0 then
+		seg.seg_free(a, p.*.memo_state as *u8)
+		p.*.memo_state = 0
+	end
+	if p.*.memo_val ~= 0 then
+		seg.seg_free(a, p.*.memo_val as *u8)
+		p.*.memo_val = 0
+	end
+	if p.*.work ~= 0 then
+		seg.seg_free(a, p.*.work as *u8)
+		p.*.work = 0
+	end
+	if p.*.eq_stack ~= 0 then
+		seg.seg_free(a, p.*.eq_stack as *u8)
+		p.*.eq_stack = 0
+	end
+	if p.*.def_sids ~= 0 then
+		seg.seg_free(a, p.*.def_sids as *u8)
+		p.*.def_sids = 0
+	end
+	p.*.vals_len = 0
+	p.*.vals_cap = 0
+	p.*.rats_len = 0
+	p.*.rats_cap = 0
+	p.*.arrs_len = 0
+	p.*.arrs_cap = 0
+	p.*.pairs_len = 0
+	p.*.pairs_cap = 0
+	p.*.uf_len = 0
+	p.*.uf_cap = 0
+	p.*.uf_args_len = 0
+	p.*.uf_args_cap = 0
+	p.*.consts_len = 0
+	p.*.consts_cap = 0
+	p.*.work_len = 0
+	p.*.work_cap = 0
+	p.*.eq_len = 0
+	p.*.eq_cap = 0
+	p.*.def_len = 0
+	p.*.def_cap = 0
+	p.*.memo_ready = 0
+end
+
+function _pool_add_val(p: *EvalPool, kind: u32, sid: u32, data: u64): (u32, bool)
+	local a = p.*.alloc as *seg.SegAlloc
+	if not _grow(a, &p.*.vals, &p.*.vals_cap, p.*.vals_len + 1, sizeof(abi.AufliaVal)) then
+		p.*.fail = 1
+		return 0, false
+	end
+	local idx = p.*.vals_len
+	local vw = p.*.vals as *abi.AufliaVal
+	vw[idx].kind = kind
+	vw[idx].sort_id = sid
+	vw[idx].data = data
+	p.*.vals_len = idx + 1
+	return idx, true
+end
+
+function _pool_add_rat(p: *EvalPool, sid: u32, r: *const abi.BigRat, a: *seg.SegAlloc): (u32, bool)
+	if not _grow(a, &p.*.rats, &p.*.rats_cap, p.*.rats_len + 1, sizeof(abi.BigRat)) then
+		p.*.fail = 1
+		return 0, false
+	end
+	local idx = p.*.rats_len
+	local rw = p.*.rats as *abi.BigRat
+	bn.br_init(&rw[idx])
+	p.*.rats_len = idx + 1
+	if not bn.br_copy(a, &rw[idx], r) then
+		p.*.fail = 1
+		return 0, false
+	end
+	local rv, rok = _pool_add_val(p, abi.AVAL_RAT, sid, idx as u64)
+	return rv, rok
+end
+
+function _pool_add_zero_rat(p: *EvalPool, sid: u32, a: *seg.SegAlloc): (u32, bool)
+	if not _grow(a, &p.*.rats, &p.*.rats_cap, p.*.rats_len + 1, sizeof(abi.BigRat)) then
+		p.*.fail = 1
+		return 0, false
+	end
+	local idx = p.*.rats_len
+	local rw = p.*.rats as *abi.BigRat
+	bn.br_init(&rw[idx])
+	p.*.rats_len = idx + 1
+	local rv, rok = _pool_add_val(p, abi.AVAL_RAT, sid, idx as u64)
+	return rv, rok
+end
+
+function _pool_add_const_arr(p: *EvalPool, sid: u32, ks: u32, vs: u32, def_val: u32, a: *seg.SegAlloc): (u32, bool)
+	if def_val >= p.*.vals_len then
+		p.*.fail = 1
+		return 0, false
+	end
+	if not _grow(a, &p.*.arrs, &p.*.arrs_cap, p.*.arrs_len + 1, sizeof(abi.AufliaArrEntry)) then
+		p.*.fail = 1
+		return 0, false
+	end
+	local aidx = p.*.arrs_len
+	local aw = p.*.arrs as *abi.AufliaArrEntry
+	aw[aidx].default_val = def_val
+	aw[aidx].pairs_off = p.*.pairs_len
+	aw[aidx].pairs_len = 0
+	aw[aidx].key_sort = ks
+	aw[aidx].val_sort = vs
+	aw[aidx]._pad = 0
+	p.*.arrs_len = aidx + 1
+	local av, aok = _pool_add_val(p, abi.AVAL_ARR, sid, aidx as u64)
+	return av, aok
+end
+
+function _import_model(p: *EvalPool, mv: *const abi.AufliaModelView, a: *seg.SegAlloc): bool
+	if mv.*.vals_len > 0 then
+		if mv.*.vals == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.vals, &p.*.vals_cap, mv.*.vals_len, sizeof(abi.AufliaVal)) then
+			return false
+		end
+		local dst = p.*.vals as *abi.AufliaVal
+		local src = mv.*.vals as *const abi.AufliaVal
+		local i: u32 = 0
+		while i < mv.*.vals_len do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		p.*.vals_len = mv.*.vals_len
+	end
+	if mv.*.rats_len > 0 then
+		if mv.*.rats == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.rats, &p.*.rats_cap, mv.*.rats_len, sizeof(abi.BigRat)) then
+			return false
+		end
+		local dst = p.*.rats as *abi.BigRat
+		local src = mv.*.rats as *const abi.BigRat
+		local i: u32 = 0
+		while i < mv.*.rats_len do
+			bn.br_init(&dst[i])
+			p.*.rats_len = i + 1
+			if not bn.br_copy(a, &dst[i], &src[i]) then
+				return false
+			end
+			i = i + 1
+		end
+	end
+	if mv.*.arrs_len > 0 then
+		if mv.*.arrs == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.arrs, &p.*.arrs_cap, mv.*.arrs_len, sizeof(abi.AufliaArrEntry)) then
+			return false
+		end
+		local dst = p.*.arrs as *abi.AufliaArrEntry
+		local src = mv.*.arrs as *const abi.AufliaArrEntry
+		local i: u32 = 0
+		while i < mv.*.arrs_len do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		p.*.arrs_len = mv.*.arrs_len
+	end
+	if mv.*.arr_pairs_len > 0 then
+		if mv.*.arr_pairs == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.pairs, &p.*.pairs_cap, mv.*.arr_pairs_len, sizeof(abi.AufliaArrPair)) then
+			return false
+		end
+		local dst = p.*.pairs as *abi.AufliaArrPair
+		local src = mv.*.arr_pairs as *const abi.AufliaArrPair
+		local i: u32 = 0
+		while i < mv.*.arr_pairs_len do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		p.*.pairs_len = mv.*.arr_pairs_len
+	end
+	if mv.*.uf_len > 0 then
+		if mv.*.uf_entries == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.uf_entries, &p.*.uf_cap, mv.*.uf_len, sizeof(abi.AufliaUfEntry)) then
+			return false
+		end
+		local dst = p.*.uf_entries as *abi.AufliaUfEntry
+		local src = mv.*.uf_entries as *const abi.AufliaUfEntry
+		local i: u32 = 0
+		while i < mv.*.uf_len do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		p.*.uf_len = mv.*.uf_len
+	end
+	if mv.*.uf_args_len > 0 then
+		if mv.*.uf_args == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.uf_args, &p.*.uf_args_cap, mv.*.uf_args_len, 4) then
+			return false
+		end
+		local dst = p.*.uf_args as *u32
+		local src = mv.*.uf_args as *const u32
+		local i: u32 = 0
+		while i < mv.*.uf_args_len do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		p.*.uf_args_len = mv.*.uf_args_len
+	end
+	if mv.*.consts_len > 0 then
+		if mv.*.consts == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.consts, &p.*.consts_cap, mv.*.consts_len, sizeof(abi.AufliaConstEntry)) then
+			return false
+		end
+		local dst = p.*.consts as *abi.AufliaConstEntry
+		local src = mv.*.consts as *const abi.AufliaConstEntry
+		local i: u32 = 0
+		while i < mv.*.consts_len do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		p.*.consts_len = mv.*.consts_len
+	end
+	return true
+end
+
+function _validate_model(p: *EvalPool, actx: *const abi.AstContext): bool
+	local vals_len = p.*.vals_len
+	local i: u32 = 0
+	while i < vals_len do
+		local v = (p.*.vals as *const abi.AufliaVal)[i]
+		if v.kind == abi.AVAL_BOOL then
+			if v.data > 1 then
+				return false
+			end
+		elseif v.kind == abi.AVAL_RAT then
+			if v.data >= (p.*.rats_len as u64) then
+				return false
+			end
+		elseif v.kind == abi.AVAL_UNINTERP then
+			// any element identifier is valid
+		elseif v.kind == abi.AVAL_ARR then
+			if v.data >= (p.*.arrs_len as u64) then
+				return false
+			end
+		else
+			return false
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < p.*.arrs_len do
+		local e = (p.*.arrs as *const abi.AufliaArrEntry)[i]
+		if e.default_val >= vals_len then
+			return false
+		end
+		if ((e.pairs_off as u64) + (e.pairs_len as u64)) > (p.*.pairs_len as u64) then
+			return false
+		end
+		if not _sort_supported(actx, e.key_sort) then
+			return false
+		end
+		if not _sort_supported(actx, e.val_sort) then
+			return false
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < p.*.pairs_len do
+		local pr = (p.*.pairs as *const abi.AufliaArrPair)[i]
+		if (pr.key_val >= vals_len) or (pr.elem_val >= vals_len) then
+			return false
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < p.*.uf_len do
+		local ue = (p.*.uf_entries as *const abi.AufliaUfEntry)[i]
+		if ((ue.args_off as u64) + (ue.args_len as u64)) > (p.*.uf_args_len as u64) then
+			return false
+		end
+		if ue.ret_val >= vals_len then
+			return false
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < p.*.uf_args_len do
+		if (p.*.uf_args as *const u32)[i] >= vals_len then
+			return false
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < p.*.consts_len do
+		local ce = (p.*.consts as *const abi.AufliaConstEntry)[i]
+		if ce.tid >= actx.*.terms_len then
+			return false
+		end
+		if ce.val_idx >= vals_len then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _pool_init(p: *EvalPool, actx: *const abi.AstContext, mv: *const abi.AufliaModelView, a: *seg.SegAlloc): bool
+	local _ = smem.zero(p as *u8, sizeof(EvalPool) as usize)
+	p.*.alloc = a as u64
+	p.*.ast = actx as u64
+	if not _import_model(p, mv, a) then
+		return false
+	end
+	if not _validate_model(p, actx) then
+		return false
+	end
+	local bf, okf = _pool_add_val(p, abi.AVAL_BOOL, actx.*.bool_sort, 0)
+	if not okf then
+		return false
+	end
+	local bt, okt = _pool_add_val(p, abi.AVAL_BOOL, actx.*.bool_sort, 1)
+	if not okt then
+		return false
+	end
+	p.*.bool_false = bf
+	p.*.bool_true = bt
+	return true
+end
+
+// ============================================================================
+// Value Predicates
+// ============================================================================
+
+function _val_kind_ok(p: *EvalPool, actx: *const abi.AstContext, vidx: u32, sid: u32): bool
+	if vidx >= p.*.vals_len then
+		return false
+	end
+	local v = (p.*.vals as *const abi.AufliaVal)[vidx]
+	local k, kok = _sort_kind(actx, sid)
+	if not kok then
+		return false
+	end
+	if k == abi.SORT_BOOL then
+		if (v.kind ~= abi.AVAL_BOOL) or (v.data > 1) then
+			return false
+		end
+		return true
+	elseif (k == abi.SORT_INT) or (k == abi.SORT_REAL) then
+		if v.kind ~= abi.AVAL_RAT then
+			return false
+		end
+		if v.data >= (p.*.rats_len as u64) then
+			return false
+		end
+		if k == abi.SORT_INT then
+			local rats = p.*.rats as *const abi.BigRat
+			if not bn.br_is_int(&rats[v.data as usize]) then
+				return false
+			end
+		end
+		return true
+	elseif k == abi.SORT_UNINTERP then
+		return v.kind == abi.AVAL_UNINTERP
+	elseif k == abi.SORT_ARRAY then
+		if v.kind ~= abi.AVAL_ARR then
+			return false
+		end
+		return v.data < (p.*.arrs_len as u64)
+	end
+	return false
+end
+
+function _val_bool(p: *EvalPool, vidx: u32): (u32, bool)
+	if vidx >= p.*.vals_len then
+		return 0, false
+	end
+	local v = (p.*.vals as *const abi.AufliaVal)[vidx]
+	if (v.kind ~= abi.AVAL_BOOL) or (v.data > 1) then
+		return 0, false
+	end
+	return v.data as u32, true
+end
+
+function _bool_result_val(p: *EvalPool, flag: bool): u32
+	if flag then
+		return p.*.bool_true
+	end
+	return p.*.bool_false
+end
+
+function _rat_of_val(p: *EvalPool, vidx: u32): (*const abi.BigRat, bool)
+	if vidx >= p.*.vals_len then
+		return 0 as *const abi.BigRat, false
+	end
+	local v = (p.*.vals as *const abi.AufliaVal)[vidx]
+	if v.kind ~= abi.AVAL_RAT then
+		return 0 as *const abi.BigRat, false
+	end
+	if v.data >= (p.*.rats_len as u64) then
+		return 0 as *const abi.BigRat, false
+	end
+	local rats = p.*.rats as *const abi.BigRat
+	return &rats[v.data as usize], true
+end
+
+// ============================================================================
+// Iterative Extensional Value Equality (zero recursion)
+// ============================================================================
+
+function _eq_grow(p: *EvalPool, need: u32): bool
+	if need <= p.*.eq_cap then
+		return true
+	end
+	if need > MAX_ITEMS then
+		p.*.fail = 1
+		return false
+	end
+	local cap: u64 = p.*.eq_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+		if cap > (MAX_ITEMS as u64) then
+			cap = need as u64
+			break
+		end
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local np = seg.seg_realloc(a, p.*.eq_stack as *u8, (cap as usize) * (sizeof(EqFrame) as usize))
+	if (np as u64) == 0 then
+		p.*.fail = 1
+		return false
+	end
+	p.*.eq_stack = np as u64
+	p.*.eq_cap = cap as u32
+	return true
+end
+
+function _eq_push(p: *EvalPool, op: u32, x: u32, y: u32): bool
+	local need = p.*.eq_len + 1
+	if not _eq_grow(p, need) then
+		return false
+	end
+	local frames = p.*.eq_stack as *EqFrame
+	local idx = p.*.eq_len
+	frames[idx].op = op
+	frames[idx].state = 0
+	frames[idx].v1 = 0
+	frames[idx].v2 = 0
+	frames[idx].a1 = 0
+	frames[idx].a2 = 0
+	frames[idx].idx = 0
+	frames[idx].count = 0
+	frames[idx].key = 0
+	frames[idx].sel1 = 0
+	frames[idx].sel2 = 0
+	frames[idx].cur = 0
+	frames[idx]._pad0 = 0
+	if op == EQ_OP_COMPARE then
+		frames[idx].v1 = x
+		frames[idx].v2 = y
+	elseif op == EQ_OP_SEL then
+		frames[idx].a1 = x
+		frames[idx].key = y
+	end
+	p.*.eq_len = need
+	return true
+end
+
+function _val_eq(p: *EvalPool, actx: *const abi.AstContext, v1: u32, v2: u32, a: *seg.SegAlloc): bool
+	p.*.eq_len = 0
+	if not _eq_push(p, EQ_OP_COMPARE, v1, v2) then
+		return false
+	end
+	local have = false
+	local delivered_b = false
+	local delivered_v: u32 = 0
+	while p.*.eq_len > 0 do
+		local top = p.*.eq_len - 1
+		local frames = p.*.eq_stack as *EqFrame
+		local op = frames[top].op
+		if op == EQ_OP_COMPARE then
+			local fv1 = frames[top].v1
+			local fv2 = frames[top].v2
+			if (fv1 >= p.*.vals_len) or (fv2 >= p.*.vals_len) then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			local vals = p.*.vals as *const abi.AufliaVal
+			local n1 = vals[fv1]
+			local n2 = vals[fv2]
+			if n1.kind ~= n2.kind then
+				p.*.eq_len = top
+				have = true
+				delivered_b = false
+				continue
+			end
+			if (n1.kind == abi.AVAL_BOOL) or (n1.kind == abi.AVAL_UNINTERP) then
+				p.*.eq_len = top
+				have = true
+				delivered_b = n1.data == n2.data
+				continue
+			elseif n1.kind == abi.AVAL_RAT then
+				if (n1.data >= (p.*.rats_len as u64)) or (n2.data >= (p.*.rats_len as u64)) then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				local rats = p.*.rats as *const abi.BigRat
+				local cmp, ok = bn.br_cmp(a, &rats[n1.data as usize], &rats[n2.data as usize])
+				if not ok then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				p.*.eq_len = top
+				have = true
+				delivered_b = cmp == 0
+				continue
+			elseif n1.kind == abi.AVAL_ARR then
+				if (n1.data >= (p.*.arrs_len as u64)) or (n2.data >= (p.*.arrs_len as u64)) then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				local ca1 = n1.data as u32
+				local ca2 = n2.data as u32
+				local cyc = false
+				local ci: u32 = 0
+				while ci < top do
+					local ff = frames[ci]
+					if (ff.op == EQ_OP_ARR) and (ff.a1 == ca1) and (ff.a2 == ca2) then
+						cyc = true
+						break
+					end
+					ci = ci + 1
+				end
+				if cyc then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				frames[top].op = EQ_OP_ARR
+				frames[top].state = 0
+				frames[top].v1 = 0
+				frames[top].v2 = 0
+				frames[top].a1 = ca1
+				frames[top].a2 = ca2
+				frames[top].idx = 0
+				frames[top].count = 0
+				frames[top].key = 0
+				frames[top].sel1 = 0
+				frames[top].sel2 = 0
+				continue
+			else
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+		elseif op == EQ_OP_ARR then
+			local a1 = frames[top].a1
+			local a2 = frames[top].a2
+			if (a1 >= p.*.arrs_len) or (a2 >= p.*.arrs_len) then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			local arrs = p.*.arrs as *const abi.AufliaArrEntry
+			local e1 = arrs[a1]
+			local e2 = arrs[a2]
+			if (((e1.pairs_off as u64) + (e1.pairs_len as u64)) > (p.*.pairs_len as u64)) or (((e2.pairs_off as u64) + (e2.pairs_len as u64)) > (p.*.pairs_len as u64)) then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			local ks, kok = _sort_kind(actx, e1.key_sort)
+			if not kok then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			if (not _kind_supported(ks)) then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			local is_bool = ks == abi.SORT_BOOL
+			local st = frames[top].state
+			if st == 0 then
+				if is_bool then
+					frames[top].count = 2
+					frames[top].idx = 0
+					frames[top].state = 2
+					st = 2
+				else
+					local d1 = e1.default_val
+					local d2 = e2.default_val
+					if (d1 >= p.*.vals_len) or (d2 >= p.*.vals_len) then
+						p.*.fail = 1
+						p.*.eq_len = 0
+						return false
+					end
+					frames[top].state = 1
+					if not _eq_push(p, EQ_OP_COMPARE, d1, d2) then
+						p.*.eq_len = 0
+						return false
+					end
+					continue
+				end
+			end
+			if st == 1 then
+				if not have then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				have = false
+				if not delivered_b then
+					p.*.eq_len = top
+					have = true
+					delivered_b = false
+					continue
+				end
+				local cnt64 = (e1.pairs_len as u64) + (e2.pairs_len as u64)
+				if cnt64 > 0xffffffff then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				frames[top].count = cnt64 as u32
+				frames[top].idx = 0
+				frames[top].state = 2
+				st = 2
+			end
+			if st == 2 then
+				local cur_idx = frames[top].idx
+				local cnt = frames[top].count
+				if cur_idx >= cnt then
+					p.*.eq_len = top
+					have = true
+					delivered_b = true
+					continue
+				end
+				local key: u32 = 0
+				if is_bool then
+					if cur_idx == 0 then
+						key = p.*.bool_false
+					else
+						key = p.*.bool_true
+					end
+				else
+					if cur_idx < e1.pairs_len then
+						local pairs = p.*.pairs as *const abi.AufliaArrPair
+						key = pairs[e1.pairs_off + cur_idx].key_val
+					else
+						local j = cur_idx - e1.pairs_len
+						if j >= e2.pairs_len then
+							p.*.fail = 1
+							p.*.eq_len = 0
+							return false
+						end
+						local pairs = p.*.pairs as *const abi.AufliaArrPair
+						key = pairs[e2.pairs_off + j].key_val
+					end
+				end
+				if key >= p.*.vals_len then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				frames[top].key = key
+				frames[top].state = 3
+				if not _eq_push(p, EQ_OP_SEL, a1, key) then
+					p.*.eq_len = 0
+					return false
+				end
+				continue
+			end
+			if st == 3 then
+				if not have then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				have = false
+				local sv = delivered_v
+				if sv >= p.*.vals_len then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				frames[top].sel1 = sv
+				frames[top].state = 4
+				local kk = frames[top].key
+				if not _eq_push(p, EQ_OP_SEL, a2, kk) then
+					p.*.eq_len = 0
+					return false
+				end
+				continue
+			end
+			if st == 4 then
+				if not have then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				have = false
+				local sv = delivered_v
+				if sv >= p.*.vals_len then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				frames[top].sel2 = sv
+				frames[top].state = 5
+				local s1v = frames[top].sel1
+				if not _eq_push(p, EQ_OP_COMPARE, s1v, sv) then
+					p.*.eq_len = 0
+					return false
+				end
+				continue
+			end
+			if st == 5 then
+				if not have then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				have = false
+				if not delivered_b then
+					p.*.eq_len = top
+					have = true
+					delivered_b = false
+					continue
+				end
+				frames[top].idx = frames[top].idx + 1
+				frames[top].state = 2
+				continue
+			end
+			p.*.fail = 1
+			p.*.eq_len = 0
+			return false
+		elseif op == EQ_OP_SEL then
+			if frames[top].state == 0 then
+				local ai = frames[top].a1
+				if ai >= p.*.arrs_len then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				local e = (p.*.arrs as *const abi.AufliaArrEntry)[ai]
+				if ((e.pairs_off as u64) + (e.pairs_len as u64)) > (p.*.pairs_len as u64) then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				frames[top].idx = e.pairs_len
+				frames[top].state = 1
+			end
+			if have then
+				have = false
+				if delivered_b then
+					local ai = frames[top].a1
+					local e = (p.*.arrs as *const abi.AufliaArrEntry)[ai]
+					local pairs = p.*.pairs as *const abi.AufliaArrPair
+					local ev = pairs[e.pairs_off + frames[top].idx].elem_val
+					if ev >= p.*.vals_len then
+						p.*.fail = 1
+						p.*.eq_len = 0
+						return false
+					end
+					p.*.eq_len = top
+					have = true
+					delivered_v = ev
+					continue
+				end
+			end
+			local ai2 = frames[top].a1
+			local e2 = (p.*.arrs as *const abi.AufliaArrEntry)[ai2]
+			local launched = false
+			while frames[top].idx > 0 do
+				frames[top].idx = frames[top].idx - 1
+				local pairs = p.*.pairs as *const abi.AufliaArrPair
+				local pv = pairs[e2.pairs_off + frames[top].idx].key_val
+				if pv >= p.*.vals_len then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				local kv = frames[top].key
+				frames[top].state = 1
+				if not _eq_push(p, EQ_OP_COMPARE, pv, kv) then
+					p.*.eq_len = 0
+					return false
+				end
+				launched = true
+				break
+			end
+			if launched then
+				continue
+			end
+			local dv = e2.default_val
+			if dv >= p.*.vals_len then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			p.*.eq_len = top
+			have = true
+			delivered_v = dv
+			continue
+		else
+			p.*.fail = 1
+			p.*.eq_len = 0
+			return false
+		end
+	end
+	return delivered_b
+end
+
+// ============================================================================
+// Array Helpers
+// ============================================================================
+
+function _arr_select(p: *EvalPool, actx: *const abi.AstContext, arr_idx: u32, key_val: u32, a: *seg.SegAlloc): u32
+	if arr_idx >= p.*.arrs_len then
+		p.*.fail = 1
+		return 0
+	end
+	local e = (p.*.arrs as *const abi.AufliaArrEntry)[arr_idx]
+	if ((e.pairs_off as u64) + (e.pairs_len as u64)) > (p.*.pairs_len as u64) then
+		p.*.fail = 1
+		return 0
+	end
+	local i = e.pairs_len
+	while i > 0 do
+		i = i - 1
+		local pr = (p.*.pairs as *const abi.AufliaArrPair)[e.pairs_off + i]
+		if _val_eq(p, actx, pr.key_val, key_val, a) then
+			return pr.elem_val
+		end
+		if p.*.fail ~= 0 then
+			return e.default_val
+		end
+	end
+	return e.default_val
+end
+
+function _arr_store(p: *EvalPool, actx: *const abi.AstContext, arr_idx: u32, key_val: u32, elem_val: u32, a: *seg.SegAlloc): u32
+	if arr_idx >= p.*.arrs_len then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local old = (p.*.arrs as *const abi.AufliaArrEntry)[arr_idx]
+	if ((old.pairs_off as u64) + (old.pairs_len as u64)) > (p.*.pairs_len as u64) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if key_val >= p.*.vals_len then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if elem_val >= p.*.vals_len then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if not _val_kind_ok(p, actx, key_val, old.key_sort) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if not _val_kind_ok(p, actx, elem_val, old.val_sort) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local new_sid: u32 = 0
+	local vi: u32 = 0
+	local vals_len = p.*.vals_len
+	while vi < vals_len do
+		local vv = (p.*.vals as *const abi.AufliaVal)[vi]
+		if (vv.kind == abi.AVAL_ARR) and (vv.data == (arr_idx as u64)) then
+			new_sid = vv.sort_id
+			break
+		end
+		vi = vi + 1
+	end
+	local need64 = (p.*.pairs_len as u64) + (old.pairs_len as u64) + 1
+	if need64 > (MAX_ITEMS as u64) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if not _grow(a, &p.*.pairs, &p.*.pairs_cap, need64 as u32, sizeof(abi.AufliaArrPair)) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local new_off = p.*.pairs_len
+	local pairs = p.*.pairs as *abi.AufliaArrPair
+	local ci: u32 = 0
+	while ci < old.pairs_len do
+		pairs[new_off + ci].key_val = pairs[old.pairs_off + ci].key_val
+		pairs[new_off + ci].elem_val = pairs[old.pairs_off + ci].elem_val
+		ci = ci + 1
+	end
+	pairs[new_off + old.pairs_len].key_val = key_val
+	pairs[new_off + old.pairs_len].elem_val = elem_val
+	p.*.pairs_len = (need64 as u32)
+	if not _grow(a, &p.*.arrs, &p.*.arrs_cap, p.*.arrs_len + 1, sizeof(abi.AufliaArrEntry)) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local new_aidx = p.*.arrs_len
+	local aw = p.*.arrs as *abi.AufliaArrEntry
+	aw[new_aidx].default_val = old.default_val
+	aw[new_aidx].pairs_off = new_off
+	aw[new_aidx].pairs_len = old.pairs_len + 1
+	aw[new_aidx].key_sort = old.key_sort
+	aw[new_aidx].val_sort = old.val_sort
+	aw[new_aidx]._pad = 0
+	p.*.arrs_len = new_aidx + 1
+	local nv, nok = _pool_add_val(p, abi.AVAL_ARR, new_sid, new_aidx as u64)
+	if not nok then
+		return abi.ID_NONE
+	end
+	return nv
+end
+
+function _default_val_for_sort(p: *EvalPool, actx: *const abi.AstContext, sid: u32, a: *seg.SegAlloc): u32
+	p.*.def_len = 0
+	local cur = sid
+	local base: u32 = 0
+	while true do
+		local k, kok = _sort_kind(actx, cur)
+		if not kok then
+			p.*.fail = 1
+			return abi.ID_NONE
+		end
+		if k == abi.SORT_ARRAY then
+			if not _grow(a, &p.*.def_sids, &p.*.def_cap, p.*.def_len + 1, 4) then
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+			local ds = p.*.def_sids as *u32
+			ds[p.*.def_len] = cur
+			p.*.def_len = p.*.def_len + 1
+			local ks, vs = _sort_array_parts(actx, cur)
+			if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+			cur = vs
+			continue
+		end
+		if k == abi.SORT_BOOL then
+			base = p.*.bool_false
+			break
+		elseif (k == abi.SORT_INT) or (k == abi.SORT_REAL) then
+			local rv, rok = _pool_add_zero_rat(p, cur, a)
+			if not rok then
+				return abi.ID_NONE
+			end
+			base = rv
+			break
+		elseif k == abi.SORT_UNINTERP then
+			local uv, uok = _pool_add_val(p, abi.AVAL_UNINTERP, cur, 0)
+			if not uok then
+				return abi.ID_NONE
+			end
+			base = uv
+			break
+		else
+			p.*.fail = 1
+			return abi.ID_NONE
+		end
+	end
+	local i = p.*.def_len
+	while i > 0 do
+		i = i - 1
+		local dsid = (p.*.def_sids as *const u32)[i]
+		local ks, vs = _sort_array_parts(actx, dsid)
+		if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+			p.*.fail = 1
+			return abi.ID_NONE
+		end
+		local av, aok = _pool_add_const_arr(p, dsid, ks, vs, base, a)
+		if not aok then
+			return abi.ID_NONE
+		end
+		base = av
+	end
+	return base
+end
+
+// ============================================================================
+// AST Shape Validation
+// ============================================================================
+
+function _validate_arith_shape(actx: *const abi.AstContext, tid: u32): bool
+	local nodes = actx.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local op = node.aux
+	local args_off = node.args_off
+	local args_len = node.args_len
+	local argp = actx.*.term_args as *const u32
+	local nk, nok = _sort_kind(actx, node.sort)
+	if not nok then
+		return false
+	end
+	if (op == abi.ARITH_OP_ADD) or (op == abi.ARITH_OP_SUB) or (op == abi.ARITH_OP_MUL) or (op == abi.ARITH_OP_NEG) then
+		if op == abi.ARITH_OP_NEG then
+			if args_len ~= 1 then
+				return false
+			end
+		elseif op == abi.ARITH_OP_SUB then
+			if args_len < 1 then
+				return false
+			end
+		else
+			if args_len < 2 then
+				return false
+			end
+		end
+		if (nk ~= abi.SORT_INT) and (nk ~= abi.SORT_REAL) then
+			return false
+		end
+		local j: u32 = 0
+		while j < args_len do
+			local ck, cok = _sort_kind(actx, nodes[argp[args_off + j]].sort)
+			if (not cok) or (not _operand_kind_ok(ck, nk)) then
+				return false
+			end
+			j = j + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_RDIV then
+		if args_len < 2 then
+			return false
+		end
+		if nk ~= abi.SORT_REAL then
+			return false
+		end
+		local j: u32 = 0
+		while j < args_len do
+			local ck, cok = _sort_kind(actx, nodes[argp[args_off + j]].sort)
+			if (not cok) or ((ck ~= abi.SORT_INT) and (ck ~= abi.SORT_REAL)) then
+				return false
+			end
+			j = j + 1
+		end
+		return true
+	elseif (op == abi.ARITH_OP_IDIV) or (op == abi.ARITH_OP_MOD) then
+		if op == abi.ARITH_OP_MOD then
+			if args_len ~= 2 then
+				return false
+			end
+		else
+			if args_len < 2 then
+				return false
+			end
+		end
+		if nk ~= abi.SORT_INT then
+			return false
+		end
+		local j: u32 = 0
+		while j < args_len do
+			local ck, cok = _sort_kind(actx, nodes[argp[args_off + j]].sort)
+			if (not cok) or (ck ~= abi.SORT_INT) then
+				return false
+			end
+			j = j + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_ABS then
+		if args_len ~= 1 then
+			return false
+		end
+		if (nk ~= abi.SORT_INT) and (nk ~= abi.SORT_REAL) then
+			return false
+		end
+		local ck, cok = _sort_kind(actx, nodes[argp[args_off]].sort)
+		if not cok then
+			return false
+		end
+		return _operand_kind_ok(ck, nk)
+	elseif op == abi.ARITH_OP_TO_REAL then
+		if args_len ~= 1 then
+			return false
+		end
+		if nk ~= abi.SORT_REAL then
+			return false
+		end
+		local ck, cok = _sort_kind(actx, nodes[argp[args_off]].sort)
+		if not cok then
+			return false
+		end
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	elseif op == abi.ARITH_OP_TO_INT then
+		if args_len ~= 1 then
+			return false
+		end
+		if nk ~= abi.SORT_INT then
+			return false
+		end
+		local ck, cok = _sort_kind(actx, nodes[argp[args_off]].sort)
+		if not cok then
+			return false
+		end
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	elseif op == abi.ARITH_OP_IS_INT then
+		if args_len ~= 1 then
+			return false
+		end
+		if nk ~= abi.SORT_BOOL then
+			return false
+		end
+		local ck, cok = _sort_kind(actx, nodes[argp[args_off]].sort)
+		if not cok then
+			return false
+		end
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	elseif op == abi.ARITH_OP_DIVISIBLE then
+		if args_len ~= 2 then
+			return false
+		end
+		if nk ~= abi.SORT_BOOL then
+			return false
+		end
+		local k0, ok0 = _sort_kind(actx, nodes[argp[args_off]].sort)
+		local k1, ok1 = _sort_kind(actx, nodes[argp[args_off + 1]].sort)
+		if (not ok0) or (not ok1) then
+			return false
+		end
+		return (k0 == abi.SORT_INT) and (k1 == abi.SORT_INT)
+	elseif (op == abi.ARITH_OP_LT) or (op == abi.ARITH_OP_LE) or (op == abi.ARITH_OP_GT) or (op == abi.ARITH_OP_GE) then
+		if args_len < 2 then
+			return false
+		end
+		if nk ~= abi.SORT_BOOL then
+			return false
+		end
+		local k0, ok0 = _sort_kind(actx, nodes[argp[args_off]].sort)
+		if (not ok0) or ((k0 ~= abi.SORT_INT) and (k0 ~= abi.SORT_REAL)) then
+			return false
+		end
+		local j: u32 = 1
+		while j < args_len do
+			local ck, cok = _sort_kind(actx, nodes[argp[args_off + j]].sort)
+			if (not cok) or (ck ~= k0) then
+				return false
+			end
+			j = j + 1
+		end
+		return true
+	end
+	return false
+end
+
+function _validate_compound(actx: *const abi.AstContext, tid: u32): bool
+	local nodes = actx.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local kind = node.kind
+	local args_off = node.args_off
+	local args_len = node.args_len
+	local nk, nok = _sort_kind(actx, node.sort)
+	if (not nok) or (not _kind_supported(nk)) then
+		return false
+	end
+	if ((args_off as u64) + (args_len as u64)) > (actx.*.term_args_len as u64) then
+		return false
+	end
+	if (args_len > 0) and (actx.*.term_args == 0) then
+		return false
+	end
+	local argp = actx.*.term_args as *const u32
+	local j: u32 = 0
+	while j < args_len do
+		local cid = argp[args_off + j]
+		if cid >= actx.*.terms_len then
+			return false
+		end
+		local csid = nodes[cid].sort
+		local ck, cok = _sort_kind(actx, csid)
+		if (not cok) or (not _kind_supported(ck)) then
+			return false
+		end
+		j = j + 1
+	end
+	if kind == abi.EXPR_NOT then
+		if (args_len ~= 1) or (nk ~= abi.SORT_BOOL) then
+			return false
+		end
+		local k0, ok0 = _sort_kind(actx, nodes[argp[args_off]].sort)
+		return ok0 and (k0 == abi.SORT_BOOL)
+	elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+		if (args_len < 1) or (nk ~= abi.SORT_BOOL) then
+			return false
+		end
+		local k: u32 = 0
+		while k < args_len do
+			local kk, ok2 = _sort_kind(actx, nodes[argp[args_off + k]].sort)
+			if (not ok2) or (kk ~= abi.SORT_BOOL) then
+				return false
+			end
+			k = k + 1
+		end
+		return true
+	elseif kind == abi.EXPR_IMPLIES then
+		if (args_len < 2) or (nk ~= abi.SORT_BOOL) then
+			return false
+		end
+		local k: u32 = 0
+		while k < args_len do
+			local kk, ok2 = _sort_kind(actx, nodes[argp[args_off + k]].sort)
+			if (not ok2) or (kk ~= abi.SORT_BOOL) then
+				return false
+			end
+			k = k + 1
+		end
+		return true
+	elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+		if (args_len < 2) or (nk ~= abi.SORT_BOOL) then
+			return false
+		end
+		local s0 = nodes[argp[args_off]].sort
+		local k: u32 = 1
+		while k < args_len do
+			if nodes[argp[args_off + k]].sort ~= s0 then
+				return false
+			end
+			k = k + 1
+		end
+		return true
+	elseif kind == abi.EXPR_ITE then
+		if args_len ~= 3 then
+			return false
+		end
+		local ck, cok = _sort_kind(actx, nodes[argp[args_off]].sort)
+		if (not cok) or (ck ~= abi.SORT_BOOL) then
+			return false
+		end
+		if (nodes[argp[args_off + 1]].sort ~= node.sort) or (nodes[argp[args_off + 2]].sort ~= node.sort) then
+			return false
+		end
+		return true
+	elseif kind == abi.EXPR_APPLY then
+		local aux = node.aux
+		if aux == 0 then
+			return true
+		elseif aux == abi.ARR_OP_SELECT then
+			if args_len ~= 2 then
+				return false
+			end
+			local sarr = nodes[argp[args_off]].sort
+			local ks, vs = _sort_array_parts(actx, sarr)
+			if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+				return false
+			end
+			if nodes[argp[args_off + 1]].sort ~= ks then
+				return false
+			end
+			return node.sort == vs
+		elseif aux == abi.ARR_OP_STORE then
+			if args_len ~= 3 then
+				return false
+			end
+			local sarr = nodes[argp[args_off]].sort
+			local ks, vs = _sort_array_parts(actx, sarr)
+			if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+				return false
+			end
+			if nodes[argp[args_off + 1]].sort ~= ks then
+				return false
+			end
+			if nodes[argp[args_off + 2]].sort ~= vs then
+				return false
+			end
+			return node.sort == sarr
+		elseif aux == abi.ARR_OP_CONST then
+			if args_len ~= 1 then
+				return false
+			end
+			if nk ~= abi.SORT_ARRAY then
+				return false
+			end
+			local ks, vs = _sort_array_parts(actx, node.sort)
+			if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+				return false
+			end
+			return nodes[argp[args_off]].sort == vs
+		elseif (aux >= abi.ARITH_OP_MIN) and (aux <= abi.ARITH_OP_MAX) then
+			return _validate_arith_shape(actx, tid)
+		end
+		return false
+	end
+	return false
+end
+
+// ============================================================================
+// Arithmetic Operator Evaluation (exact BigRat)
+// ============================================================================
+
+function _arith_eval(p: *EvalPool, actx: *const abi.AstContext, tid: u32, a: *seg.SegAlloc): (u32, bool)
+	local nodes = actx.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local op = node.aux
+	local args_off = node.args_off
+	local args_len = node.args_len
+	if actx.*.term_args == 0 then
+		return 0, false
+	end
+	local argp = actx.*.term_args as *const u32
+	local memo_val = p.*.memo_val as *const u32
+	local res: abi.BigRat
+	bn.br_init(&res)
+	defer bn.br_free(a, &res)
+	if op == abi.ARITH_OP_ADD then
+		if args_len < 2 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		if not bn.br_copy(a, &res, r0) then
+			return 0, false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local ri, oki = _rat_of_val(p, memo_val[argp[args_off + i]])
+			if not oki then
+				return 0, false
+			end
+			if not bn.br_add(a, &res, &res, ri) then
+				return 0, false
+			end
+			i = i + 1
+		end
+	elseif op == abi.ARITH_OP_SUB then
+		if args_len < 1 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		if not bn.br_copy(a, &res, r0) then
+			return 0, false
+		end
+		if args_len == 1 then
+			bn.br_neg(&res)
+		else
+			local i: u32 = 1
+			while i < args_len do
+				local ri, oki = _rat_of_val(p, memo_val[argp[args_off + i]])
+				if not oki then
+					return 0, false
+				end
+				if not bn.br_sub(a, &res, &res, ri) then
+					return 0, false
+				end
+				i = i + 1
+			end
+		end
+	elseif op == abi.ARITH_OP_NEG then
+		if args_len ~= 1 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		if not bn.br_copy(a, &res, r0) then
+			return 0, false
+		end
+		bn.br_neg(&res)
+	elseif op == abi.ARITH_OP_MUL then
+		if args_len < 2 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		if not bn.br_copy(a, &res, r0) then
+			return 0, false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local ri, oki = _rat_of_val(p, memo_val[argp[args_off + i]])
+			if not oki then
+				return 0, false
+			end
+			if not bn.br_mul(a, &res, &res, ri) then
+				return 0, false
+			end
+			i = i + 1
+		end
+	elseif op == abi.ARITH_OP_RDIV then
+		if args_len < 2 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		if not bn.br_copy(a, &res, r0) then
+			return 0, false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local ri, oki = _rat_of_val(p, memo_val[argp[args_off + i]])
+			if not oki then
+				return 0, false
+			end
+			if not bn.br_div(a, &res, &res, ri) then
+				return 0, false
+			end
+			i = i + 1
+		end
+	elseif op == abi.ARITH_OP_IDIV then
+		if args_len < 2 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		if not bn.br_copy(a, &res, r0) then
+			return 0, false
+		end
+		local q: abi.BigInt
+		local rem: abi.BigInt
+		bn.bi_init(&q)
+		bn.bi_init(&rem)
+		defer bn.bi_free(a, &q)
+		defer bn.bi_free(a, &rem)
+		local i: u32 = 1
+		while i < args_len do
+			local ri, oki = _rat_of_val(p, memo_val[argp[args_off + i]])
+			if not oki then
+				return 0, false
+			end
+			if (not bn.br_is_int(&res)) or (not bn.br_is_int(ri)) then
+				return 0, false
+			end
+			if bn.br_is_zero(ri) then
+				return 0, false
+			end
+			if not bn.bi_divmod_euclid(a, &q, &rem, bn.br_num_c(&res), bn.br_num_c(ri)) then
+				return 0, false
+			end
+			if not bn.br_set_bi(a, &res, &q) then
+				return 0, false
+			end
+			i = i + 1
+		end
+	elseif op == abi.ARITH_OP_MOD then
+		if args_len ~= 2 then
+			return 0, false
+		end
+		local rx, okx = _rat_of_val(p, memo_val[argp[args_off]])
+		local ry, oky = _rat_of_val(p, memo_val[argp[args_off + 1]])
+		if (not okx) or (not oky) then
+			return 0, false
+		end
+		if (not bn.br_is_int(rx)) or (not bn.br_is_int(ry)) then
+			return 0, false
+		end
+		if bn.br_is_zero(ry) then
+			return 0, false
+		end
+		local q: abi.BigInt
+		local rem: abi.BigInt
+		bn.bi_init(&q)
+		bn.bi_init(&rem)
+		defer bn.bi_free(a, &q)
+		defer bn.bi_free(a, &rem)
+		if not bn.bi_divmod_euclid(a, &q, &rem, bn.br_num_c(rx), bn.br_num_c(ry)) then
+			return 0, false
+		end
+		if not bn.br_set_bi(a, &res, &rem) then
+			return 0, false
+		end
+	elseif op == abi.ARITH_OP_ABS then
+		if args_len ~= 1 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		if not bn.br_copy(a, &res, r0) then
+			return 0, false
+		end
+		bn.bi_abs(bn.br_num(&res))
+	elseif op == abi.ARITH_OP_TO_REAL then
+		if args_len ~= 1 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		if not bn.br_copy(a, &res, r0) then
+			return 0, false
+		end
+	elseif op == abi.ARITH_OP_TO_INT then
+		if args_len ~= 1 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		local tmp: abi.BigInt
+		bn.bi_init(&tmp)
+		defer bn.bi_free(a, &tmp)
+		if not bn.br_floor(a, &tmp, r0) then
+			return 0, false
+		end
+		if not bn.br_set_bi(a, &res, &tmp) then
+			return 0, false
+		end
+	elseif op == abi.ARITH_OP_IS_INT then
+		if args_len ~= 1 then
+			return 0, false
+		end
+		local r0, ok0 = _rat_of_val(p, memo_val[argp[args_off]])
+		if not ok0 then
+			return 0, false
+		end
+		return _bool_result_val(p, bn.br_is_int(r0)), true
+	elseif op == abi.ARITH_OP_DIVISIBLE then
+		if args_len ~= 2 then
+			return 0, false
+		end
+		local rx, okx = _rat_of_val(p, memo_val[argp[args_off]])
+		local rn, okn = _rat_of_val(p, memo_val[argp[args_off + 1]])
+		if (not okx) or (not okn) then
+			return 0, false
+		end
+		if (not bn.br_is_int(rx)) or (not bn.br_is_int(rn)) then
+			return 0, false
+		end
+		local ns = bn.br_sign(rn)
+		if ns < 0 then
+			return 0, false
+		end
+		if ns == 0 then
+			return _bool_result_val(p, bn.br_is_zero(rx)), true
+		end
+		local q: abi.BigInt
+		local rem: abi.BigInt
+		bn.bi_init(&q)
+		bn.bi_init(&rem)
+		defer bn.bi_free(a, &q)
+		defer bn.bi_free(a, &rem)
+		if not bn.bi_divmod_euclid(a, &q, &rem, bn.br_num_c(rx), bn.br_num_c(rn)) then
+			return 0, false
+		end
+		return _bool_result_val(p, bn.bi_is_zero(&rem)), true
+	elseif (op == abi.ARITH_OP_LT) or (op == abi.ARITH_OP_LE) or (op == abi.ARITH_OP_GT) or (op == abi.ARITH_OP_GE) then
+		if args_len < 2 then
+			return 0, false
+		end
+		local keep_all = true
+		local i: u32 = 0
+		while i < (args_len - 1) do
+			local ra, oka = _rat_of_val(p, memo_val[argp[args_off + i]])
+			local rb, okb = _rat_of_val(p, memo_val[argp[args_off + i + 1]])
+			if (not oka) or (not okb) then
+				return 0, false
+			end
+			local cmp, okc = bn.br_cmp(a, ra, rb)
+			if not okc then
+				return 0, false
+			end
+			local keep = false
+			if op == abi.ARITH_OP_LT then
+				if cmp < 0 then
+					keep = true
+				end
+			elseif op == abi.ARITH_OP_LE then
+				if cmp <= 0 then
+					keep = true
+				end
+			elseif op == abi.ARITH_OP_GT then
+				if cmp > 0 then
+					keep = true
+				end
+			else
+				if cmp >= 0 then
+					keep = true
+				end
+			end
+			if not keep then
+				keep_all = false
+				break
+			end
+			i = i + 1
+		end
+		return _bool_result_val(p, keep_all), true
+	end
+	local rk, rok = _sort_kind(actx, node.sort)
+	if not rok then
+		return 0, false
+	end
+	if rk == abi.SORT_INT then
+		if not bn.br_is_int(&res) then
+			return 0, false
+		end
+	end
+	local av, aok = _pool_add_rat(p, node.sort, &res, a)
+	return av, aok
+end
+
+function _eval_numeral(p: *EvalPool, actx: *const abi.AstContext, tid: u32, a: *seg.SegAlloc): (u32, bool)
+	local nodes = actx.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local sym = node.sym
+	if sym >= actx.*.syms_len then
+		return 0, false
+	end
+	if (actx.*.syms == 0) or (actx.*.str_bytes == 0) then
+		return 0, false
+	end
+	local syms = actx.*.syms as *const abi.SymSpan
+	local span = syms[sym]
+	if span.off > actx.*.str_len then
+		return 0, false
+	end
+	if (span.len as u64) > (actx.*.str_len - span.off) then
+		return 0, false
+	end
+	local sbuf = actx.*.str_bytes as *const u8
+	local ptr = &sbuf[span.off as usize]
+	local r: abi.BigRat
+	bn.br_init(&r)
+	defer bn.br_free(a, &r)
+	if not bn.br_parse_dec(a, &r, ptr, span.len as usize) then
+		return 0, false
+	end
+	local sk, sok = _sort_kind(actx, node.sort)
+	if not sok then
+		return 0, false
+	end
+	if sk == abi.SORT_INT then
+		if not bn.br_is_int(&r) then
+			return 0, false
+		end
+	elseif sk ~= abi.SORT_REAL then
+		return 0, false
+	end
+	local vidx, vok = _pool_add_rat(p, node.sort, &r, a)
+	if not vok then
+		return 0, false
+	end
+	return vidx, true
+end
+
+// ============================================================================
+// Compound Node Computation
+// ============================================================================
+
+function _compute_node(p: *EvalPool, actx: *const abi.AstContext, tid: u32, a: *seg.SegAlloc): (u32, bool)
+	local nodes = actx.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local kind = node.kind
+	local args_off = node.args_off
+	local args_len = node.args_len
+	local argp = actx.*.term_args as *const u32
+	local memo_val = p.*.memo_val as *const u32
+	if kind == abi.EXPR_NOT then
+		local b, bok = _val_bool(p, memo_val[argp[args_off]])
+		if not bok then
+			return 0, false
+		end
+		return _bool_result_val(p, b == 0), true
+	elseif kind == abi.EXPR_AND then
+		local res: u32 = 1
+		local i: u32 = 0
+		while i < args_len do
+			local b, bok = _val_bool(p, memo_val[argp[args_off + i]])
+			if not bok then
+				return 0, false
+			end
+			if b == 0 then
+				res = 0
+			end
+			i = i + 1
+		end
+		return _bool_result_val(p, res ~= 0), true
+	elseif kind == abi.EXPR_OR then
+		local res: u32 = 0
+		local i: u32 = 0
+		while i < args_len do
+			local b, bok = _val_bool(p, memo_val[argp[args_off + i]])
+			if not bok then
+				return 0, false
+			end
+			if b ~= 0 then
+				res = 1
+			end
+			i = i + 1
+		end
+		return _bool_result_val(p, res ~= 0), true
+	elseif kind == abi.EXPR_XOR then
+		local res: u32 = 0
+		local i: u32 = 0
+		while i < args_len do
+			local b, bok = _val_bool(p, memo_val[argp[args_off + i]])
+			if not bok then
+				return 0, false
+			end
+			if b ~= 0 then
+				res = res ^ 1
+			end
+			i = i + 1
+		end
+		return _bool_result_val(p, res ~= 0), true
+	elseif kind == abi.EXPR_IMPLIES then
+		local res: u32 = 0
+		local i: u32 = 0
+		while i < args_len do
+			local b, bok = _val_bool(p, memo_val[argp[args_off + i]])
+			if not bok then
+				return 0, false
+			end
+			if i < (args_len - 1) then
+				if b == 0 then
+					res = 1
+				end
+			else
+				if b ~= 0 then
+					res = 1
+				end
+			end
+			i = i + 1
+		end
+		return _bool_result_val(p, res ~= 0), true
+	elseif kind == abi.EXPR_EQ then
+		local first = memo_val[argp[args_off]]
+		local eq = true
+		local i: u32 = 1
+		while i < args_len do
+			if not _val_eq(p, actx, first, memo_val[argp[args_off + i]], a) then
+				eq = false
+				break
+			end
+			if p.*.fail ~= 0 then
+				return 0, false
+			end
+			i = i + 1
+		end
+		return _bool_result_val(p, eq), true
+	elseif kind == abi.EXPR_DISTINCT then
+		local all_diff = true
+		local i: u32 = 0
+		while i < args_len do
+			local vi = memo_val[argp[args_off + i]]
+			local k: u32 = i + 1
+			while k < args_len do
+				if _val_eq(p, actx, vi, memo_val[argp[args_off + k]], a) then
+					all_diff = false
+					break
+				end
+				if p.*.fail ~= 0 then
+					return 0, false
+				end
+				k = k + 1
+			end
+			if not all_diff then
+				break
+			end
+			i = i + 1
+		end
+		return _bool_result_val(p, all_diff), true
+	elseif kind == abi.EXPR_ITE then
+		local c, cok = _val_bool(p, memo_val[argp[args_off]])
+		if not cok then
+			return 0, false
+		end
+		local chosen = args_off + 2
+		if c ~= 0 then
+			chosen = args_off + 1
+		end
+		local cv = memo_val[argp[chosen]]
+		if not _val_kind_ok(p, actx, cv, node.sort) then
+			return 0, false
+		end
+		return cv, true
+	elseif kind == abi.EXPR_APPLY then
+		local aux = node.aux
+		if aux == 0 then
+			local found: u32 = abi.ID_NONE
+			local ui: u32 = 0
+			while ui < p.*.uf_len do
+				local ue = (p.*.uf_entries as *const abi.AufliaUfEntry)[ui]
+				if (ue.sym == node.sym) and (ue.args_len == args_len) then
+					local is_match = true
+					local j: u32 = 0
+					while j < args_len do
+						local av = (p.*.uf_args as *const u32)[ue.args_off + j]
+						local cv = memo_val[argp[args_off + j]]
+						if not _val_eq(p, actx, av, cv, a) then
+							if p.*.fail ~= 0 then
+								return 0, false
+							end
+							is_match = false
+							break
+						end
+						if p.*.fail ~= 0 then
+							return 0, false
+						end
+						j = j + 1
+					end
+					if is_match then
+						found = ue.ret_val
+						break
+					end
+				end
+				ui = ui + 1
+			end
+			if found ~= abi.ID_NONE then
+				if not _val_kind_ok(p, actx, found, node.sort) then
+					return 0, false
+				end
+				return found, true
+			end
+			local dv = _default_val_for_sort(p, actx, node.sort, a)
+			if dv == abi.ID_NONE then
+				return 0, false
+			end
+			return dv, true
+		elseif aux == abi.ARR_OP_SELECT then
+			local av = memo_val[argp[args_off]]
+			local kv = memo_val[argp[args_off + 1]]
+			if av >= p.*.vals_len then
+				return 0, false
+			end
+			local v = (p.*.vals as *const abi.AufliaVal)[av]
+			if (v.kind ~= abi.AVAL_ARR) or (v.data >= (p.*.arrs_len as u64)) then
+				return 0, false
+			end
+			local arr_idx = v.data as u32
+			local e = (p.*.arrs as *const abi.AufliaArrEntry)[arr_idx]
+			if not _val_kind_ok(p, actx, kv, e.key_sort) then
+				return 0, false
+			end
+			local sidx = _arr_select(p, actx, arr_idx, kv, a)
+			if p.*.fail ~= 0 then
+				return 0, false
+			end
+			if not _val_kind_ok(p, actx, sidx, node.sort) then
+				return 0, false
+			end
+			return sidx, true
+		elseif aux == abi.ARR_OP_STORE then
+			local av = memo_val[argp[args_off]]
+			local kv = memo_val[argp[args_off + 1]]
+			local ev = memo_val[argp[args_off + 2]]
+			if av >= p.*.vals_len then
+				return 0, false
+			end
+			local v = (p.*.vals as *const abi.AufliaVal)[av]
+			if (v.kind ~= abi.AVAL_ARR) or (v.data >= (p.*.arrs_len as u64)) then
+				return 0, false
+			end
+			local nv = _arr_store(p, actx, v.data as u32, kv, ev, a)
+			if (p.*.fail ~= 0) or (nv == abi.ID_NONE) then
+				return 0, false
+			end
+			return nv, true
+		elseif aux == abi.ARR_OP_CONST then
+			local ev = memo_val[argp[args_off]]
+			local ks, vs = _sort_array_parts(actx, node.sort)
+			if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+				return 0, false
+			end
+			if not _val_kind_ok(p, actx, ev, vs) then
+				return 0, false
+			end
+			local nv, nok = _pool_add_const_arr(p, node.sort, ks, vs, ev, a)
+			if not nok then
+				return 0, false
+			end
+			return nv, true
+		elseif (aux >= abi.ARITH_OP_MIN) and (aux <= abi.ARITH_OP_MAX) then
+			local av, aok = _arith_eval(p, actx, tid, a)
+			return av, aok
+		end
+		return 0, false
+	end
+	return 0, false
+end
+
+// ============================================================================
+// Iterative Bottom-Up AST Evaluator
+// ============================================================================
+
+function _ensure_memo(p: *EvalPool, actx: *const abi.AstContext, a: *seg.SegAlloc): bool
+	if p.*.memo_ready ~= 0 then
+		return true
+	end
+	local tl = actx.*.terms_len
+	if (tl == 0) or (actx.*.terms == 0) then
+		p.*.fail = 1
+		return false
+	end
+	local sp = seg.seg_alloc(a, tl as usize)
+	if (sp as u64) == 0 then
+		p.*.fail = 1
+		return false
+	end
+	local _ = smem.zero(sp, tl as usize)
+	p.*.memo_state = sp as u64
+	local vbytes = (tl as usize) * 4
+	local vp = seg.seg_alloc(a, vbytes)
+	if (vp as u64) == 0 then
+		p.*.fail = 1
+		return false
+	end
+	local _z = smem.zero(vp, vbytes)
+	p.*.memo_val = vp as u64
+	p.*.memo_ready = 1
+	return true
+end
+
+function _work_grow(p: *EvalPool, need: u32): bool
+	if need <= p.*.work_cap then
+		return true
+	end
+	if need > MAX_ITEMS then
+		p.*.fail = 1
+		return false
+	end
+	local cap: u64 = p.*.work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+		if cap > (MAX_ITEMS as u64) then
+			cap = need as u64
+			break
+		end
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local np = seg.seg_realloc(a, p.*.work as *u8, (cap as usize) * (sizeof(AufliaWorkEntry) as usize))
+	if (np as u64) == 0 then
+		p.*.fail = 1
+		return false
+	end
+	p.*.work = np as u64
+	p.*.work_cap = cap as u32
+	return true
+end
+
+function _work_push(p: *EvalPool, tid: u32): bool
+	local need = p.*.work_len + 1
+	if not _work_grow(p, need) then
+		return false
+	end
+	local entries = p.*.work as *AufliaWorkEntry
+	local idx = p.*.work_len
+	entries[idx].tid = tid
+	entries[idx].mode = 0
+	entries[idx].next = 0
+	entries[idx]._pad = 0
+	p.*.work_len = need
+	return true
+end
+
+function _eval_root(p: *EvalPool, actx: *const abi.AstContext, root: u32, a: *seg.SegAlloc): (u32, bool)
+	if (p.*.fail ~= 0) or (p.*.memo_ready == 0) then
+		return 0, false
+	end
+	if (actx.*.terms_len == 0) or (actx.*.terms == 0) then
+		return 0, false
+	end
+	if root >= actx.*.terms_len then
+		return 0, false
+	end
+	local memo_state = p.*.memo_state as *u8
+	local memo_val = p.*.memo_val as *u32
+	local nodes = actx.*.terms as *const abi.TermNode
+	local cached = memo_state[root]
+	if cached == 2 then
+		return memo_val[root], true
+	end
+	if cached ~= 0 then
+		p.*.fail = 1
+		return 0, false
+	end
+	p.*.work_len = 0
+	if not _work_push(p, root) then
+		return 0, false
+	end
+	while p.*.work_len > 0 do
+		local top = p.*.work_len - 1
+		local entries = p.*.work as *AufliaWorkEntry
+		local tid = entries[top].tid
+		if entries[top].mode == 0 then
+			local cs = memo_state[tid]
+			if cs == 2 then
+				p.*.work_len = top
+				continue
+			end
+			if cs ~= 0 then
+				p.*.fail = 1
+				p.*.work_len = 0
+				return 0, false
+			end
+			local node = nodes[tid]
+			local kind = node.kind
+			local nsortk, nsok = _sort_kind(actx, node.sort)
+			if (not nsok) or (not _kind_supported(nsortk)) then
+				p.*.fail = 1
+				p.*.work_len = 0
+				return 0, false
+			end
+			if kind == abi.EXPR_TRUE then
+				if (node.args_len ~= 0) or (nsortk ~= abi.SORT_BOOL) then
+					p.*.fail = 1
+					p.*.work_len = 0
+					return 0, false
+				end
+				memo_val[tid] = p.*.bool_true
+				memo_state[tid] = 2
+				p.*.work_len = top
+				continue
+			elseif kind == abi.EXPR_FALSE then
+				if (node.args_len ~= 0) or (nsortk ~= abi.SORT_BOOL) then
+					p.*.fail = 1
+					p.*.work_len = 0
+					return 0, false
+				end
+				memo_val[tid] = p.*.bool_false
+				memo_state[tid] = 2
+				p.*.work_len = top
+				continue
+			elseif kind == abi.EXPR_CONST then
+				if node.args_len ~= 0 then
+					p.*.fail = 1
+					p.*.work_len = 0
+					return 0, false
+				end
+				local found: u32 = abi.ID_NONE
+				local ci: u32 = 0
+				while ci < p.*.consts_len do
+					local ce = (p.*.consts as *const abi.AufliaConstEntry)[ci]
+					if ce.tid == tid then
+						found = ce.val_idx
+						break
+					end
+					ci = ci + 1
+				end
+				if found ~= abi.ID_NONE then
+					if not _val_kind_ok(p, actx, found, node.sort) then
+						p.*.fail = 1
+						p.*.work_len = 0
+						return 0, false
+					end
+				else
+					found = _default_val_for_sort(p, actx, node.sort, a)
+					if found == abi.ID_NONE then
+						p.*.fail = 1
+						p.*.work_len = 0
+						return 0, false
+					end
+				end
+				memo_val[tid] = found
+				memo_state[tid] = 2
+				p.*.work_len = top
+				continue
+			elseif (kind == abi.EXPR_NUMERAL) or (kind == abi.EXPR_DECIMAL) then
+				if node.args_len ~= 0 then
+					p.*.fail = 1
+					p.*.work_len = 0
+					return 0, false
+				end
+				local nv, nok = _eval_numeral(p, actx, tid, a)
+				if not nok then
+					p.*.fail = 1
+					p.*.work_len = 0
+					return 0, false
+				end
+				memo_val[tid] = nv
+				memo_state[tid] = 2
+				p.*.work_len = top
+				continue
+			end
+			if not _validate_compound(actx, tid) then
+				p.*.fail = 1
+				p.*.work_len = 0
+				return 0, false
+			end
+			memo_state[tid] = 1
+			entries[top].mode = 1
+			entries[top].next = 0
+			continue
+		end
+		local node = nodes[tid]
+		local next_idx = entries[top].next
+		if next_idx < node.args_len then
+			local argp = actx.*.term_args as *const u32
+			local cid = argp[node.args_off + next_idx]
+			entries[top].next = next_idx + 1
+			local cs = memo_state[cid]
+			if cs == 2 then
+				continue
+			end
+			if cs ~= 0 then
+				p.*.fail = 1
+				p.*.work_len = 0
+				return 0, false
+			end
+			if not _work_push(p, cid) then
+				p.*.work_len = 0
+				return 0, false
+			end
+			continue
+		end
+		local vidx, ok = _compute_node(p, actx, tid, a)
+		if (not ok) or (p.*.fail ~= 0) then
+			p.*.fail = 1
+			p.*.work_len = 0
+			return 0, false
+		end
+		if vidx >= p.*.vals_len then
+			p.*.fail = 1
+			p.*.work_len = 0
+			return 0, false
+		end
+		memo_val[tid] = vidx
+		memo_state[tid] = 2
+		p.*.work_len = top
+		continue
+	end
+	if memo_state[root] ~= 2 then
+		p.*.fail = 1
+		return 0, false
+	end
+	return memo_val[root], true
+end
+
+// ============================================================================
+// Public Verifier Entry Point
+// ============================================================================
+
+export function verify_assertions(actx: *const abi.AstContext, mv: *const abi.AufliaModelView, asserts: *const u32, asserts_len: u32, a: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((a as u64) == 0) then
+		return false
+	end
+	if asserts_len == 0 then
+		return true
+	end
+	if (asserts as u64) == 0 then
+		return false
+	end
+	if (actx.*.terms_len == 0) or (actx.*.terms == 0) then
+		return false
+	end
+	local pool: EvalPool
+	if not _pool_init(&pool, actx, mv, a) then
+		_pool_destroy(&pool)
+		return false
+	end
+	defer _pool_destroy(&pool)
+	if pool.fail ~= 0 then
+		return false
+	end
+	if not _ensure_memo(&pool, actx, a) then
+		return false
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	local i: u32 = 0
+	while i < asserts_len do
+		local root = asserts[i]
+		if root >= actx.*.terms_len then
+			return false
+		end
+		local rk, rok = _sort_kind(actx, nodes[root].sort)
+		if (not rok) or (rk ~= abi.SORT_BOOL) then
+			return false
+		end
+		local vidx, ok = _eval_root(&pool, actx, root, a)
+		if (not ok) or (pool.fail ~= 0) then
+			return false
+		end
+		if vidx >= pool.vals_len then
+			return false
+		end
+		local v = (pool.vals as *const abi.AufliaVal)[vidx]
+		if (v.kind ~= abi.AVAL_BOOL) or (v.data ~= 1) then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+end

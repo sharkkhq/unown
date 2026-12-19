@@ -30,6 +30,7 @@ import "build/asm/unown/theory/array.asm" as tarr
 import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
+import "build/asm/unown/theory/auflia.asm" as tauflia
 import "build/asm/unown/opt/omt.asm" as omt
 import "build/asm/unown/opt/chc.asm" as chc
 import "build/asm/unown/quant/quant.asm" as quant
@@ -5619,6 +5620,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 	end
 
 	sess.*.chc_preds_len = 0
+	sess.*.auflia_no_model = 0
 	if sess.*.oom ~= 0 then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
@@ -5720,13 +5722,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		return abi.STATUS_UNKNOWN
 	end
 
-	if (sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0) and (sess.*.non_str_cnt > 0) then
-		sess.*.last_status = abi.STATUS_UNKNOWN
-		local _ = hsh.out_cstr(out, &s_unk[0])
-		return abi.STATUS_UNKNOWN
-	end
-
-	// Check every assumption is Bool-sorted and fits pure Bool, QF_BV, QF_ABV, QF_FP/FPBV/ABVFP, QF_LRA/LIA/NRA/NIA, QF_DT/UFDT, QF_S/SLIA, or QF_UF
+	// Check every assumption is Bool-sorted and fits pure Bool, QF_BV, QF_ABV, QF_FP/FPBV/ABVFP, QF_LRA/LIA/NRA/NIA, QF_DT/UFDT, QF_S/SLIA, QF_UF, or QF_AX/UFLIA/AUFLIA/AUFLIRA
 	local all_bool = (sess.*.non_bool_cnt == 0)
 	local all_uf = (sess.*.non_uf_cnt == 0)
 	local all_bv = (sess.*.non_bv_cnt == 0)
@@ -5835,6 +5831,42 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		end
 	end
 	if (not all_bool) and (not all_bv) and (not all_abv) and (not all_arith) and (not all_fp) and (not all_dt) and (not all_str) and (not all_uf) then
+		// C2 Unified QF_AX / QF_UFLIA / QF_UFLRA / QF_AUFLIA / QF_AUFLIRA path!
+		if (sess.*.objs_len == 0) and (sess.*.softs_len == 0) and (sess.*.named_len == 0) then
+			local a_au = sess.*.alloc as *seg.SegAlloc
+			// Save assumption TermIds so get-proof never sees stale assumptions!
+			sess.*.last_assumps_len = 0
+			if num_assumps > 0 then
+				if _grow_arr(a_au, &sess.*.last_assumps, &sess.*.last_assumps_cap, num_assumps, 4) then
+					local la_au = sess.*.last_assumps as *u32
+					local lai: u32 = 0
+					while lai < num_assumps do
+						la_au[lai] = assumps[lai]
+						lai = lai + 1
+					end
+					sess.*.last_assumps_len = num_assumps
+				end
+			end
+			local ok_a1 = (sess.*.asserts_len == 0) or tauflia.supports_terms(actx, sess.*.asserts as *const u32, sess.*.asserts_len, a_au)
+			local ok_a2 = (num_assumps == 0) or tauflia.supports_terms(actx, assumps, num_assumps, a_au)
+			if ok_a1 and ok_a2 then
+				if sess.*.drat_proof ~= 0 then
+					local dp_au = sess.*.drat_proof as *abi.DratProof
+					dp_au.*.steps_len = 0
+				end
+				local ax_st = tauflia.solve(a_au, actx, sess.*.asserts as *const u32, sess.*.asserts_len, assumps, num_assumps)
+				if ax_st == abi.STATUS_SAT then
+					sess.*.last_status = abi.STATUS_SAT
+					sess.*.auflia_no_model = 1
+					local _ = hsh.out_cstr(out, &s_sat[0])
+					return abi.STATUS_SAT
+				elseif ax_st == abi.STATUS_UNSAT then
+					sess.*.last_status = abi.STATUS_UNSAT
+					local _ = hsh.out_cstr(out, &s_unsat[0])
+					return abi.STATUS_UNSAT
+				end
+			end
+		end
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
@@ -7136,7 +7168,7 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 		emit_error(sess, &em0[0])
 		return false
 	end
-	if sess.*.last_status ~= abi.STATUS_SAT then
+	if (sess.*.last_status ~= abi.STATUS_SAT) or (sess.*.auflia_no_model ~= 0) then
 		local em = "model is not available"
 		emit_error(sess, &em[0])
 		return false
@@ -7837,7 +7869,7 @@ end
 // Evaluates any QF_BOOL / QF_UF / arbitrary-width QF_BV term under the current verified model
 // and formats its SMT-LIB 2.6 literal directly into `out`.
 export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *abi.OutBuf): bool
-	if (sess.*.produce_models == 0) or (sess.*.last_status ~= abi.STATUS_SAT) then
+	if (sess.*.produce_models == 0) or (sess.*.last_status ~= abi.STATUS_SAT) or (sess.*.auflia_no_model ~= 0) then
 		return false
 	end
 	local actx = sess.*.ast as *const abi.AstContext

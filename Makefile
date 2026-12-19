@@ -40,6 +40,7 @@ HYDRO_SRCS := \
 	unown/proof/fp_eval.hydro \
 	unown/proof/dt_eval.hydro \
 	unown/proof/str_eval.hydro \
+	unown/proof/auflia_eval.hydro \
 	unown/proof/model_check.hydro \
 	unown/sat/cdcl.hydro \
 	unown/sat/inproc.hydro \
@@ -54,6 +55,7 @@ HYDRO_SRCS := \
 	unown/theory/simplex.hydro \
 	unown/theory/nla/poly.hydro \
 	unown/theory/str.hydro \
+	unown/theory/auflia.hydro \
 	unown/opt/omt.hydro \
 	unown/opt/chc.hydro \
 	unown/quant/quant.hydro \
@@ -206,6 +208,27 @@ $(BUILD_DIR)/asm/unown/quant/quant.asm: unown/quant/quant.hydro \
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
+$(BUILD_DIR)/asm/unown/proof/auflia_eval.asm: unown/proof/auflia_eval.hydro \
+		$(BUILD_DIR)/asm/unown/core/bignum.asm \
+		$(BUILD_DIR)/asm/unown/core/ast.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
+$(BUILD_DIR)/asm/unown/theory/auflia.asm: unown/theory/auflia.hydro \
+		$(BUILD_DIR)/asm/unown/core/hash.asm \
+		$(BUILD_DIR)/asm/unown/core/bignum.asm \
+		$(BUILD_DIR)/asm/unown/core/ast.asm \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/theory/euf.asm \
+		$(BUILD_DIR)/asm/unown/theory/bus.asm \
+		$(BUILD_DIR)/asm/unown/theory/simplex.asm \
+		$(BUILD_DIR)/asm/unown/proof/model_check.asm \
+		$(BUILD_DIR)/asm/unown/proof/auflia_eval.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
 $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/core/bignum.asm \
@@ -224,6 +247,7 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/theory/simplex.asm \
 		$(BUILD_DIR)/asm/unown/theory/nla/poly.asm \
 		$(BUILD_DIR)/asm/unown/theory/str.asm \
+		$(BUILD_DIR)/asm/unown/theory/auflia.asm \
 		$(BUILD_DIR)/asm/unown/opt/omt.asm \
 		$(BUILD_DIR)/asm/unown/opt/chc.asm \
 		$(BUILD_DIR)/asm/unown/quant/quant.asm \
@@ -307,6 +331,7 @@ test: build check
 	bash tests/test_m9b.sh
 	bash tests/test_m9c.sh
 	bash tests/test_m10.sh
+	bash tests/test_c2.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown

@@ -607,8 +607,10 @@ struct SmtSession, layout=c
 	chc_preds:           u64
 	chc_preds_len:       u32
 	chc_preds_cap:       u32
+	auflia_no_model:     u32
+	_pad_au:             u32
 end
-assert SmtSession.SIZE == 376
+assert SmtSession.SIZE == 384
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
@@ -1691,3 +1693,68 @@ struct ChcModelEntry, layout=c
 	_pad:     u32
 end
 assert ChcModelEntry.SIZE == 16
+
+// ============================================================================
+// C2: Unified QF_AX / QF_UFLIA / QF_AUFLIA / QF_AUFLIRA Model View
+// ============================================================================
+
+AVAL_BOOL     = 0 // advise:ignore enum-opportunity
+AVAL_RAT      = 1
+AVAL_UNINTERP = 2
+AVAL_ARR      = 3
+
+struct AufliaVal, layout=c
+	kind:    u32 // AVAL_*
+	sort_id: u32
+	data:    u64 // 0/1 (Bool), idx into rats[] (Rat), elem ID (Uninterp), idx into arrs[] (Arr)
+end
+assert AufliaVal.SIZE == 16
+
+struct AufliaArrPair, layout=c
+	key_val:  u32 // idx into vals[]
+	elem_val: u32 // idx into vals[]
+end
+assert AufliaArrPair.SIZE == 8
+
+struct AufliaArrEntry, layout=c
+	default_val: u32 // idx into vals[]
+	pairs_off:   u32
+	pairs_len:   u32
+	key_sort:    u32
+	val_sort:    u32
+	_pad:        u32
+end
+assert AufliaArrEntry.SIZE == 24
+
+struct AufliaUfEntry, layout=c
+	sym:      u32
+	args_off: u32
+	args_len: u32
+	ret_val:  u32 // idx into vals[]
+end
+assert AufliaUfEntry.SIZE == 16
+
+struct AufliaConstEntry, layout=c
+	tid:     u32
+	val_idx: u32
+end
+assert AufliaConstEntry.SIZE == 8
+
+struct AufliaModelView, layout=c
+	vals:          u64 // *const AufliaVal
+	vals_len:      u32
+	rats_len:      u32
+	rats:          u64 // *const BigRat
+	arrs:          u64 // *const AufliaArrEntry
+	arrs_len:      u32
+	arr_pairs_len: u32
+	arr_pairs:     u64 // *const AufliaArrPair
+	uf_entries:    u64 // *const AufliaUfEntry
+	uf_len:        u32
+	uf_args_len:   u32
+	uf_args:       u64 // *const u32 (indices into vals[])
+	consts:        u64 // *const AufliaConstEntry
+	consts_len:    u32
+	_pad:          u32
+end
+assert AufliaModelView.SIZE == 88

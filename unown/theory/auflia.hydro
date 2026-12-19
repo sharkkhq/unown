@@ -1,0 +1,2327 @@
+// unown/theory/auflia.hydro — Layer 1: Unified QF_AX / QF_UFLIA / QF_UFLRA / QF_AUFLIA / QF_AUFLIRA Engine
+// Architecture:
+//   - Self-contained scope-exact local SAT + Dual Simplex (Int/Real) + EUF (Array/Uninterp) + DTC
+//   - Exact AST purification (replaces Int/Real-sorted UF & select apps with fresh Arith proxy constants;
+//     lifts Array/Uninterp-sorted ITEs and tracks UF, select, store, const-array tables)
+//   - Lazy on-demand lemma refinement (all lemmas are 100% sound first-order tautologies):
+//       * UF functional congruence: (and (= a_j b_j)...) => (= r1 r2)
+//       * Array Read-Over-Write 1 (ROW-1): (and (= b (store a i v)) (= i j)) => (= (select b j) v)
+//       * Array Read-Over-Write 2 (ROW-2): (and (= b (store a i v)) (not (= i j))) => (= (select b j) (select a j))
+//       * Array Const: (= b ((as const S) v)) => (= (select b j) v)
+//       * Array Read Congruence: (and (= a b) (= i j)) => (= (select a i) (select b j))
+//       * Array Extensionality (EXT): (not (= a b)) => (not (= (select a k_{a,b}) (select b k_{a,b})))
+//   - Concrete finite-exception functional model builder + mandatory independent `auflia_eval.verify_assertions` gate!
+// Zero OS syscalls, zero global mutable state, zero leaks.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/bignum.asm" as bn
+import "build/asm/unown/core/ast.asm" as ast
+import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/theory/euf.asm" as euf
+import "build/asm/unown/theory/bus.asm" as tbus
+import "build/asm/unown/theory/simplex.asm" as tarith
+import "build/asm/unown/proof/model_check.asm" as mchk
+import "build/asm/unown/proof/auflia_eval.asm" as aeval
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const SAT_TRUE_LIT: u32 = 0
+const SAT_FALSE_LIT: u32 = 1
+
+// Registered UF application `(sym, args[off..off+len-1]) -> term_id (proxy if Int/Real)`
+struct UfAppRec
+	orig_tid:  u32
+	proxy_tid: u32
+	sym:       u32
+	sort_id:   u32
+	args_off:  u32
+	args_len:  u32
+end
+
+// Registered Array `select(arr, idx) -> res`
+struct SelRec
+	orig_tid:  u32
+	proxy_tid: u32
+	arr_tid:   u32
+	idx_tid:   u32
+	sort_id:   u32
+	_pad:      u32
+end
+
+// Registered Array `store(arr, idx, val) -> res`
+struct StoreRec
+	orig_tid: u32
+	arr_tid:  u32
+	idx_tid:  u32
+	val_tid:  u32
+	sort_id:  u32
+	_pad:     u32
+end
+
+// Registered Const-Array `((as const S) val) -> res`
+struct ConstArrRec
+	orig_tid: u32
+	val_tid:  u32
+	sort_id:  u32
+	_pad:     u32
+end
+
+// Pairwise equality dedup record
+struct LemmaKey
+	kind: u32
+	a:    u32
+	b:    u32
+	c:    u32
+end
+
+// Local self-contained solver state (zero globals, destroyed cleanly on exit)
+struct LocalSolver
+	alloc:        u64
+	ast:          u64
+	sat:          abi.SatSolver
+	bus:          abi.TheoryBus
+	arith:        abi.ArithState
+	seq:          u32
+	oom:          u32
+	ttl:          u64 // *u32 term_to_lit
+	ttl_cap:      u32
+	_pad0:        u32
+	// Purification map: orig_tid -> purified_tid (Int/Real UF/select replaced by fresh proxy const!)
+	pmap:         u64 // *u32
+	pmap_cap:     u32
+	_pad1:        u32
+	// Theory tables
+	ufs:          u64 // *UfAppRec
+	ufs_len:      u32
+	ufs_cap:      u32
+	uf_args:      u64 // *u32
+	uf_args_len:  u32
+	uf_args_cap:  u32
+	sels:         u64 // *SelRec
+	sels_len:     u32
+	sels_cap:     u32
+	stores:       u64 // *StoreRec
+	stores_len:   u32
+	stores_cap:   u32
+	carrs:        u64 // *ConstArrRec
+	carrs_len:    u32
+	carrs_cap:    u32
+	arr_terms:    u64 // *u32 all distinct array-sorted purified TermIds
+	arr_t_len:    u32
+	arr_t_cap:    u32
+	lemmas_seen:  u64 // *LemmaKey
+	lemmas_len:   u32
+	lemmas_cap:   u32
+	lem_ht:       u64 // *u32 (idx + 1)
+	lem_ht_cap:   u32
+	_pad2:        u32
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return false
+	end
+	ptr_p.* = np as u64
+	cap_p.* = ncap
+	return true
+end
+
+function _ensure_ttl(ls: *LocalSolver, need: u32): bool
+	if need <= ls.*.ttl_cap then
+		return true
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	local old_c = ls.*.ttl_cap
+	if not _grow(a, &ls.*.ttl, &ls.*.ttl_cap, need, 4) then
+		ls.*.oom = 1
+		return false
+	end
+	local t = ls.*.ttl as *u32
+	local i = old_c
+	while i < ls.*.ttl_cap do
+		t[i] = abi.LIT_NONE
+		i = i + 1
+	end
+	return true
+end
+
+function _ensure_pmap(ls: *LocalSolver, need: u32): bool
+	if need <= ls.*.pmap_cap then
+		return true
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	local old_c = ls.*.pmap_cap
+	if not _grow(a, &ls.*.pmap, &ls.*.pmap_cap, need, 4) then
+		ls.*.oom = 1
+		return false
+	end
+	local m = ls.*.pmap as *u32
+	local i = old_c
+	while i < ls.*.pmap_cap do
+		m[i] = abi.ID_NONE
+		i = i + 1
+	end
+	return true
+end
+
+function _mk_fresh(ls: *LocalSolver, sid: u32): u32
+	local actx = ls.*.ast as *abi.AstContext
+	local buf: [48]u8
+	buf[0] = 33 // '!'
+	buf[1] = 97 // 'a'
+	buf[2] = 120 // 'x'
+	buf[3] = 33 // '!'
+	while true do
+		local seq = ls.*.seq
+		ls.*.seq = seq + 1
+		local tmp: [16]u8
+		local tn: usize = 0
+		local v = seq
+		if v == 0 then
+			tmp[0] = 48
+			tn = 1
+		else
+			while v > 0 do
+				tmp[tn] = (48 + (v % 10)) as u8
+				v = v / 10
+				tn = tn + 1
+			end
+		end
+		local n: usize = 4
+		while tn > 0 do
+			tn = tn - 1
+			buf[n] = tmp[tn]
+			n = n + 1
+		end
+		local prev = actx.*.syms_len
+		local sym = ast.intern_sym(actx, &buf[0], n)
+		if sym == abi.ID_NONE then
+			ls.*.oom = 1
+			return abi.ID_NONE
+		end
+		if sym >= prev then
+			local cid = ast.mk_term(actx, abi.EXPR_CONST, sid, sym, 0 as *const u32, 0)
+			if cid == abi.ID_NONE then
+				ls.*.oom = 1
+			end
+			return cid
+		end
+	end
+	return abi.ID_NONE
+end
+
+// Check if sort `sid` is supported by QF_AUFLIA / QF_AX (Bool, Int, Real, Uninterp, or Array over supported sorts!)
+function _sort_supported(actx: *const abi.AstContext, sid: u32, a: *seg.SegAlloc): bool
+	local stk_cap: u32 = 16
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = sid
+	local sp: u32 = 1
+	local sorts = actx.*.sorts as *const abi.SortNode
+	while sp > 0 do
+		sp = sp - 1
+		local cur = stk[sp]
+		if cur >= actx.*.sorts_len then
+			return false
+		end
+		local sk = sorts[cur].kind
+		if (sk == abi.SORT_BOOL) or (sk == abi.SORT_INT) or (sk == abi.SORT_REAL) or (sk == abi.SORT_UNINTERP) then
+			continue
+		elseif sk == abi.SORT_ARRAY then
+			local ks, vs = ast.sort_array_parts(actx, cur)
+			if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+				return false
+			end
+			if (sp + 2) > stk_cap then
+				local ncap = stk_cap * 2
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+				if (np as u64) == 0 then
+					return false
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			stk[sp] = ks
+			stk[sp + 1] = vs
+			sp = sp + 2
+		else
+			return false
+		end
+	end
+	return true
+end
+
+// Public quick fragment check: returns true iff every assertion & assumption fits QF_AX / QF_UFLIA / QF_AUFLIA / QF_AUFLIRA!
+export function supports_terms(actx: *const abi.AstContext, terms_in: *const u32, len: u32, a: *seg.SegAlloc): bool
+	local n = actx.*.terms_len
+	if (n == 0) or (len == 0) then
+		return false
+	end
+	local vis_ptr = seg.seg_alloc(a, n as usize)
+	if (vis_ptr as u64) == 0 then
+		return false
+	end
+	_zero(vis_ptr, n as usize)
+	defer seg.seg_free(a, vis_ptr)
+	local vis = vis_ptr as *u8
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	local sp: u32 = 0
+	local i: u32 = 0
+	while i < len do
+		local t = terms_in[i]
+		if (t >= n) or ast.term_has_quant(actx, t) then
+			return false
+		end
+		if vis[t] == 0 then
+			if (sp + 1) > stk_cap then
+				local ncap = stk_cap * 2
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+				if (np as u64) == 0 then
+					return false
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			vis[t] = 1
+			stk[sp] = t
+			sp = sp + 1
+		end
+		i = i + 1
+	end
+
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	while sp > 0 do
+		sp = sp - 1
+		local tid = stk[sp]
+		local nd = terms[tid]
+		if not _sort_supported(actx, nd.sort, a) then
+			return false
+		end
+		local k = nd.kind
+		if (k == abi.EXPR_FORALL) or (k == abi.EXPR_EXISTS) or (k == abi.EXPR_BVAR) or (k == abi.EXPR_BV_LIT) or (k == abi.EXPR_STRING_LIT) then
+			return false
+		end
+		if k == abi.EXPR_APPLY then
+			local ax = nd.aux
+			local ok_op = (ax == 0) or (ax == abi.ARR_OP_SELECT) or (ax == abi.ARR_OP_STORE) or (ax == abi.ARR_OP_CONST) or ((ax >= abi.ARITH_OP_MIN) and (ax <= abi.ARITH_OP_MAX))
+			if not ok_op then
+				return false
+			end
+		end
+		local j: u32 = 0
+		while j < nd.args_len do
+			local cid = targs[nd.args_off + j]
+			if cid >= n then
+				return false
+			end
+			if vis[cid] == 0 then
+				if (sp + 1) > stk_cap then
+					local ncap = stk_cap * 2
+					local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+					if (np as u64) == 0 then
+						return false
+					end
+					stk_ptr = np
+					stk_cap = ncap
+					stk = stk_ptr as *u32
+				end
+				vis[cid] = 1
+				stk[sp] = cid
+				sp = sp + 1
+			end
+			j = j + 1
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Lemma Deduplication Hash Set
+// ============================================================================
+
+function _lkey_hash(k: *const LemmaKey): u64
+	local h = hsh.mix_u64(((k.*.kind as u64) << 32) | (k.*.a as u64))
+	return hsh.combine(h, hsh.mix_u64(((k.*.b as u64) << 32) | (k.*.c as u64)))
+end
+
+function _lem_rehash(ls: *LocalSolver, ncap: u32): bool
+	local a = ls.*.alloc as *seg.SegAlloc
+	local np = seg.seg_alloc(a, (ncap as usize) * 4)
+	if (np as u64) == 0 then
+		ls.*.oom = 1
+		return false
+	end
+	_zero(np, (ncap as usize) * 4)
+	seg.seg_free(a, ls.*.lem_ht as *u8)
+	ls.*.lem_ht = np as u64
+	ls.*.lem_ht_cap = ncap
+	local ht = np as *u32
+	local mask = (ncap - 1) as u64
+	local lks = ls.*.lemmas_seen as *const LemmaKey
+	local i: u32 = 0
+	while i < ls.*.lemmas_len do
+		local b = (_lkey_hash(&lks[i]) & mask) as u32
+		while ht[b] ~= 0 do
+			b = (b + 1) & (ncap - 1)
+		end
+		ht[b] = i + 1
+		i = i + 1
+	end
+	return true
+end
+
+// Returns true iff `(kind, a, b, c)` is NEW and recorded!
+function _lem_mark_new(ls: *LocalSolver, kind: u32, ka: u32, kb: u32, kc: u32): bool
+	local key: LemmaKey
+	key.kind = kind
+	key.a = ka
+	key.b = kb
+	key.c = kc
+	if ls.*.lem_ht_cap == 0 then
+		if not _lem_rehash(ls, 256) then
+			return false
+		end
+	elseif ((ls.*.lemmas_len + 1) * 2) > ls.*.lem_ht_cap then
+		if not _lem_rehash(ls, ls.*.lem_ht_cap * 2) then
+			return false
+		end
+	end
+	local ht = ls.*.lem_ht as *u32
+	local mask = (ls.*.lem_ht_cap - 1) as u64
+	local lks = ls.*.lemmas_seen as *const LemmaKey
+	local b = (_lkey_hash(&key) & mask) as u32
+	while ht[b] ~= 0 do
+		local idx = ht[b] - 1
+		local e = lks[idx]
+		if (e.kind == kind) and (e.a == ka) and (e.b == kb) and (e.c == kc) then
+			return false
+		end
+		b = (b + 1) & (ls.*.lem_ht_cap - 1)
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _grow(a, &ls.*.lemmas_seen, &ls.*.lemmas_cap, ls.*.lemmas_len + 1, sizeof(LemmaKey)) then
+		ls.*.oom = 1
+		return false
+	end
+	local nidx = ls.*.lemmas_len
+	local dst = ls.*.lemmas_seen as *LemmaKey
+	dst[nidx] = key
+	ls.*.lemmas_len = nidx + 1
+	ht[b] = nidx + 1
+	return true
+end
+
+// ============================================================================
+// Theory Table Registration & Purification
+// ============================================================================
+
+function _reg_arr_term(ls: *LocalSolver, tid: u32): bool
+	local arr = ls.*.arr_terms as *const u32
+	local i: u32 = 0
+	while i < ls.*.arr_t_len do
+		if arr[i] == tid then
+			return true
+		end
+		i = i + 1
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _grow(a, &ls.*.arr_terms, &ls.*.arr_t_cap, ls.*.arr_t_len + 1, 4) then
+		ls.*.oom = 1
+		return false
+	end
+	local dst = ls.*.arr_terms as *u32
+	dst[ls.*.arr_t_len] = tid
+	ls.*.arr_t_len = ls.*.arr_t_len + 1
+	return true
+end
+
+function _is_arith_sort(actx: *const abi.AstContext, sid: u32): bool
+	if sid >= actx.*.sorts_len then
+		return false
+	end
+	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
+	return (sk == abi.SORT_INT) or (sk == abi.SORT_REAL)
+end
+
+function _is_arr_sort(actx: *const abi.AstContext, sid: u32): bool
+	if sid >= actx.*.sorts_len then
+		return false
+	end
+	return (actx.*.sorts as *const abi.SortNode)[sid].kind == abi.SORT_ARRAY
+end
+
+// Register a purified `select(arr_p, idx_p)` (deduplicated!), returning its purified proxy TermId!
+function _reg_select(ls: *LocalSolver, orig_tid: u32, arr_p: u32, idx_p: u32, ret_sort: u32): u32
+	local sels = ls.*.sels as *const SelRec
+	local i: u32 = 0
+	while i < ls.*.sels_len do
+		if (sels[i].arr_tid == arr_p) and (sels[i].idx_tid == idx_p) then
+			return sels[i].proxy_tid
+		end
+		i = i + 1
+	end
+	local proxy = _mk_fresh(ls, ret_sort)
+	if proxy == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _grow(a, &ls.*.sels, &ls.*.sels_cap, ls.*.sels_len + 1, sizeof(SelRec)) then
+		ls.*.oom = 1
+		return abi.ID_NONE
+	end
+	local idx = ls.*.sels_len
+	local sw = ls.*.sels as *SelRec
+	sw[idx].orig_tid = orig_tid
+	sw[idx].proxy_tid = proxy
+	sw[idx].arr_tid = arr_p
+	sw[idx].idx_tid = idx_p
+	sw[idx].sort_id = ret_sort
+	sw[idx]._pad = 0
+	ls.*.sels_len = idx + 1
+	if _is_arr_sort(ls.*.ast as *const abi.AstContext, ret_sort) then
+		if not _reg_arr_term(ls, proxy) then
+			return abi.ID_NONE
+		end
+	end
+	return proxy
+end
+
+// Register a purified `store(arr_p, idx_p, val_p)` (deduplicated!), returning its fresh Array proxy TermId!
+function _reg_store(ls: *LocalSolver, arr_p: u32, idx_p: u32, val_p: u32, arr_sort: u32): u32
+	local sts = ls.*.stores as *const StoreRec
+	local i: u32 = 0
+	while i < ls.*.stores_len do
+		if (sts[i].arr_tid == arr_p) and (sts[i].idx_tid == idx_p) and (sts[i].val_tid == val_p) then
+			return sts[i].orig_tid
+		end
+		i = i + 1
+	end
+	local proxy = _mk_fresh(ls, arr_sort)
+	if proxy == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _grow(a, &ls.*.stores, &ls.*.stores_cap, ls.*.stores_len + 1, sizeof(StoreRec)) then
+		ls.*.oom = 1
+		return abi.ID_NONE
+	end
+	local idx = ls.*.stores_len
+	local sw = ls.*.stores as *StoreRec
+	sw[idx].orig_tid = proxy
+	sw[idx].arr_tid = arr_p
+	sw[idx].idx_tid = idx_p
+	sw[idx].val_tid = val_p
+	sw[idx].sort_id = arr_sort
+	sw[idx]._pad = 0
+	ls.*.stores_len = idx + 1
+	if not _reg_arr_term(ls, proxy) then
+		return abi.ID_NONE
+	end
+	return proxy
+end
+
+// Register a purified `((as const S) val_p)` (deduplicated!), returning its fresh Array proxy TermId!
+function _reg_const_arr(ls: *LocalSolver, val_p: u32, arr_sort: u32): u32
+	local cs = ls.*.carrs as *const ConstArrRec
+	local i: u32 = 0
+	while i < ls.*.carrs_len do
+		if (cs[i].sort_id == arr_sort) and (cs[i].val_tid == val_p) then
+			return cs[i].orig_tid
+		end
+		i = i + 1
+	end
+	local proxy = _mk_fresh(ls, arr_sort)
+	if proxy == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _grow(a, &ls.*.carrs, &ls.*.carrs_cap, ls.*.carrs_len + 1, sizeof(ConstArrRec)) then
+		ls.*.oom = 1
+		return abi.ID_NONE
+	end
+	local idx = ls.*.carrs_len
+	local cw = ls.*.carrs as *ConstArrRec
+	cw[idx].orig_tid = proxy
+	cw[idx].val_tid = val_p
+	cw[idx].sort_id = arr_sort
+	cw[idx]._pad = 0
+	ls.*.carrs_len = idx + 1
+	if not _reg_arr_term(ls, proxy) then
+		return abi.ID_NONE
+	end
+	return proxy
+end
+
+// Register a purified UF application `(sym, args_p[0..len-1])` (deduplicated!), returning its fresh proxy TermId!
+function _reg_uf(ls: *LocalSolver, orig_tid: u32, sym: u32, args_p: *const u32, args_len: u32, ret_sort: u32): u32
+	local ufs = ls.*.ufs as *const UfAppRec
+	local uargs = ls.*.uf_args as *const u32
+	local i: u32 = 0
+	while i < ls.*.ufs_len do
+		if (ufs[i].sym == sym) and (ufs[i].args_len == args_len) then
+			local eq = true
+			local j: u32 = 0
+			while j < args_len do
+				if uargs[ufs[i].args_off + j] ~= args_p[j] then
+					eq = false
+					break
+				end
+				j = j + 1
+			end
+			if eq then
+				return ufs[i].proxy_tid
+			end
+		end
+		i = i + 1
+	end
+	local proxy = _mk_fresh(ls, ret_sort)
+	if proxy == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local a = ls.*.alloc as *seg.SegAlloc
+	local aoff = ls.*.uf_args_len
+	if args_len > 0 then
+		if not _grow(a, &ls.*.uf_args, &ls.*.uf_args_cap, aoff + args_len, 4) then
+			ls.*.oom = 1
+			return abi.ID_NONE
+		end
+		local dst_a = ls.*.uf_args as *u32
+		local j: u32 = 0
+		while j < args_len do
+			dst_a[aoff + j] = args_p[j]
+			j = j + 1
+		end
+		ls.*.uf_args_len = aoff + args_len
+	end
+	if not _grow(a, &ls.*.ufs, &ls.*.ufs_cap, ls.*.ufs_len + 1, sizeof(UfAppRec)) then
+		ls.*.oom = 1
+		return abi.ID_NONE
+	end
+	local idx = ls.*.ufs_len
+	local uw = ls.*.ufs as *UfAppRec
+	uw[idx].orig_tid = orig_tid
+	uw[idx].proxy_tid = proxy
+	uw[idx].sym = sym
+	uw[idx].sort_id = ret_sort
+	uw[idx].args_off = aoff
+	uw[idx].args_len = args_len
+	ls.*.ufs_len = idx + 1
+	if _is_arr_sort(ls.*.ast as *const abi.AstContext, ret_sort) then
+		if not _reg_arr_term(ls, proxy) then
+			return abi.ID_NONE
+		end
+	end
+	return proxy
+end
+
+// Strictly iterative bottom-up purification of `root`:
+//   - Replaces every UF EXPR_APPLY(aux=0), ARR_OP_SELECT, ARR_OP_STORE, ARR_OP_CONST,
+//     and non-Arith/non-Bool ITE with a fresh constant proxy of the same sort!
+//   - Preserves ALL Bool connectives and ALL Arith operations (over purified Int/Real proxies)!
+//   - Collects ITE-lifting clauses `(c => (= p t))` & `((not c) => (= p e))` into `extra_cl_p`!
+function _purify_term(ls: *LocalSolver, root: u32, extra_p: *u64, extra_len: *u32, extra_cap: *u32): u32
+	local actx = ls.*.ast as *abi.AstContext
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _ensure_pmap(ls, actx.*.terms_len) then
+		return abi.ID_NONE
+	end
+	if (ls.*.pmap as *const u32)[root] ~= abi.ID_NONE then
+		return (ls.*.pmap as *const u32)[root]
+	end
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		ls.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = root
+	stk[1] = 0
+	local sp: u32 = 1
+
+	local tmp_p: u64 = 0
+	local tmp_c: u32 = 0
+	defer seg.seg_free(a, tmp_p as *u8)
+
+	while sp > 0 do
+		stk = stk_ptr as *u32
+		local top = sp - 1
+		local tid = stk[top * 2]
+		local mode = stk[top * 2 + 1]
+		if not _ensure_pmap(ls, actx.*.terms_len) then
+			return abi.ID_NONE
+		end
+		if (ls.*.pmap as *const u32)[tid] ~= abi.ID_NONE then
+			sp = top
+			continue
+		end
+		local nd = (actx.*.terms as *const abi.TermNode)[tid]
+		if (nd.args_len == 0) then
+			if (nd.kind == abi.EXPR_CONST) and _is_arr_sort(actx, nd.sort) then
+				if not _reg_arr_term(ls, tid) then
+					return abi.ID_NONE
+				end
+			end
+			local pm = ls.*.pmap as *u32
+			pm[tid] = tid
+			sp = top
+			continue
+		end
+		if mode == 0 then
+			stk[top * 2 + 1] = 1
+			if (sp + nd.args_len) > stk_cap then
+				local ncap = stk_cap * 2
+				while ncap < (sp + nd.args_len) do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					ls.*.oom = 1
+					return abi.ID_NONE
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			local j: u32 = 0
+			while j < nd.args_len do
+				local cid = (actx.*.term_args as *const u32)[nd.args_off + j]
+				if (cid >= ls.*.pmap_cap) or ((ls.*.pmap as *const u32)[cid] == abi.ID_NONE) then
+					stk[sp * 2] = cid
+					stk[sp * 2 + 1] = 0
+					sp = sp + 1
+				end
+				j = j + 1
+			end
+			continue
+		end
+
+		// Post-order: gather purified children!
+		if not _grow(a, &tmp_p, &tmp_c, nd.args_len, 4) then
+			ls.*.oom = 1
+			return abi.ID_NONE
+		end
+		local ca = tmp_p as *u32
+		local j: u32 = 0
+		while j < nd.args_len do
+			local cid = (actx.*.term_args as *const u32)[nd.args_off + j]
+			ca[j] = (ls.*.pmap as *const u32)[cid]
+			j = j + 1
+		end
+
+		local res: u32 = abi.ID_NONE
+		if nd.kind == abi.EXPR_APPLY then
+			if nd.aux == 0 then
+				res = _reg_uf(ls, tid, nd.sym, ca as *const u32, nd.args_len, nd.sort)
+			elseif nd.aux == abi.ARR_OP_SELECT then
+				res = _reg_select(ls, tid, ca[0], ca[1], nd.sort)
+			elseif nd.aux == abi.ARR_OP_STORE then
+				res = _reg_store(ls, ca[0], ca[1], ca[2], nd.sort)
+			elseif nd.aux == abi.ARR_OP_CONST then
+				res = _reg_const_arr(ls, ca[0], nd.sort)
+			elseif (nd.aux >= abi.ARITH_OP_MIN) and (nd.aux <= abi.ARITH_OP_MAX) then
+				res = ast.mk_arith_apply(actx, nd.aux, nd.sort, ca as *const u32, nd.args_len, nd.aux2)
+			else
+				return abi.ID_NONE
+			end
+		elseif nd.kind == abi.EXPR_NOT then
+			res = ast.mk_not(actx, ca[0])
+		elseif nd.kind == abi.EXPR_AND then
+			res = ast.mk_and(actx, ca as *const u32, nd.args_len)
+		elseif nd.kind == abi.EXPR_OR then
+			res = ast.mk_or(actx, ca as *const u32, nd.args_len)
+		elseif nd.kind == abi.EXPR_XOR then
+			if nd.args_len == 2 then
+				res = ast.mk_xor(actx, ca[0], ca[1])
+			else
+				res = ast.mk_term(actx, abi.EXPR_XOR, actx.*.bool_sort, abi.ID_NONE, ca as *const u32, nd.args_len)
+			end
+		elseif nd.kind == abi.EXPR_IMPLIES then
+			if nd.args_len == 2 then
+				res = ast.mk_implies(actx, ca[0], ca[1])
+			else
+				res = ast.mk_term(actx, abi.EXPR_IMPLIES, actx.*.bool_sort, abi.ID_NONE, ca as *const u32, nd.args_len)
+			end
+		elseif nd.kind == abi.EXPR_EQ then
+			if nd.args_len == 2 then
+				res = ast.mk_eq(actx, ca[0], ca[1])
+			else
+				res = ast.mk_term(actx, abi.EXPR_EQ, actx.*.bool_sort, abi.ID_NONE, ca as *const u32, nd.args_len)
+			end
+		elseif nd.kind == abi.EXPR_DISTINCT then
+			res = ast.mk_distinct(actx, ca as *const u32, nd.args_len)
+		elseif nd.kind == abi.EXPR_ITE then
+			if (nd.sort == actx.*.bool_sort) or _is_arith_sort(actx, nd.sort) then
+				res = ast.mk_ite(actx, ca[0], ca[1], ca[2])
+			else
+				// Lift Array/Uninterp-sorted ITE to fresh proxy `p` + `(c => p = t)` and `(~c => p = e)`!
+				res = _mk_fresh(ls, nd.sort)
+				if res ~= abi.ID_NONE then
+					if _is_arr_sort(actx, nd.sort) then
+						if not _reg_arr_term(ls, res) then
+							return abi.ID_NONE
+						end
+					end
+					local eq_t = ast.mk_eq(actx, res, ca[1])
+					local eq_e = ast.mk_eq(actx, res, ca[2])
+					local nc = ast.mk_not(actx, ca[0])
+					local c1 = ast.mk_implies(actx, ca[0], eq_t)
+					local c2 = ast.mk_implies(actx, nc, eq_e)
+					if (eq_t == abi.ID_NONE) or (eq_e == abi.ID_NONE) or (nc == abi.ID_NONE) or (c1 == abi.ID_NONE) or (c2 == abi.ID_NONE) or (not _grow(a, extra_p, extra_cap, extra_len.* + 2, 4)) then
+						ls.*.oom = 1
+						return abi.ID_NONE
+					end
+					local ew = extra_p.* as *u32
+					ew[extra_len.*] = c1
+					ew[extra_len.* + 1] = c2
+					extra_len.* = extra_len.* + 2
+				end
+			end
+		else
+			return abi.ID_NONE
+		end
+		if res == abi.ID_NONE then
+			ls.*.oom = 1
+			return abi.ID_NONE
+		end
+		if not _ensure_pmap(ls, actx.*.terms_len) then
+			return abi.ID_NONE
+		end
+		local pm = ls.*.pmap as *u32
+		pm[tid] = res
+		sp = top
+	end
+	return (ls.*.pmap as *const u32)[root]
+end
+
+// ============================================================================
+// Local Tseitin + Arith + EUF Atom Encoder (all purified terms!)
+// ============================================================================
+
+function _sat_cl2(ls: *LocalSolver, a: u32, b: u32): bool
+	local c: [2]u32
+	c[0] = a
+	c[1] = b
+	return sat.add_clause(&ls.*.sat, &c[0], 2)
+end
+
+function _sat_cl3(ls: *LocalSolver, a: u32, b: u32, c0: u32): bool
+	local c: [3]u32
+	c[0] = a
+	c[1] = b
+	c[2] = c0
+	return sat.add_clause(&ls.*.sat, &c[0], 3)
+end
+
+function _new_sat_lit(ls: *LocalSolver): u32
+	local v = sat.new_var(&ls.*.sat)
+	if v == abi.ID_NONE then
+		ls.*.oom = 1
+		return abi.LIT_NONE
+	end
+	return v << 1
+end
+
+// Pre-encode every Bool condition of any Int/Real EXPR_ITE reachable from `root` before calling tarith.encode_pred/encode_eq_pair!
+function _pre_encode_arith_ite_conds(ls: *LocalSolver, root: u32): bool
+	local actx = ls.*.ast as *const abi.AstContext
+	local a = ls.*.alloc as *seg.SegAlloc
+	local n = actx.*.terms_len
+	if root >= n then
+		return false
+	end
+	local stk_cap: u32 = 32
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		ls.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = root
+	local sp: u32 = 1
+	while sp > 0 do
+		sp = sp - 1
+		local tid = stk[sp]
+		local nd = (actx.*.terms as *const abi.TermNode)[tid]
+		if (nd.kind == abi.EXPR_ITE) and (nd.args_len == 3) then
+			local cond = (actx.*.term_args as *const u32)[nd.args_off]
+			if _encode_bool(ls, cond) == abi.LIT_NONE then
+				return false
+			end
+			// Also walk then & else branches!
+			if (sp + 2) > stk_cap then
+				local ncap = stk_cap * 2
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+				if (np as u64) == 0 then
+					ls.*.oom = 1
+					return false
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			stk[sp] = (actx.*.term_args as *const u32)[nd.args_off + 1]
+			stk[sp + 1] = (actx.*.term_args as *const u32)[nd.args_off + 2]
+			sp = sp + 2
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux >= abi.ARITH_OP_MIN) and (nd.aux <= abi.ARITH_OP_MAX) then
+			if (sp + nd.args_len) > stk_cap then
+				local ncap = stk_cap * 2
+				while ncap < (sp + nd.args_len) do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+				if (np as u64) == 0 then
+					ls.*.oom = 1
+					return false
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			local j: u32 = 0
+			while j < nd.args_len do
+				stk[sp] = (actx.*.term_args as *const u32)[nd.args_off + j]
+				sp = sp + 1
+				j = j + 1
+			end
+		end
+	end
+	return true
+end
+
+// Encode a purified Bool term `root` into local `ls.sat`, registering Arith atoms in `ls.arith` and non-Arith equalities in `ls.bus`!
+function _encode_bool(ls: *LocalSolver, root: u32): u32
+	local actx = ls.*.ast as *abi.AstContext
+	local a = ls.*.alloc as *seg.SegAlloc
+	if not _ensure_ttl(ls, actx.*.terms_len) then
+		return abi.LIT_NONE
+	end
+	if (ls.*.ttl as *const u32)[root] ~= abi.LIT_NONE then
+		return (ls.*.ttl as *const u32)[root]
+	end
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		ls.*.oom = 1
+		return abi.LIT_NONE
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = root
+	stk[1] = 0
+	local sp: u32 = 1
+
+	local cl_p: u64 = 0
+	local cl_c: u32 = 0
+	defer seg.seg_free(a, cl_p as *u8)
+
+	while sp > 0 do
+		stk = stk_ptr as *u32
+		local top = sp - 1
+		local tid = stk[top * 2]
+		local mode = stk[top * 2 + 1]
+		if not _ensure_ttl(ls, actx.*.terms_len) then
+			return abi.LIT_NONE
+		end
+		if (ls.*.ttl as *const u32)[tid] ~= abi.LIT_NONE then
+			sp = top
+			continue
+		end
+		local nd = (actx.*.terms as *const abi.TermNode)[tid]
+		if nd.kind == abi.EXPR_TRUE then
+			local tw0 = ls.*.ttl as *u32
+			tw0[tid] = SAT_TRUE_LIT
+			sp = top
+			continue
+		elseif nd.kind == abi.EXPR_FALSE then
+			local tw1 = ls.*.ttl as *u32
+			tw1[tid] = SAT_FALSE_LIT
+			sp = top
+			continue
+		elseif nd.kind == abi.EXPR_CONST then
+			local lit = _new_sat_lit(ls)
+			if lit == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			local tw = ls.*.ttl as *u32
+			tw[tid] = lit
+			sp = top
+			continue
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux >= abi.ARITH_OP_MIN) and (nd.aux <= abi.ARITH_OP_MAX) then
+			if not _pre_encode_arith_ite_conds(ls, tid) then
+				return abi.LIT_NONE
+			end
+			local lit = tarith.encode_pred(&ls.*.arith, tid, ls.*.ttl as *const u32, ls.*.ttl_cap)
+			if lit == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			if not _ensure_ttl(ls, actx.*.terms_len) then
+				return abi.LIT_NONE
+			end
+			local tw = ls.*.ttl as *u32
+			tw[tid] = lit
+			sp = top
+			continue
+		elseif (nd.kind == abi.EXPR_EQ) and (nd.args_len == 2) then
+			local c0 = (actx.*.term_args as *const u32)[nd.args_off]
+			local c1 = (actx.*.term_args as *const u32)[nd.args_off + 1]
+			if c0 == c1 then
+				local tw_r = ls.*.ttl as *u32
+				tw_r[tid] = SAT_TRUE_LIT
+				sp = top
+				continue
+			end
+			local cs = ast.sort_of(actx, c0)
+			if _is_arith_sort(actx, cs) then
+				if (not _pre_encode_arith_ite_conds(ls, c0)) or (not _pre_encode_arith_ite_conds(ls, c1)) then
+					return abi.LIT_NONE
+				end
+				local lit = tarith.encode_eq_pair(&ls.*.arith, c0, c1, ls.*.ttl as *const u32, ls.*.ttl_cap)
+				if lit == abi.LIT_NONE then
+					return abi.LIT_NONE
+				end
+				if not _ensure_ttl(ls, actx.*.terms_len) then
+					return abi.LIT_NONE
+				end
+				local tw = ls.*.ttl as *u32
+				tw[tid] = lit
+				sp = top
+				continue
+			elseif cs ~= actx.*.bool_sort then
+				// Array or Uninterp equality -> register in local TheoryBus (EUF)!
+				local u = tbus.intern_term(&ls.*.bus, c0)
+				local v = tbus.intern_term(&ls.*.bus, c1)
+				if (u == abi.ID_NONE) or (v == abi.ID_NONE) then
+					ls.*.oom = 1
+					return abi.LIT_NONE
+				end
+				local lit = tbus.find_eq_atom(&ls.*.bus, u, v)
+				if lit == abi.LIT_NONE then
+					lit = _new_sat_lit(ls)
+					if (lit == abi.LIT_NONE) or (not tbus.register_eq_atom(&ls.*.bus, lit, tid, u, v)) then
+						return abi.LIT_NONE
+					end
+				end
+				local tw = ls.*.ttl as *u32
+				tw[tid] = lit
+				sp = top
+				continue
+			end
+			// Bool equality falls through to structural Tseitin!
+		elseif nd.kind == abi.EXPR_DISTINCT then
+			// Expand pairwise `distinct(a_0, ..., a_{m-1})` into `(and (not (= a_i a_j)) ...)`!
+			local m = nd.args_len
+			if m <= 1 then
+				local tw = ls.*.ttl as *u32
+				tw[tid] = SAT_TRUE_LIT
+				sp = top
+				continue
+			end
+			local pairs_u64: u64 = ((m as u64) * ((m - 1) as u64)) >> 1
+			if pairs_u64 > (MAX_ITEMS as u64) then
+				ls.*.oom = 1
+				return abi.LIT_NONE
+			end
+			local pq = seg.seg_alloc(a, (pairs_u64 as usize) * 4)
+			if (pq as u64) == 0 then
+				ls.*.oom = 1
+				return abi.LIT_NONE
+			end
+			local pa = pq as *u32
+			local pi: u32 = 0
+			local i0: u32 = 0
+			while i0 < m do
+				local j0 = i0 + 1
+				while j0 < m do
+					local t0 = (actx.*.term_args as *const u32)[nd.args_off + i0]
+					local t1 = (actx.*.term_args as *const u32)[nd.args_off + j0]
+					local eq = ast.mk_eq(actx, t0, t1)
+					local neq = ast.mk_not(actx, eq)
+					if (eq == abi.ID_NONE) or (neq == abi.ID_NONE) then
+						seg.seg_free(a, pq)
+						return abi.LIT_NONE
+					end
+					pa[pi] = neq
+					pi = pi + 1
+					j0 = j0 + 1
+				end
+				i0 = i0 + 1
+			end
+			local conj = ast.mk_and(actx, pa as *const u32, pi)
+			seg.seg_free(a, pq)
+			if conj == abi.ID_NONE then
+				return abi.LIT_NONE
+			end
+			local clit = _encode_bool(ls, conj)
+			if (clit == abi.LIT_NONE) or (not _ensure_ttl(ls, actx.*.terms_len)) then
+				return abi.LIT_NONE
+			end
+			local tw = ls.*.ttl as *u32
+			tw[tid] = clit
+			sp = top
+			continue
+		elseif (nd.kind == abi.EXPR_EQ) and (nd.args_len > 2) then
+			// Chainable n-ary equality: `(= a0 a1) /\ (= a1 a2) /\ ...`
+			local m = nd.args_len
+			local pq = seg.seg_alloc(a, ((m - 1) as usize) * 4)
+			if (pq as u64) == 0 then
+				ls.*.oom = 1
+				return abi.LIT_NONE
+			end
+			local pa = pq as *u32
+			local i0: u32 = 0
+			while (i0 + 1) < m do
+				local t0 = (actx.*.term_args as *const u32)[nd.args_off + i0]
+				local t1 = (actx.*.term_args as *const u32)[nd.args_off + i0 + 1]
+				local eq = ast.mk_eq(actx, t0, t1)
+				if eq == abi.ID_NONE then
+					seg.seg_free(a, pq)
+					return abi.LIT_NONE
+				end
+				pa[i0] = eq
+				i0 = i0 + 1
+			end
+			local conj = ast.mk_and(actx, pa as *const u32, m - 1)
+			seg.seg_free(a, pq)
+			if conj == abi.ID_NONE then
+				return abi.LIT_NONE
+			end
+			local clit = _encode_bool(ls, conj)
+			if (clit == abi.LIT_NONE) or (not _ensure_ttl(ls, actx.*.terms_len)) then
+				return abi.LIT_NONE
+			end
+			local tw = ls.*.ttl as *u32
+			tw[tid] = clit
+			sp = top
+			continue
+		end
+
+		// Structural Bool connectives: NOT, AND, OR, XOR, IMPLIES, ITE, Bool-EQ
+		if mode == 0 then
+			stk[top * 2 + 1] = 1
+			if (sp + nd.args_len) > stk_cap then
+				local ncap = stk_cap * 2
+				while ncap < (sp + nd.args_len) do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					ls.*.oom = 1
+					return abi.LIT_NONE
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			local j: u32 = 0
+			while j < nd.args_len do
+				local cid = (actx.*.term_args as *const u32)[nd.args_off + j]
+				if (cid >= ls.*.ttl_cap) or ((ls.*.ttl as *const u32)[cid] == abi.LIT_NONE) then
+					stk[sp * 2] = cid
+					stk[sp * 2 + 1] = 0
+					sp = sp + 1
+				end
+				j = j + 1
+			end
+			continue
+		end
+
+		// Post-order Bool Tseitin!
+		local ttl = ls.*.ttl as *const u32
+		local targs = actx.*.term_args as *const u32
+		local out_lit: u32 = abi.LIT_NONE
+		if nd.kind == abi.EXPR_NOT then
+			out_lit = ttl[targs[nd.args_off]] ^ 1
+		elseif nd.kind == abi.EXPR_AND then
+			out_lit = _new_sat_lit(ls)
+			if (out_lit == abi.LIT_NONE) or (not _grow(a, &cl_p, &cl_c, nd.args_len + 1, 4)) then
+				return abi.LIT_NONE
+			end
+			local cw = cl_p as *u32
+			cw[0] = out_lit
+			local j: u32 = 0
+			while j < nd.args_len do
+				local cl = ttl[targs[nd.args_off + j]]
+				if not _sat_cl2(ls, out_lit ^ 1, cl) then
+					return abi.LIT_NONE
+				end
+				cw[j + 1] = cl ^ 1
+				j = j + 1
+			end
+			if not sat.add_clause(&ls.*.sat, cw as *const u32, nd.args_len + 1) then
+				return abi.LIT_NONE
+			end
+		elseif nd.kind == abi.EXPR_OR then
+			out_lit = _new_sat_lit(ls)
+			if (out_lit == abi.LIT_NONE) or (not _grow(a, &cl_p, &cl_c, nd.args_len + 1, 4)) then
+				return abi.LIT_NONE
+			end
+			local cw = cl_p as *u32
+			cw[0] = out_lit ^ 1
+			local j: u32 = 0
+			while j < nd.args_len do
+				local cl = ttl[targs[nd.args_off + j]]
+				if not _sat_cl2(ls, out_lit, cl ^ 1) then
+					return abi.LIT_NONE
+				end
+				cw[j + 1] = cl
+				j = j + 1
+			end
+			if not sat.add_clause(&ls.*.sat, cw as *const u32, nd.args_len + 1) then
+				return abi.LIT_NONE
+			end
+		elseif nd.kind == abi.EXPR_IMPLIES then
+			// Right-associative: `(a0 => (a1 => ... => a_{m-1}))` == `(~a0 \/ ~a1 \/ ... \/ a_{m-1})`
+			out_lit = _new_sat_lit(ls)
+			if (out_lit == abi.LIT_NONE) or (not _grow(a, &cl_p, &cl_c, nd.args_len + 1, 4)) then
+				return abi.LIT_NONE
+			end
+			local cw = cl_p as *u32
+			cw[0] = out_lit ^ 1
+			local j: u32 = 0
+			while j < nd.args_len do
+				local cl = ttl[targs[nd.args_off + j]]
+				if (j + 1) < nd.args_len then
+					cl = cl ^ 1
+				end
+				if not _sat_cl2(ls, out_lit, cl ^ 1) then
+					return abi.LIT_NONE
+				end
+				cw[j + 1] = cl
+				j = j + 1
+			end
+			if not sat.add_clause(&ls.*.sat, cw as *const u32, nd.args_len + 1) then
+				return abi.LIT_NONE
+			end
+		elseif nd.kind == abi.EXPR_EQ then
+			local l0 = ttl[targs[nd.args_off]]
+			local l1 = ttl[targs[nd.args_off + 1]]
+			out_lit = _new_sat_lit(ls)
+			if out_lit == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			if not (_sat_cl3(ls, out_lit ^ 1, l0 ^ 1, l1) and _sat_cl3(ls, out_lit ^ 1, l0, l1 ^ 1) and _sat_cl3(ls, out_lit, l0, l1) and _sat_cl3(ls, out_lit, l0 ^ 1, l1 ^ 1)) then
+				return abi.LIT_NONE
+			end
+		elseif nd.kind == abi.EXPR_XOR then
+			// Left-fold binary XOR chain
+			out_lit = ttl[targs[nd.args_off]]
+			local j: u32 = 1
+			while j < nd.args_len do
+				local l1 = ttl[targs[nd.args_off + j]]
+				local nx = _new_sat_lit(ls)
+				if nx == abi.LIT_NONE then
+					return abi.LIT_NONE
+				end
+				if not (_sat_cl3(ls, nx ^ 1, out_lit, l1) and _sat_cl3(ls, nx ^ 1, out_lit ^ 1, l1 ^ 1) and _sat_cl3(ls, nx, out_lit ^ 1, l1) and _sat_cl3(ls, nx, out_lit, l1 ^ 1)) then
+					return abi.LIT_NONE
+				end
+				out_lit = nx
+				j = j + 1
+			end
+		elseif nd.kind == abi.EXPR_ITE then
+			local lc = ttl[targs[nd.args_off]]
+			local lt = ttl[targs[nd.args_off + 1]]
+			local le = ttl[targs[nd.args_off + 2]]
+			out_lit = _new_sat_lit(ls)
+			if out_lit == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			if not (_sat_cl3(ls, out_lit ^ 1, lc ^ 1, lt) and _sat_cl3(ls, out_lit ^ 1, lc, le) and _sat_cl3(ls, out_lit, lc ^ 1, lt ^ 1) and _sat_cl3(ls, out_lit, lc, le ^ 1)) then
+				return abi.LIT_NONE
+			end
+		else
+			return abi.LIT_NONE
+		end
+		if not _ensure_ttl(ls, actx.*.terms_len) then
+			return abi.LIT_NONE
+		end
+		local tw = ls.*.ttl as *u32
+		tw[tid] = out_lit
+		sp = top
+	end
+	return (ls.*.ttl as *const u32)[root]
+end
+
+function _assert_bool(ls: *LocalSolver, btid: u32): bool
+	local lit = _encode_bool(ls, btid)
+	if lit == abi.LIT_NONE then
+		return false
+	end
+	local u: [1]u32
+	u[0] = lit
+	local ok = sat.add_clause(&ls.*.sat, &u[0], 1)
+	if (not ok) and (ls.*.sat.unsat_permanent ~= 0) then
+		return true
+	end
+	return ok
+end
+
+// ============================================================================
+// Concrete Model Equality Helper (comparing two purified TermIds in live SAT+Arith+EUF model!)
+// ============================================================================
+
+// Evaluate any purified Bool term `tid` in the live SAT+Arith model to canonical `0` (false) or `1` (true)!
+// Checks `ls.ttl[tid]` FIRST (handling compound arith predicates like `(> x 0)` used as UF args / Bool array keys!).
+function _eval_bool_01(ls: *const LocalSolver, tid: u32): (u8, bool)
+	local actx = ls.*.ast as *const abi.AstContext
+	local a = ls.*.alloc as *seg.SegAlloc
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.kind == abi.EXPR_TRUE then
+		return 1, true
+	elseif nd.kind == abi.EXPR_FALSE then
+		return 0, true
+	end
+	if (tid < ls.*.ttl_cap) and (ls.*.ttl ~= 0) then
+		local lit = (ls.*.ttl as *const u32)[tid]
+		if lit == SAT_TRUE_LIT then
+			return 1, true
+		elseif lit == SAT_FALSE_LIT then
+			return 0, true
+		elseif (lit ~= abi.LIT_NONE) and ((lit >> 1) < ls.*.sat.num_vars) then
+			local svals = sat.model_ptr(&ls.*.sat)
+			if (svals as u64) ~= 0 then
+				local sv = svals[lit >> 1]
+				if sv == ((1 + (lit & 1)) as u8) then
+					return 1, true
+				elseif sv == ((2 - (lit & 1)) as u8) then
+					return 0, true
+				end
+			end
+		end
+	end
+	local mv: abi.ModelView
+	mv.term_to_lit = ls.*.ttl
+	mv.sat_vals = sat.model_ptr(&ls.*.sat) as u64
+	mv.map_len = ls.*.ttl_cap
+	mv.num_sat_vars = ls.*.sat.num_vars
+	local v, ok = mchk.eval_bool(actx, &mv, tid, a)
+	if not ok then
+		return 0, false
+	end
+	if v == abi.VAL_TRUE then
+		return 1, true
+	elseif v == abi.VAL_FALSE then
+		return 0, true
+	end
+	return 0, false
+end
+
+function _eval_term_eq(ls: *const LocalSolver, amv: *const abi.ArithModelView, umv: *const abi.UfModelView, t1: u32, t2: u32): (bool, bool)
+	if t1 == t2 then
+		return true, true
+	end
+	local actx = ls.*.ast as *const abi.AstContext
+	local a = ls.*.alloc as *seg.SegAlloc
+	local s = ast.sort_of(actx, t1)
+	if s ~= ast.sort_of(actx, t2) then
+		return false, false
+	end
+	if s == actx.*.bool_sort then
+		local v1, ok1 = _eval_bool_01(ls, t1)
+		local v2, ok2 = _eval_bool_01(ls, t2)
+		if (not ok1) or (not ok2) then
+			return false, false
+		end
+		return (v1 == v2), true
+	elseif _is_arith_sort(actx, s) then
+		local r1: abi.BigRat
+		local r2: abi.BigRat
+		bn.br_init(&r1)
+		bn.br_init(&r2)
+		defer bn.br_free(a, &r1)
+		defer bn.br_free(a, &r2)
+		local _, ok1 = mchk.eval_arith_term(actx, amv, t1, &r1, a)
+		local _, ok2 = mchk.eval_arith_term(actx, amv, t2, &r2, a)
+		if (not ok1) or (not ok2) then
+			return false, false
+		end
+		local c, okc = bn.br_cmp(a, &r1, &r2)
+		if not okc then
+			return false, false
+		end
+		return (c == 0), true
+	else
+		// Array or Uninterp: compare EUF model values!
+		local t2v = umv.*.term_to_val as *const u64
+		local v1: u64 = 0
+		local v2: u64 = 0
+		if (t1 < umv.*.map_len) and ((t2v as u64) ~= 0) then
+			v1 = t2v[t1]
+		end
+		if (t2 < umv.*.map_len) and ((t2v as u64) ~= 0) then
+			v2 = t2v[t2]
+		end
+		return (v1 == v2), true
+	end
+end
+
+// ============================================================================
+// Concrete Model Builder + Independent `auflia_eval.verify_assertions` Gate!
+// ============================================================================
+
+struct ModelBuilder
+	alloc:      u64
+	ast:        u64
+	vals:       u64 // *abi.AufliaVal
+	vals_len:   u32
+	vals_cap:   u32
+	rats:       u64 // *abi.BigRat
+	rats_len:   u32
+	rats_cap:   u32
+	arrs:       u64 // *abi.AufliaArrEntry
+	arrs_len:   u32
+	arrs_cap:   u32
+	pairs:      u64 // *abi.AufliaArrPair
+	pairs_len:  u32
+	pairs_cap:  u32
+	ufs:        u64 // *abi.AufliaUfEntry
+	ufs_len:    u32
+	ufs_cap:    u32
+	uf_args:    u64 // *u32
+	uf_a_len:   u32
+	uf_a_cap:   u32
+	consts:     u64 // *abi.AufliaConstEntry
+	consts_len: u32
+	consts_cap: u32
+end
+
+function _mb_destroy(mb: *ModelBuilder)
+	local a = mb.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	if mb.*.rats ~= 0 then
+		local rs = mb.*.rats as *abi.BigRat
+		local i: u32 = 0
+		while i < mb.*.rats_len do
+			bn.br_free(a, &rs[i])
+			i = i + 1
+		end
+		seg.seg_free(a, mb.*.rats as *u8)
+	end
+	seg.seg_free(a, mb.*.vals as *u8)
+	seg.seg_free(a, mb.*.arrs as *u8)
+	seg.seg_free(a, mb.*.pairs as *u8)
+	seg.seg_free(a, mb.*.ufs as *u8)
+	seg.seg_free(a, mb.*.uf_args as *u8)
+	seg.seg_free(a, mb.*.consts as *u8)
+end
+
+function _mb_add_val(mb: *ModelBuilder, kind: u32, sid: u32, data: u64): u32
+	local a = mb.*.alloc as *seg.SegAlloc
+	if not _grow(a, &mb.*.vals, &mb.*.vals_cap, mb.*.vals_len + 1, sizeof(abi.AufliaVal)) then
+		return abi.ID_NONE
+	end
+	local idx = mb.*.vals_len
+	local vw = mb.*.vals as *abi.AufliaVal
+	vw[idx].kind = kind
+	vw[idx].sort_id = sid
+	vw[idx].data = data
+	mb.*.vals_len = idx + 1
+	return idx
+end
+
+function _mb_add_rat(mb: *ModelBuilder, sid: u32, r: *const abi.BigRat): u32
+	local a = mb.*.alloc as *seg.SegAlloc
+	if not _grow(a, &mb.*.rats, &mb.*.rats_cap, mb.*.rats_len + 1, sizeof(abi.BigRat)) then
+		return abi.ID_NONE
+	end
+	local ridx = mb.*.rats_len
+	local rw = mb.*.rats as *abi.BigRat
+	bn.br_init(&rw[ridx])
+	if not bn.br_copy(a, &rw[ridx], r) then
+		return abi.ID_NONE
+	end
+	mb.*.rats_len = ridx + 1
+	return _mb_add_val(mb, abi.AVAL_RAT, sid, ridx as u64)
+end
+
+function _mb_default_val(mb: *ModelBuilder, sid: u32): u32
+	local actx = mb.*.ast as *const abi.AstContext
+	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
+	if sk == abi.SORT_BOOL then
+		return _mb_add_val(mb, abi.AVAL_BOOL, sid, 0)
+	elseif (sk == abi.SORT_INT) or (sk == abi.SORT_REAL) then
+		local z: abi.BigRat
+		bn.br_init(&z)
+		return _mb_add_rat(mb, sid, &z)
+	elseif sk == abi.SORT_UNINTERP then
+		return _mb_add_val(mb, abi.AVAL_UNINTERP, sid, 0)
+	elseif sk == abi.SORT_ARRAY then
+		local ks, vs = ast.sort_array_parts(actx, sid)
+		local dv = _mb_default_val(mb, vs)
+		if dv == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		local a = mb.*.alloc as *seg.SegAlloc
+		if not _grow(a, &mb.*.arrs, &mb.*.arrs_cap, mb.*.arrs_len + 1, sizeof(abi.AufliaArrEntry)) then
+			return abi.ID_NONE
+		end
+		local aidx = mb.*.arrs_len
+		local aw = mb.*.arrs as *abi.AufliaArrEntry
+		aw[aidx].default_val = dv
+		aw[aidx].pairs_off = mb.*.pairs_len
+		aw[aidx].pairs_len = 0
+		aw[aidx].key_sort = ks
+		aw[aidx].val_sort = vs
+		aw[aidx]._pad = 0
+		mb.*.arrs_len = aidx + 1
+		return _mb_add_val(mb, abi.AVAL_ARR, sid, aidx as u64)
+	end
+	return abi.ID_NONE
+end
+
+// Materialize purified term `tid` into a concrete `AufliaVal` index!
+// Uses `arr_cls_val[c]` for Array equivalence classes (keyed by EUF model value `c`!).
+function _mb_eval_purified(
+	ls: *const LocalSolver,
+	mb: *ModelBuilder,
+	amv: *const abi.ArithModelView,
+	umv: *const abi.UfModelView,
+	tid: u32,
+	arr_cls_map: *const u32
+): u32
+	local actx = ls.*.ast as *const abi.AstContext
+	local a = ls.*.alloc as *seg.SegAlloc
+	local sid = ast.sort_of(actx, tid)
+	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
+	if sk == abi.SORT_BOOL then
+		local v, ok = _eval_bool_01(ls, tid)
+		if not ok then
+			return abi.ID_NONE
+		end
+		return _mb_add_val(mb, abi.AVAL_BOOL, sid, v as u64)
+	elseif (sk == abi.SORT_INT) or (sk == abi.SORT_REAL) then
+		local r: abi.BigRat
+		bn.br_init(&r)
+		defer bn.br_free(a, &r)
+		local _, ok = mchk.eval_arith_term(actx, amv, tid, &r, a)
+		if not ok then
+			return abi.ID_NONE
+		end
+		return _mb_add_rat(mb, sid, &r)
+	elseif sk == abi.SORT_UNINTERP then
+		local t2v = umv.*.term_to_val as *const u64
+		local u: u64 = 0
+		if (tid < umv.*.map_len) and ((t2v as u64) ~= 0) then
+			u = t2v[tid]
+		end
+		return _mb_add_val(mb, abi.AVAL_UNINTERP, sid, u)
+	elseif sk == abi.SORT_ARRAY then
+		// Look up concrete Array value built for `tid`'s EUF class!
+		local ai: u32 = 0
+		local ats = ls.*.arr_terms as *const u32
+		while ai < ls.*.arr_t_len do
+			if ats[ai] == tid then
+				return arr_cls_map[ai]
+			end
+			ai = ai + 1
+		end
+		return _mb_default_val(mb, sid)
+	end
+	return abi.ID_NONE
+end
+
+struct VerifyInputs
+	asserts:     u64
+	assumps:     u64
+	asserts_len: u32
+	num_assumps: u32
+end
+
+// Build complete `AufliaModelView` and run independent `auflia_eval.verify_assertions` on ALL original asserts & assumps!
+function _verify_full_model(
+	ls: *const LocalSolver,
+	amv: *const abi.ArithModelView,
+	umv: *const abi.UfModelView,
+	vin: *const VerifyInputs
+): bool
+	local asserts = vin.*.asserts as *const u32
+	local asserts_len = vin.*.asserts_len
+	local assumps = vin.*.assumps as *const u32
+	local num_assumps = vin.*.num_assumps
+	local a = ls.*.alloc as *seg.SegAlloc
+	local actx = ls.*.ast as *const abi.AstContext
+	local mb: ModelBuilder
+	_zero(&mb as *u8, sizeof(ModelBuilder))
+	mb.alloc = a as u64
+	mb.ast = actx as u64
+	defer _mb_destroy(&mb)
+
+	// 1. Build concrete functional table for each array term in `ls.arr_terms` (one shared value per EUF equivalence class!)
+	//    Note: for nested arrays (depth >= 2), build inner array sorts before outer array sorts by sorting/looping!
+	local arr_map_ptr: *u8 = 0 as *u8
+	if ls.*.arr_t_len > 0 then
+		arr_map_ptr = seg.seg_alloc(a, (ls.*.arr_t_len as usize) * 4)
+		if (arr_map_ptr as u64) == 0 then
+			return false
+		end
+		local am = arr_map_ptr as *u32
+		local i: u32 = 0
+		while i < ls.*.arr_t_len do
+			am[i] = abi.ID_NONE
+			i = i + 1
+		end
+	end
+	defer seg.seg_free(a, arr_map_ptr)
+	local arr_map = arr_map_ptr as *u32
+	local ats = ls.*.arr_terms as *const u32
+	local sels = ls.*.sels as *const SelRec
+	local carrs = ls.*.carrs as *const ConstArrRec
+	local t2v = umv.*.term_to_val as *const u64
+
+	// Pass A: Build base/flat array values first, then outer nested arrays (up to 8 nesting levels)!
+	local pass: u32 = 0
+	while pass < 8 do
+		local progressed = false
+		local remaining = false
+		local i: u32 = 0
+		while i < ls.*.arr_t_len do
+			if arr_map[i] ~= abi.ID_NONE then
+				i = i + 1
+				continue
+			end
+			local atid = ats[i]
+			local asort = ast.sort_of(actx, atid)
+			local ks, vs = ast.sort_array_parts(actx, asort)
+			// Ensure element/key sorts that are themselves arrays already have values built (skip if unready on early pass)
+			local ready = true
+			if _is_arr_sort(actx, vs) or _is_arr_sort(actx, ks) then
+				local si: u32 = 0
+				while si < ls.*.sels_len do
+					local eq_a, ok_a = _eval_term_eq(ls, amv, umv, sels[si].arr_tid, atid)
+					if ok_a and eq_a then
+						local ai2: u32 = 0
+						while ai2 < ls.*.arr_t_len do
+							if (_is_arr_sort(actx, vs) and (ats[ai2] == sels[si].proxy_tid) and (arr_map[ai2] == abi.ID_NONE)) or (_is_arr_sort(actx, ks) and (ats[ai2] == sels[si].idx_tid) and (arr_map[ai2] == abi.ID_NONE)) then
+								ready = false
+								break
+							end
+							ai2 = ai2 + 1
+						end
+					end
+					if not ready then
+						break
+					end
+					si = si + 1
+				end
+			end
+			if not ready then
+				remaining = true
+				i = i + 1
+				continue
+			end
+
+			// Check if an earlier term in the SAME EUF class already built its array value!
+			local reused = false
+			local prev: u32 = 0
+			while prev < i do
+				if (arr_map[prev] ~= abi.ID_NONE) and (ast.sort_of(actx, ats[prev]) == asort) then
+					local eq_p, ok_p = _eval_term_eq(ls, amv, umv, ats[prev], atid)
+					if ok_p and eq_p then
+						arr_map[i] = arr_map[prev]
+						reused = true
+						progressed = true
+						break
+					end
+				end
+				prev = prev + 1
+			end
+			if reused then
+				i = i + 1
+				continue
+			end
+
+			// Pick default value: walk backward through any `store(base, i, v)` chains so `(store (const 7) 0 5)` inherits default `7`!
+			local def_v: u32 = abi.ID_NONE
+			local cur_def_t = atid
+			local steps_d: u32 = 0
+			while (steps_d < 32) and (def_v == abi.ID_NONE) do
+				local ci: u32 = 0
+				while ci < ls.*.carrs_len do
+					if carrs[ci].sort_id == asort then
+						local eq_c, ok_c = _eval_term_eq(ls, amv, umv, carrs[ci].orig_tid, cur_def_t)
+						if ok_c and eq_c then
+							def_v = _mb_eval_purified(ls, &mb, amv, umv, carrs[ci].val_tid, arr_map as *const u32)
+							break
+						end
+					end
+					ci = ci + 1
+				end
+				if def_v ~= abi.ID_NONE then
+					break
+				end
+				local moved = false
+				local sts_ro = ls.*.stores as *const StoreRec
+				local si_d: u32 = 0
+				while si_d < ls.*.stores_len do
+					if sts_ro[si_d].sort_id == asort then
+						local eq_st, ok_st = _eval_term_eq(ls, amv, umv, sts_ro[si_d].orig_tid, cur_def_t)
+						if ok_st and eq_st then
+							cur_def_t = sts_ro[si_d].arr_tid
+							moved = true
+							break
+						end
+					end
+					si_d = si_d + 1
+				end
+				if not moved then
+					// Also check forward store edge: if `store(cur_def_t, i, v) == const_arr`, inherit const_arr's default!
+					si_d = 0
+					while si_d < ls.*.stores_len do
+						if sts_ro[si_d].sort_id == asort then
+							local eq_b, ok_b = _eval_term_eq(ls, amv, umv, sts_ro[si_d].arr_tid, cur_def_t)
+							if ok_b and eq_b then
+								local ci2: u32 = 0
+								while ci2 < ls.*.carrs_len do
+									if carrs[ci2].sort_id == asort then
+										local eq_c2, ok_c2 = _eval_term_eq(ls, amv, umv, carrs[ci2].orig_tid, sts_ro[si_d].orig_tid)
+										if ok_c2 and eq_c2 then
+											def_v = _mb_eval_purified(ls, &mb, amv, umv, carrs[ci2].val_tid, arr_map as *const u32)
+											break
+										end
+									end
+									ci2 = ci2 + 1
+								end
+								if def_v ~= abi.ID_NONE then
+									break
+								end
+							end
+						end
+						si_d = si_d + 1
+					end
+					break
+				end
+				steps_d = steps_d + 1
+			end
+			if def_v == abi.ID_NONE then
+				def_v = _mb_default_val(&mb, vs)
+			end
+			if def_v == abi.ID_NONE then
+				return false
+			end
+
+			// Collect all `(key, val)` reads on ANY array term in `atid`'s EUF class!
+			local poff = mb.pairs_len
+			local pcnt: u32 = 0
+			local si: u32 = 0
+			while si < ls.*.sels_len do
+				if ast.sort_of(actx, sels[si].arr_tid) == asort then
+					local eq_s, ok_s = _eval_term_eq(ls, amv, umv, sels[si].arr_tid, atid)
+					if ok_s and eq_s then
+						local kv = _mb_eval_purified(ls, &mb, amv, umv, sels[si].idx_tid, arr_map as *const u32)
+						local ev = _mb_eval_purified(ls, &mb, amv, umv, sels[si].proxy_tid, arr_map as *const u32)
+						if (kv == abi.ID_NONE) or (ev == abi.ID_NONE) then
+							return false
+						end
+						if not _grow(a, &mb.pairs, &mb.pairs_cap, mb.pairs_len + 1, sizeof(abi.AufliaArrPair)) then
+							return false
+						end
+						local pw = mb.pairs as *abi.AufliaArrPair
+						pw[mb.pairs_len].key_val = kv
+						pw[mb.pairs_len].elem_val = ev
+						mb.pairs_len = mb.pairs_len + 1
+						pcnt = pcnt + 1
+					end
+				end
+				si = si + 1
+			end
+			if not _grow(a, &mb.arrs, &mb.arrs_cap, mb.arrs_len + 1, sizeof(abi.AufliaArrEntry)) then
+				return false
+			end
+			local aidx = mb.arrs_len
+			local aw = mb.arrs as *abi.AufliaArrEntry
+			aw[aidx].default_val = def_v
+			aw[aidx].pairs_off = poff
+			aw[aidx].pairs_len = pcnt
+			aw[aidx].key_sort = ks
+			aw[aidx].val_sort = vs
+			aw[aidx]._pad = 0
+			mb.arrs_len = aidx + 1
+			local vidx = _mb_add_val(&mb, abi.AVAL_ARR, asort, aidx as u64)
+			if vidx == abi.ID_NONE then
+				return false
+			end
+			arr_map[i] = vidx
+			progressed = true
+			i = i + 1
+		end
+		if (not remaining) or (not progressed) then
+			break
+		end
+		pass = pass + 1
+	end
+
+	// 2. Populate UF application table!
+	local ufs = ls.*.ufs as *const UfAppRec
+	local uargs = ls.*.uf_args as *const u32
+	local ui: u32 = 0
+	while ui < ls.*.ufs_len do
+		local u = ufs[ui]
+		local aoff = mb.uf_a_len
+		if u.args_len > 0 then
+			if not _grow(a, &mb.uf_args, &mb.uf_a_cap, aoff + u.args_len, 4) then
+				return false
+			end
+			local j: u32 = 0
+			while j < u.args_len do
+				local av = _mb_eval_purified(ls, &mb, amv, umv, uargs[u.args_off + j], arr_map as *const u32)
+				if av == abi.ID_NONE then
+					return false
+				end
+				local dst_ua = mb.uf_args as *u32
+				dst_ua[aoff + j] = av
+				j = j + 1
+			end
+			mb.uf_a_len = aoff + u.args_len
+		end
+		local rv = _mb_eval_purified(ls, &mb, amv, umv, u.proxy_tid, arr_map as *const u32)
+		if (rv == abi.ID_NONE) or (not _grow(a, &mb.ufs, &mb.ufs_cap, mb.ufs_len + 1, sizeof(abi.AufliaUfEntry))) then
+			return false
+		end
+		local uw = mb.ufs as *abi.AufliaUfEntry
+		uw[mb.ufs_len].sym = u.sym
+		uw[mb.ufs_len].args_off = aoff
+		uw[mb.ufs_len].args_len = u.args_len
+		uw[mb.ufs_len].ret_val = rv
+		mb.ufs_len = mb.ufs_len + 1
+		ui = ui + 1
+	end
+
+	// 3. Populate all original user EXPR_CONST entries!
+	local terms = actx.*.terms as *const abi.TermNode
+	local ti: u32 = 0
+	while ti < ls.*.pmap_cap do
+		if (ls.*.pmap as *const u32)[ti] == ti then
+			if (ti < actx.*.terms_len) and (terms[ti].kind == abi.EXPR_CONST) then
+				local cv = _mb_eval_purified(ls, &mb, amv, umv, ti, arr_map as *const u32)
+				if (cv == abi.ID_NONE) or (not _grow(a, &mb.consts, &mb.consts_cap, mb.consts_len + 1, sizeof(abi.AufliaConstEntry))) then
+					return false
+				end
+				local cw = mb.consts as *abi.AufliaConstEntry
+				cw[mb.consts_len].tid = ti
+				cw[mb.consts_len].val_idx = cv
+				mb.consts_len = mb.consts_len + 1
+			end
+		end
+		ti = ti + 1
+	end
+
+	// 4. Assemble AufliaModelView & run independent TCB verification against ORIGINAL unsimplified assertions!
+	local view: abi.AufliaModelView
+	view.vals = mb.vals
+	view.vals_len = mb.vals_len
+	view.rats_len = mb.rats_len
+	view.rats = mb.rats
+	view.arrs = mb.arrs
+	view.arrs_len = mb.arrs_len
+	view.arr_pairs_len = mb.pairs_len
+	view.arr_pairs = mb.pairs
+	view.uf_entries = mb.ufs
+	view.uf_len = mb.ufs_len
+	view.uf_args_len = mb.uf_a_len
+	view.uf_args = mb.uf_args
+	view.consts = mb.consts
+	view.consts_len = mb.consts_len
+	view._pad = 0
+
+	if not aeval.verify_assertions(actx, &view, asserts, asserts_len, a) then
+		return false
+	end
+	if num_assumps > 0 then
+		if not aeval.verify_assertions(actx, &view, assumps, num_assumps, a) then
+			return false
+		end
+	end
+	return true
+end
+
+function _destroy_local(ls: *LocalSolver)
+	local alloc = ls.*.alloc as *seg.SegAlloc
+	tarith.destroy(&ls.*.arith)
+	tbus.destroy(&ls.*.bus)
+	sat.destroy(&ls.*.sat)
+	seg.seg_free(alloc, ls.*.ttl as *u8)
+	seg.seg_free(alloc, ls.*.pmap as *u8)
+	seg.seg_free(alloc, ls.*.ufs as *u8)
+	seg.seg_free(alloc, ls.*.uf_args as *u8)
+	seg.seg_free(alloc, ls.*.sels as *u8)
+	seg.seg_free(alloc, ls.*.stores as *u8)
+	seg.seg_free(alloc, ls.*.carrs as *u8)
+	seg.seg_free(alloc, ls.*.arr_terms as *u8)
+	seg.seg_free(alloc, ls.*.lemmas_seen as *u8)
+	seg.seg_free(alloc, ls.*.lem_ht as *u8)
+	seg.seg_free(alloc, ls as *u8)
+end
+
+// ============================================================================
+// Master Unified Solver Entry Point
+// ============================================================================
+
+export function solve(
+	alloc: *seg.SegAlloc,
+	actx: *abi.AstContext,
+	asserts: *const u32,
+	asserts_len: u32,
+	assumps: *const u32,
+	num_assumps: u32
+): u64
+	local ls_ptr = seg.seg_alloc(alloc, sizeof(LocalSolver))
+	if (ls_ptr as u64) == 0 then
+		return abi.STATUS_UNKNOWN
+	end
+	_zero(ls_ptr, sizeof(LocalSolver))
+	local ls = ls_ptr as *LocalSolver
+	ls.*.alloc = alloc as u64
+	ls.*.ast = actx as u64
+	sat.init(&ls.*.sat, alloc)
+	if not tbus.init(&ls.*.bus, alloc, actx) then
+		sat.destroy(&ls.*.sat)
+		seg.seg_free(alloc, ls_ptr)
+		return abi.STATUS_UNKNOWN
+	end
+	if not tarith.init(&ls.*.arith, alloc, actx, &ls.*.sat) then
+		tbus.destroy(&ls.*.bus)
+		sat.destroy(&ls.*.sat)
+		seg.seg_free(alloc, ls_ptr)
+		return abi.STATUS_UNKNOWN
+	end
+	defer _destroy_local(ls)
+
+	// Init constant TRUE/FALSE SAT var 0
+	local v0 = sat.new_var(&ls.*.sat)
+	if v0 == abi.ID_NONE then
+		return abi.STATUS_UNKNOWN
+	end
+	local u0: [1]u32
+	u0[0] = SAT_TRUE_LIT
+	if not sat.add_clause(&ls.*.sat, &u0[0], 1) then
+		return abi.STATUS_UNKNOWN
+	end
+
+	// 1. Purify and assert all hard assertions + assumptions!
+	local ex_p: u64 = 0
+	local ex_len: u32 = 0
+	local ex_cap: u32 = 0
+	defer seg.seg_free(alloc, ex_p as *u8)
+
+	local i: u32 = 0
+	while i < asserts_len do
+		local pt = _purify_term(ls, asserts[i], &ex_p, &ex_len, &ex_cap)
+		if (pt == abi.ID_NONE) or (not _assert_bool(ls, pt)) then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < num_assumps do
+		local pt = _purify_term(ls, assumps[i], &ex_p, &ex_len, &ex_cap)
+		if (pt == abi.ID_NONE) or (not _assert_bool(ls, pt)) then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < ex_len do
+		if not _assert_bool(ls, (ex_p as *const u32)[i]) then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+
+	// Seed ROW-1 self-read `(select (store a i v) i) = v` for every store (handles `store(a,i,v1) = store(a,i,v2)` with zero explicit selects!)
+	i = 0
+	while i < ls.*.stores_len do
+		local sr = (ls.*.stores as *const StoreRec)[i]
+		local _, vs = ast.sort_array_parts(actx, sr.sort_id)
+		local self_sel = _reg_select(ls, abi.ID_NONE, sr.orig_tid, sr.idx_tid, vs)
+		if self_sel == abi.ID_NONE then
+			return abi.STATUS_UNKNOWN
+		end
+		local eq_s = ast.mk_eq(actx, self_sel, sr.val_tid)
+		if (eq_s == abi.ID_NONE) or (not _assert_bool(ls, eq_s)) then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+
+	// 2. Main Lazy CDCL(T) + DTC + Array/UF Refinement Loop!
+	local round: u32 = 0
+	while round < 512 do
+		round = round + 1
+		tbus.invalidate_model(&ls.*.bus)
+		if ls.*.arith.non_linear_seen ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		tarith.begin_check(&ls.*.arith)
+		local st = sat.solve(&ls.*.sat)
+		if st == abi.STATUS_UNSAT then
+			return abi.STATUS_UNSAT
+		elseif st ~= abi.STATUS_SAT then
+			return abi.STATUS_UNKNOWN
+		end
+
+		// 2a. Check Dual Simplex + GMI/B&B (Arith)
+		local ares = tarith.check_and_refine(&ls.*.arith, ls.*.ttl as *const u32, ls.*.ttl_cap)
+		if ares == abi.ARITH_REFINED then
+			continue
+		elseif ares ~= abi.ARITH_SAT then
+			return abi.STATUS_UNKNOWN
+		end
+
+		// 2b. Check EUF (TheoryBus) on Array/Uninterp equalities!
+		local svals = sat.model_ptr(&ls.*.sat)
+		local bres = tbus.check_full(&ls.*.bus, svals, ls.*.sat.num_vars)
+		if bres == abi.BUS_CONFLICT then
+			local larr = ls.*.bus.lemma as *const u32
+			local pos: u32 = 0
+			local llen = ls.*.bus.lemma_len
+			while pos < llen do
+				local cl_len = larr[pos]
+				pos = pos + 1
+				if (pos + cl_len) > llen then
+					return abi.STATUS_UNKNOWN
+				end
+				if not sat.add_clause(&ls.*.sat, &larr[pos], cl_len) then
+					if ls.*.sat.unsat_permanent ~= 0 then
+						return abi.STATUS_UNSAT
+					end
+					return abi.STATUS_UNKNOWN
+				end
+				pos = pos + cl_len
+			end
+			continue
+		elseif bres ~= abi.BUS_SAT then
+			return abi.STATUS_UNKNOWN
+		end
+
+		// Build live Arith & EUF model views!
+		local amv: abi.ArithModelView
+		tarith.fill_model_view(&ls.*.arith, &ls.*.sat, ls.*.ttl as *const u32, ls.*.ttl_cap, &amv)
+		local umv: abi.UfModelView
+		if not tbus.build_model(&ls.*.bus, ls.*.ttl as *const u32, svals, ls.*.sat.num_vars, &umv) then
+			return abi.STATUS_UNKNOWN
+		end
+
+		local refined = false
+
+		// 2c. UF Functional Congruence Violations: `M(a_j) == M(b_j) forall j` & `M(r1) != M(r2)`!
+		local ui: u32 = 0
+		while (ui < ls.*.ufs_len) and (not refined) do
+			local u1 = (ls.*.ufs as *const UfAppRec)[ui]
+			local uj = ui + 1
+			while uj < ls.*.ufs_len do
+				local u2 = (ls.*.ufs as *const UfAppRec)[uj]
+				if (u1.sym == u2.sym) and (u1.args_len == u2.args_len) then
+					local eq_r, ok_r = _eval_term_eq(ls, &amv, &umv, u1.proxy_tid, u2.proxy_tid)
+					if ok_r and (not eq_r) then
+						local all_eq = true
+						local uargs = ls.*.uf_args as *const u32
+						local k: u32 = 0
+						while k < u1.args_len do
+							local ea, oka = _eval_term_eq(ls, &amv, &umv, uargs[u1.args_off + k], uargs[u2.args_off + k])
+							if (not oka) or (not ea) then
+								all_eq = false
+								break
+							end
+							k = k + 1
+						end
+						if all_eq and _lem_mark_new(ls, 1, ui, uj, 0) then
+							local eqs = seg.seg_alloc(alloc, (u1.args_len as usize) * 4)
+							if (eqs as u64) == 0 then
+								return abi.STATUS_UNKNOWN
+							end
+							local ew = eqs as *u32
+							k = 0
+							while k < u1.args_len do
+								ew[k] = ast.mk_eq(actx, uargs[u1.args_off + k], uargs[u2.args_off + k])
+								k = k + 1
+							end
+							local ant = ast.mk_and(actx, ew as *const u32, u1.args_len)
+							local cons = ast.mk_eq(actx, u1.proxy_tid, u2.proxy_tid)
+							local imp = ast.mk_implies(actx, ant, cons)
+							seg.seg_free(alloc, eqs)
+							if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+								return abi.STATUS_UNKNOWN
+							end
+							refined = true
+							break
+						end
+					end
+				end
+				uj = uj + 1
+			end
+			ui = ui + 1
+		end
+		if refined then
+			continue
+		end
+
+		// 2d. Const-Array Violations: `M(sel.arr) == M(carr)` & `M(sel) != M(carr.val)`!
+		local si: u32 = 0
+		while (si < ls.*.sels_len) and (not refined) do
+			local sr = (ls.*.sels as *const SelRec)[si]
+			local ci: u32 = 0
+			while ci < ls.*.carrs_len do
+				local cr = (ls.*.carrs as *const ConstArrRec)[ci]
+				if ast.sort_of(actx, sr.arr_tid) == cr.sort_id then
+					local eq_a, ok_a = _eval_term_eq(ls, &amv, &umv, sr.arr_tid, cr.orig_tid)
+					if ok_a and eq_a then
+						local eq_v, ok_v = _eval_term_eq(ls, &amv, &umv, sr.proxy_tid, cr.val_tid)
+						if ok_v and (not eq_v) and _lem_mark_new(ls, 2, si, ci, 0) then
+							local eq1 = ast.mk_eq(actx, sr.arr_tid, cr.orig_tid)
+							local eq2 = ast.mk_eq(actx, sr.proxy_tid, cr.val_tid)
+							local imp = ast.mk_implies(actx, eq1, eq2)
+							if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+								return abi.STATUS_UNKNOWN
+							end
+							refined = true
+							break
+						end
+					end
+				end
+				ci = ci + 1
+			end
+			si = si + 1
+		end
+		if refined then
+			continue
+		end
+
+		// 2e. Array Read Congruence: `M(s1.arr) == M(s2.arr)` & `M(s1.idx) == M(s2.idx)` & `M(s1) != M(s2)`!
+		si = 0
+		while (si < ls.*.sels_len) and (not refined) do
+			local s1 = (ls.*.sels as *const SelRec)[si]
+			local sj = si + 1
+			while sj < ls.*.sels_len do
+				local s2 = (ls.*.sels as *const SelRec)[sj]
+				if ast.sort_of(actx, s1.arr_tid) == ast.sort_of(actx, s2.arr_tid) then
+					local eq_a, ok_a = _eval_term_eq(ls, &amv, &umv, s1.arr_tid, s2.arr_tid)
+					local eq_i, ok_i = _eval_term_eq(ls, &amv, &umv, s1.idx_tid, s2.idx_tid)
+					if ok_a and ok_i and eq_a and eq_i then
+						local eq_v, ok_v = _eval_term_eq(ls, &amv, &umv, s1.proxy_tid, s2.proxy_tid)
+						if ok_v and (not eq_v) and _lem_mark_new(ls, 3, si, sj, 0) then
+							local eq1 = ast.mk_eq(actx, s1.arr_tid, s2.arr_tid)
+							local eq2 = ast.mk_eq(actx, s1.idx_tid, s2.idx_tid)
+							local a2: [2]u32
+							a2[0] = eq1
+							a2[1] = eq2
+							local ant = ast.mk_and(actx, &a2[0], 2)
+							local cons = ast.mk_eq(actx, s1.proxy_tid, s2.proxy_tid)
+							local imp = ast.mk_implies(actx, ant, cons)
+							if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+								return abi.STATUS_UNKNOWN
+							end
+							refined = true
+							break
+						end
+					end
+				end
+				sj = sj + 1
+			end
+			si = si + 1
+		end
+		if refined then
+			continue
+		end
+
+		// 2f. ROW-1 & ROW-2 (Read-Over-Write over ALL store/select pairs on equal-class arrays!)
+		// Note: Also check BOTH directions: `select(store(a,i,v), j)` AND `select(a, j)` propagated up to `store(a,i,v)`!
+		local sti: u32 = 0
+		while (sti < ls.*.stores_len) and (not refined) do
+			local st_r = (ls.*.stores as *const StoreRec)[sti]
+			local _, vs = ast.sort_array_parts(actx, st_r.sort_id)
+			local s_cnt = ls.*.sels_len
+			si = 0
+			while si < s_cnt do
+				local sr = (ls.*.sels as *const SelRec)[si]
+				if ast.sort_of(actx, sr.arr_tid) == st_r.sort_id then
+					local eq_head, ok_h = _eval_term_eq(ls, &amv, &umv, sr.arr_tid, st_r.orig_tid)
+					local eq_base, ok_b = _eval_term_eq(ls, &amv, &umv, sr.arr_tid, st_r.arr_tid)
+					if (ok_h and eq_head) or (ok_b and eq_base) then
+						local eq_idx, ok_i = _eval_term_eq(ls, &amv, &umv, sr.idx_tid, st_r.idx_tid)
+						if ok_i and eq_idx and ok_h and eq_head then
+							// ROW-1: `b = store(a, i, v) /\ i = j => select(b, j) = v`
+							local eq_v, ok_v = _eval_term_eq(ls, &amv, &umv, sr.proxy_tid, st_r.val_tid)
+							if ok_v and (not eq_v) and _lem_mark_new(ls, 4, sti, si, 0) then
+								local e1 = ast.mk_eq(actx, sr.arr_tid, st_r.orig_tid)
+								local e2 = ast.mk_eq(actx, sr.idx_tid, st_r.idx_tid)
+								local a2: [2]u32
+								a2[0] = e1
+								a2[1] = e2
+								local ant = ast.mk_and(actx, &a2[0], 2)
+								local cons = ast.mk_eq(actx, sr.proxy_tid, st_r.val_tid)
+								local imp = ast.mk_implies(actx, ant, cons)
+								if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+									return abi.STATUS_UNKNOWN
+								end
+								refined = true
+								break
+							end
+						elseif ok_i and (not eq_idx) then
+							// ROW-2: `i != j => select(store(a, i, v), j) = select(a, j)`!
+							if _lem_mark_new(ls, 5, sti, sr.idx_tid, 0) then
+								local s_top = _reg_select(ls, abi.ID_NONE, st_r.orig_tid, sr.idx_tid, vs)
+								local s_bot = _reg_select(ls, abi.ID_NONE, st_r.arr_tid, sr.idx_tid, vs)
+								if (s_top == abi.ID_NONE) or (s_bot == abi.ID_NONE) then
+									return abi.STATUS_UNKNOWN
+								end
+								local eq_ij = ast.mk_eq(actx, sr.idx_tid, st_r.idx_tid)
+								local neq_ij = ast.mk_not(actx, eq_ij)
+								local eq_sb = ast.mk_eq(actx, s_top, s_bot)
+								local imp = ast.mk_implies(actx, neq_ij, eq_sb)
+								if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+									return abi.STATUS_UNKNOWN
+								end
+								refined = true
+								break
+							end
+						end
+					end
+				end
+				si = si + 1
+			end
+			sti = sti + 1
+		end
+		if refined then
+			continue
+		end
+
+		// 2g. Array Extensionality (EXT): for any pair of distinct-class array terms `(a, b)` of the same sort
+		//     that do NOT yet have a concrete differing witness read in the current model, introduce `k_{a,b}`!
+		local ai1: u32 = 0
+		while (ai1 < ls.*.arr_t_len) and (not refined) do
+			local a1 = (ls.*.arr_terms as *const u32)[ai1]
+			local s1 = ast.sort_of(actx, a1)
+			local ks, vs = ast.sort_array_parts(actx, s1)
+			local ai2 = ai1 + 1
+			while ai2 < ls.*.arr_t_len do
+				local a2 = (ls.*.arr_terms as *const u32)[ai2]
+				if ast.sort_of(actx, a2) == s1 then
+					local eq_ab, ok_ab = _eval_term_eq(ls, &amv, &umv, a1, a2)
+					if ok_ab and (not eq_ab) then
+						// Check if they already differ at some existing select pair!
+						local has_diff = false
+						local s1i: u32 = 0
+						while (s1i < ls.*.sels_len) and (not has_diff) do
+							local r1 = (ls.*.sels as *const SelRec)[s1i]
+							local eq_r1a, ok_1a = _eval_term_eq(ls, &amv, &umv, r1.arr_tid, a1)
+							if ok_1a and eq_r1a then
+								local s2i: u32 = 0
+								while s2i < ls.*.sels_len do
+									local r2 = (ls.*.sels as *const SelRec)[s2i]
+									local eq_r2b, ok_2b = _eval_term_eq(ls, &amv, &umv, r2.arr_tid, a2)
+									local eq_idx, ok_idx = _eval_term_eq(ls, &amv, &umv, r1.idx_tid, r2.idx_tid)
+									if ok_2b and eq_r2b and ok_idx and eq_idx then
+										local eq_vv, ok_vv = _eval_term_eq(ls, &amv, &umv, r1.proxy_tid, r2.proxy_tid)
+										if ok_vv and (not eq_vv) then
+											has_diff = true
+											break
+										end
+									end
+									s2i = s2i + 1
+								end
+							end
+							s1i = s1i + 1
+						end
+						if (not has_diff) and _lem_mark_new(ls, 6, a1, a2, 0) then
+							local wk = _mk_fresh(ls, ks)
+							if wk == abi.ID_NONE then
+								return abi.STATUS_UNKNOWN
+							end
+							if _is_arr_sort(actx, ks) then
+								if not _reg_arr_term(ls, wk) then
+									return abi.STATUS_UNKNOWN
+								end
+							end
+							local sa = _reg_select(ls, abi.ID_NONE, a1, wk, vs)
+							local sb = _reg_select(ls, abi.ID_NONE, a2, wk, vs)
+							if (sa == abi.ID_NONE) or (sb == abi.ID_NONE) then
+								return abi.STATUS_UNKNOWN
+							end
+							local eq_arr = ast.mk_eq(actx, a1, a2)
+							local neq_arr = ast.mk_not(actx, eq_arr)
+							local eq_val = ast.mk_eq(actx, sa, sb)
+							local neq_val = ast.mk_not(actx, eq_val)
+							local imp = ast.mk_implies(actx, neq_arr, neq_val)
+							if (imp == abi.ID_NONE) or (not _assert_bool(ls, imp)) then
+								return abi.STATUS_UNKNOWN
+							end
+							refined = true
+							break
+						end
+					end
+				end
+				ai2 = ai2 + 1
+			end
+			ai1 = ai1 + 1
+		end
+		if refined then
+			continue
+		end
+
+		// 2h. No theory violations remain -> build concrete model & pass MANDATORY independent `auflia_eval` gate!
+		local vin: VerifyInputs
+		vin.asserts = asserts as u64
+		vin.assumps = assumps as u64
+		vin.asserts_len = asserts_len
+		vin.num_assumps = num_assumps
+		if _verify_full_model(ls, &amv, &umv, &vin) then
+			return abi.STATUS_SAT
+		end
+		// Fail closed if direct model verification couldn't certify (e.g. subtle store-chain default interaction)!
+		return abi.STATUS_UNKNOWN
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+end

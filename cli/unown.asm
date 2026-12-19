@@ -23,6 +23,7 @@ import "build/asm/unown/proof/alethe.asm" as alethe
 import "build/asm/unown/proof/fp_eval.asm" as fpeval
 import "build/asm/unown/proof/dt_eval.asm" as dteval
 import "build/asm/unown/proof/str_eval.asm" as streval
+import "build/asm/unown/proof/auflia_eval.asm" as aeval
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/sat/cdcl.asm" as cdcl
 import "build/asm/unown/sat/inproc.asm" as inproc
@@ -37,6 +38,7 @@ import "build/asm/unown/theory/array.asm" as tarr
 import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
+import "build/asm/unown/theory/auflia.asm" as tauflia
 import "build/asm/unown/opt/omt.asm" as omt
 import "build/asm/unown/opt/chc.asm" as chc
 import "build/asm/unown/quant/quant.asm" as quant
@@ -80,6 +82,7 @@ emit dteval.text
 emit dteval.rodata
 emit streval.text
 emit streval.rodata
+emit aeval.text
 emit mchk.text
 emit cdcl.text
 emit inproc.text
@@ -96,6 +99,7 @@ emit tarith.text
 emit nlapoly.text
 emit nlapoly.rodata
 emit tstr.text
+emit tauflia.text
 emit omt.text
 emit omt.rodata
 emit chc.text
