@@ -18,6 +18,7 @@ import "build/asm/unown/core/bignum.asm" as bn
 import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/sat/cdcl.asm" as sat
 import "build/asm/unown/proof/drat.asm" as drat
+import "build/asm/unown/proof/alethe.asm" as alethe
 import "build/asm/unown/proof/dt_eval.asm" as dteval
 import "build/asm/unown/proof/str_eval.asm" as streval
 import "build/asm/unown/proof/model_check.asm" as mchk
@@ -30,6 +31,7 @@ import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
 import "build/asm/unown/opt/omt.asm" as omt
+import "build/asm/unown/opt/chc.asm" as chc
 import "build/asm/unown/quant/quant.asm" as quant
 
 const MAX_ITEMS: u32 = 0x1fffffff
@@ -145,6 +147,7 @@ export function init(sess: *abi.SmtSession, alloc: *seg.SegAlloc, out: *abi.OutB
 	sess.*.logic = 0
 	sess.*.last_status = abi.STATUS_UNKNOWN
 	sess.*.produce_models = 1
+	sess.*.minimal_cores = 1
 	sess.*.produce_cores = 1
 	sess.*.print_success = 0
 
@@ -474,6 +477,7 @@ export function destroy(sess: *abi.SmtSession)
 	seg.seg_free(a, sess.*.term_to_lit as *u8)
 	seg.seg_free(a, sess.*.encoded_trail as *u8)
 	seg.seg_free(a, sess.*.last_assumps as *u8)
+	seg.seg_free(a, sess.*.chc_preds as *u8)
 	_zero(sess as *u8, sizeof(abi.SmtSession))
 end
 
@@ -521,6 +525,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	_free_softs_from(sess, 0)
 	sess.*.asserts_len = 0
 	sess.*.named_len = 0
+	sess.*.chc_preds_len = 0
 	sess.*.non_bool_cnt = 0
 	sess.*.non_uf_cnt = 0
 	sess.*.non_bv_cnt = 0
@@ -2999,7 +3004,7 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 		end
 		return true
 	end
-	if (sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0) then
+	if (sess.*.logic == 21) or ((sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0)) then
 		return true
 	end
 
@@ -4692,6 +4697,907 @@ function _run_quant_check_sat(sess: *abi.SmtSession, assumps: *const u32, num_as
 end
 
 // ============================================================================
+// M9C: Constrained Horn Clauses (HORN) — PDR / IC3 Inductive Invariant Engine
+// ============================================================================
+
+function _chc_solve_isolated(sess: *abi.SmtSession, g_terms: *const u32, g_len: u32, frag: u32): u64
+	if not scope_push(sess, 1) then
+		return abi.STATUS_UNKNOWN
+	end
+	local st = _solve_quant_ground(sess, g_terms, g_len, frag, true)
+	local _ = scope_pop(sess, 1)
+	return st
+end
+
+// Returns STATUS_UNSAT iff EVERY RULE_INIT for `pidx` is disjoint from cube `cands[0..clen-1]`!
+function _chc_check_init_blocked(sess: *abi.SmtSession, sys: *const chc.ChcSystem, pidx: u32, cands: *const u32, clen: u32, frag: u32): u64
+	local rules = sys.*.rules as *const chc.ChcRule
+	local aargs = sys.*.atom_args as *const u32
+	local i: u32 = 0
+	while i < sys.*.rules_len do
+		local r = rules[i]
+		if (r.kind == chc.RULE_INIT) and (r.head_pred == pidx) then
+			local cb = chc.mk_cube_subst(sys, pidx, cands, clen, &aargs[r.head_a_off], r.head_a_len)
+			if cb == abi.ID_NONE then
+				return abi.STATUS_UNKNOWN
+			end
+			local q: [2]u32
+			q[0] = r.phi_tid
+			q[1] = cb
+			local st = _chc_solve_isolated(sess, &q[0], 2, frag)
+			if st ~= abi.STATUS_UNSAT then
+				return st
+			end
+		end
+		i = i + 1
+	end
+	return abi.STATUS_UNSAT
+end
+
+// Returns STATUS_UNSAT iff for EVERY RULE_TRANS into `pidx`:
+//   F_{lvl-1}(body) /\ (not(cube) on body if body==pidx) /\ phi /\ cube(head) is UNSAT!
+// `pidx_lvl = ((pidx as u64) << 32) | (lvl as u64)`.
+function _chc_check_rel_ind(sess: *abi.SmtSession, sys: *const chc.ChcSystem, pidx_lvl: u64, cands: *const u32, clen: u32, frag: u32): u64
+	local pidx = (pidx_lvl >> 32) as u32
+	local lvl = (pidx_lvl & 0xffffffff) as u32
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local rules = sys.*.rules as *const chc.ChcRule
+	local batoms = sys.*.body_atoms as *const chc.ChcAtom
+	local aargs = sys.*.atom_args as *const u32
+	local pr = (sys.*.preds as *const chc.ChcPred)[pidx]
+	local cur_v = &(sys.*.pred_cur_vars as *const u32)[pr.cur_off]
+	local lem_self = chc.mk_blocking_lemma(actx, cands, clen, a)
+	if lem_self == abi.ID_NONE then
+		return abi.STATUS_UNKNOWN
+	end
+
+	local prev_lvl: u32 = 0
+	if lvl > 0 then
+		prev_lvl = lvl - 1
+	end
+	local q_p: u64 = 0
+	local q_cap: u32 = 0
+	defer seg.seg_free(a, q_p as *u8)
+
+	local i: u32 = 0
+	while i < sys.*.rules_len do
+		local r = rules[i]
+		if (r.kind == chc.RULE_TRANS) and (r.head_pred == pidx) then
+			local cb_head = chc.mk_cube_subst(sys, pidx, cands, clen, &aargs[r.head_a_off], r.head_a_len)
+			if cb_head == abi.ID_NONE then
+				return abi.STATUS_UNKNOWN
+			end
+			local need = 2 + (r.body_len * 2)
+			if not _grow_arr(a, &q_p, &q_cap, need, 4) then
+				sess.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+			local qw = q_p as *u32
+			local qlen: u32 = 0
+			qw[qlen] = r.phi_tid
+			qlen = qlen + 1
+			qw[qlen] = cb_head
+			qlen = qlen + 1
+			local bi: u32 = 0
+			while bi < r.body_len do
+				local ba = batoms[r.body_off + bi]
+				local ff = chc.frame_formula(sys, ba.pred_idx, prev_lvl, &aargs[ba.args_off], ba.args_len)
+				if ff == abi.ID_NONE then
+					return abi.STATUS_UNKNOWN
+				end
+				qw[qlen] = ff
+				qlen = qlen + 1
+				if ba.pred_idx == pidx then
+					local ls = lem_self
+					if ba.args_len > 0 then
+						ls = ast.subst_consts(actx, lem_self, cur_v, &aargs[ba.args_off], ba.args_len)
+						if ls == abi.ID_NONE then
+							return abi.STATUS_UNKNOWN
+						end
+					end
+					qw[qlen] = ls
+					qlen = qlen + 1
+				end
+				bi = bi + 1
+			end
+			local st = _chc_solve_isolated(sess, qw as *const u32, qlen, frag)
+			if st ~= abi.STATUS_UNSAT then
+				return st
+			end
+		end
+		i = i + 1
+	end
+	return abi.STATUS_UNSAT
+end
+
+// Extract half-space + relational-difference cube literals over `pred.cur_vars` from live model values of `src_args[0..arity-1]`!
+// `pidx_frag = ((pidx as u64) << 32) | (frag as u64)`.
+function _chc_extract_cands(sess: *abi.SmtSession, sys: *const chc.ChcSystem, pidx_frag: u64, src_args: *const u32, out_p: *u64, out_len: *u32): bool
+	local pidx = (pidx_frag >> 32) as u32
+	local frag = (pidx_frag & 0xffffffff) as u32
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sctx = sess.*.sat as *const abi.SatSolver
+	local pr = (sys.*.preds as *const chc.ChcPred)[pidx]
+	local arity = pr.arity
+	local cur_v = &(sys.*.pred_cur_vars as *const u32)[pr.cur_off]
+	local psorts = &(sys.*.pred_sorts as *const u32)[pr.sorts_off]
+	local cap: u32 = 0
+	out_p.* = 0
+	out_len.* = 0
+
+	// Evaluate every argument once (for relational Int/Real diffs we also keep exact BigRat copies!)
+	local rats_ptr: *u8 = 0 as *u8
+	local rat_ok_ptr: *u8 = 0 as *u8
+	if (frag == OPT_FRAG_ARITH) and (arity > 0) then
+		rats_ptr = seg.seg_alloc(a, (arity as usize) * sizeof(abi.BigRat))
+		rat_ok_ptr = seg.seg_alloc(a, arity as usize)
+		if ((rats_ptr as u64) == 0) or ((rat_ok_ptr as u64) == 0) then
+			seg.seg_free(a, rats_ptr)
+			seg.seg_free(a, rat_ok_ptr)
+			return false
+		end
+		_zero(rat_ok_ptr, arity as usize)
+		local rinit = rats_ptr as *abi.BigRat
+		local ri: u32 = 0
+		while ri < arity do
+			bn.br_init(&rinit[ri])
+			ri = ri + 1
+		end
+	end
+
+	local arith_st = sess.*.arith as *const abi.ArithState
+	local amv: abi.ArithModelView
+	if frag == OPT_FRAG_ARITH then
+		tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv)
+	end
+	local bmv: abi.BvModelView
+	if (frag == OPT_FRAG_BOOL_BV) or (frag == OPT_FRAG_ABV) then
+		_fill_bv_view(sess, &bmv)
+	end
+
+	local ok = true
+	local i: u32 = 0
+	while (i < arity) and ok do
+		local sid = psorts[i]
+		local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
+		local cv = cur_v[i]
+		if sk == abi.SORT_BOOL then
+			local bval = false
+			local mv_b: abi.ModelView
+			mv_b.term_to_lit = sess.*.term_to_lit
+			mv_b.sat_vals = sat.model_ptr(sctx) as u64
+			mv_b.map_len = sess.*.term_to_lit_cap
+			mv_b.num_sat_vars = sctx.*.num_vars
+			local ev, eok = mchk.eval_bool(actx, &mv_b, src_args[i], a)
+			if not eok then
+				ok = false
+				break
+			end
+			bval = (ev ~= 0)
+			local lit_t = cv
+			if not bval then
+				lit_t = ast.mk_not(actx, cv)
+			end
+			if (lit_t == abi.ID_NONE) or (not _grow_arr(a, out_p, &cap, out_len.* + 1, 4)) then
+				ok = false
+				break
+			end
+			local ow = out_p.* as *u32
+			ow[out_len.*] = lit_t
+			out_len.* = out_len.* + 1
+		elseif (sk == abi.SORT_INT) or (sk == abi.SORT_REAL) then
+			if frag ~= OPT_FRAG_ARITH then
+				ok = false
+				break
+			end
+			local rarr = rats_ptr as *abi.BigRat
+			local rok = rat_ok_ptr as *u8
+			local _, eok = mchk.eval_arith_term(actx, &amv, src_args[i], &rarr[i], a)
+			if not eok then
+				ok = false
+				break
+			end
+			if (sk == abi.SORT_INT) and (not bn.bi_is_one(bn.br_den_c(&rarr[i]))) then
+				ok = false
+				break
+			end
+			rok[i] = 1
+			local vtid = _mk_rat_ast_term(sess, &rarr[i], sk == abi.SORT_INT)
+			if vtid == abi.ID_NONE then
+				ok = false
+				break
+			end
+			local a2: [2]u32
+			a2[0] = cv
+			a2[1] = vtid
+			local le_t = ast.mk_arith_apply(actx, abi.ARITH_OP_LE, actx.*.bool_sort, &a2[0], 2, 0)
+			local ge_t = ast.mk_arith_apply(actx, abi.ARITH_OP_GE, actx.*.bool_sort, &a2[0], 2, 0)
+			if (le_t == abi.ID_NONE) or (ge_t == abi.ID_NONE) or (not _grow_arr(a, out_p, &cap, out_len.* + 2, 4)) then
+				ok = false
+				break
+			end
+			local ow = out_p.* as *u32
+			ow[out_len.*] = le_t
+			ow[out_len.* + 1] = ge_t
+			out_len.* = out_len.* + 2
+		elseif sk == abi.SORT_BITVEC then
+			if (frag ~= OPT_FRAG_BOOL_BV) and (frag ~= OPT_FRAG_ABV) then
+				ok = false
+				break
+			end
+			local w = (actx.*.sorts as *const abi.SortNode)[sid].param0
+			local nlimbs = (w + 63) >> 6
+			local lp = seg.seg_alloc(a, (nlimbs as usize) * 8)
+			if (lp as u64) == 0 then
+				ok = false
+				break
+			end
+			local _, eok = mchk.eval_bv_term(actx, &bmv, src_args[i], lp as *u64, nlimbs, a)
+			local vtid: u32 = abi.ID_NONE
+			if eok then
+				vtid = _mk_bv_ast_term(sess, lp as *const u64, w)
+			end
+			seg.seg_free(a, lp)
+			if vtid == abi.ID_NONE then
+				ok = false
+				break
+			end
+			local a2: [2]u32
+			a2[0] = cv
+			a2[1] = vtid
+			local ule = ast.mk_bv_apply(actx, abi.BV_OP_ULE, actx.*.bool_sort, &a2[0], 2, 0)
+			local uge = ast.mk_bv_apply(actx, abi.BV_OP_UGE, actx.*.bool_sort, &a2[0], 2, 0)
+			if (ule == abi.ID_NONE) or (uge == abi.ID_NONE) or (not _grow_arr(a, out_p, &cap, out_len.* + 2, 4)) then
+				ok = false
+				break
+			end
+			local ow = out_p.* as *u32
+			ow[out_len.*] = ule
+			ow[out_len.* + 1] = uge
+			out_len.* = out_len.* + 2
+		else
+			ok = false
+			break
+		end
+		i = i + 1
+	end
+
+	// Add pairwise relational difference half-spaces `(x_i - x_j <= d)` and `(x_i - x_j >= d)` for Int/Real (discovers x == y, x <= y, x <= n!)
+	if ok and (frag == OPT_FRAG_ARITH) and (arity >= 2) and (arity <= 8) then
+		local rarr = rats_ptr as *abi.BigRat
+		local rok = rat_ok_ptr as *u8
+		local diff_r: abi.BigRat
+		bn.br_init(&diff_r)
+		i = 0
+		while (i < arity) and ok do
+			local si = psorts[i]
+			local j = i + 1
+			while (j < arity) and ok do
+				local sj = psorts[j]
+				if (si == sj) and (rok[i] ~= 0) and (rok[j] ~= 0) then
+					local is_int = ((actx.*.sorts as *const abi.SortNode)[si].kind == abi.SORT_INT)
+					if bn.br_sub(a, &diff_r, &rarr[i], &rarr[j]) then
+						local dtid = _mk_rat_ast_term(sess, &diff_r, is_int)
+						local sub_a: [2]u32
+						sub_a[0] = cur_v[i]
+						sub_a[1] = cur_v[j]
+						local sub_t = ast.mk_arith_apply(actx, abi.ARITH_OP_SUB, si, &sub_a[0], 2, 0)
+						if (dtid ~= abi.ID_NONE) and (sub_t ~= abi.ID_NONE) then
+							local c_a: [2]u32
+							c_a[0] = sub_t
+							c_a[1] = dtid
+							local dle = ast.mk_arith_apply(actx, abi.ARITH_OP_LE, actx.*.bool_sort, &c_a[0], 2, 0)
+							local dge = ast.mk_arith_apply(actx, abi.ARITH_OP_GE, actx.*.bool_sort, &c_a[0], 2, 0)
+							if (dle ~= abi.ID_NONE) and (dge ~= abi.ID_NONE) and _grow_arr(a, out_p, &cap, out_len.* + 2, 4) then
+								local ow = out_p.* as *u32
+								ow[out_len.*] = dle
+								ow[out_len.* + 1] = dge
+								out_len.* = out_len.* + 2
+							end
+						end
+					end
+				end
+				j = j + 1
+			end
+			i = i + 1
+		end
+		bn.br_free(a, &diff_r)
+	end
+
+	if (rats_ptr as u64) ~= 0 then
+		local rarr = rats_ptr as *abi.BigRat
+		local ri: u32 = 0
+		while ri < arity do
+			bn.br_free(a, &rarr[ri])
+			ri = ri + 1
+		end
+		seg.seg_free(a, rats_ptr)
+		seg.seg_free(a, rat_ok_ptr)
+	end
+	if not ok then
+		seg.seg_free(a, out_p.* as *u8)
+		out_p.* = 0
+		out_len.* = 0
+	end
+	return ok
+end
+
+// Minimal Inductive Clause (MIC) Generalization: drop redundant cube literals while Init & RelInd remain UNSAT!
+function _chc_mic_generalize(sess: *abi.SmtSession, sys: *const chc.ChcSystem, pidx_lvl: u64, cands: *u32, clen: u32, frag: u32): bool
+	local pidx = (pidx_lvl >> 32) as u32
+	local lvl = (pidx_lvl & 0xffffffff) as u32
+	local k: u32 = 0
+	while k < clen do
+		local saved = cands[k]
+		if saved == abi.ID_NONE then
+			k = k + 1
+			continue
+		end
+		// Never drop the last remaining literal unless false itself is blocked!
+		cands[k] = abi.ID_NONE
+		local keep_dropped = false
+		if _chc_check_init_blocked(sess, sys, pidx, cands as *const u32, clen, frag) == abi.STATUS_UNSAT then
+			if (lvl == 0) or (_chc_check_rel_ind(sess, sys, pidx_lvl, cands as *const u32, clen, frag) == abi.STATUS_UNSAT) then
+				keep_dropped = true
+			end
+		end
+		if not keep_dropped then
+			cands[k] = saved
+		end
+		k = k + 1
+	end
+	return true
+end
+
+// Standalone Independent 3-Clause Fixpoint Verifier: certifies Init => Inv, Inv /\ Trans => Inv', Inv /\ Bad => false!
+// Returns true ONLY iff EVERY rule in `sys` is proved UNSAT under `F_{fix_lvl}`!
+function _chc_verify_fixpoint(sess: *abi.SmtSession, sys: *const chc.ChcSystem, fix_lvl: u32, frag: u32): bool
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local rules = sys.*.rules as *const chc.ChcRule
+	local batoms = sys.*.body_atoms as *const chc.ChcAtom
+	local aargs = sys.*.atom_args as *const u32
+
+	local q_p: u64 = 0
+	local q_cap: u32 = 0
+	defer seg.seg_free(a, q_p as *u8)
+
+	local i: u32 = 0
+	while i < sys.*.rules_len do
+		local r = rules[i]
+		local need = r.body_len + 2
+		if not _grow_arr(a, &q_p, &q_cap, need, 4) then
+			return false
+		end
+		local qw = q_p as *u32
+		local qlen: u32 = 0
+		qw[qlen] = r.phi_tid
+		qlen = qlen + 1
+		local bi: u32 = 0
+		while bi < r.body_len do
+			local ba = batoms[r.body_off + bi]
+			local ff = chc.frame_formula(sys, ba.pred_idx, fix_lvl, &aargs[ba.args_off], ba.args_len)
+			if ff == abi.ID_NONE then
+				return false
+			end
+			qw[qlen] = ff
+			qlen = qlen + 1
+			bi = bi + 1
+		end
+		if (r.kind == chc.RULE_INIT) or (r.kind == chc.RULE_TRANS) then
+			local hf = chc.frame_formula(sys, r.head_pred, fix_lvl, &aargs[r.head_a_off], r.head_a_len)
+			local nhf = ast.mk_not(actx, hf)
+			if (hf == abi.ID_NONE) or (nhf == abi.ID_NONE) then
+				return false
+			end
+			qw[qlen] = nhf
+			qlen = qlen + 1
+		end
+		local st = _chc_solve_isolated(sess, qw as *const u32, qlen, frag)
+		if st ~= abi.STATUS_UNSAT then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+// Master M9C CHC (HORN) PDR / IC3 Engine!
+function _run_chc_check_sat(sess: *abi.SmtSession): u64
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sys: chc.ChcSystem
+	chc.init(&sys, a, actx)
+	defer chc.destroy(&sys)
+
+	// 1. Register all declared uninterpreted Bool predicates; fail closed if any non-Bool uninterpreted constant/function exists!
+	local fds = sess.*.fun_decls as *const abi.FunDecl
+	local psorts = sess.*.fun_param_sorts as *const u32
+	local fi: u32 = 0
+	while fi < sess.*.fun_decls_len do
+		if fds[fi].is_defined == 0 then
+			if fds[fi].ret_sort ~= actx.*.bool_sort then
+				// Free global non-Bool constants/functions are not pure HORN predicates -> fail closed!
+				return abi.STATUS_UNKNOWN
+			end
+			local p_ptr: *const u32 = 0 as *const u32
+			if fds[fi].arity > 0 then
+				p_ptr = &psorts[fds[fi].params_off]
+			end
+			if not chc.add_pred(&sys, fds[fi].sym, p_ptr, fds[fi].arity) then
+				return abi.STATUS_UNKNOWN
+			end
+		end
+		fi = fi + 1
+	end
+
+	// 2. Parse & normalize every assertion into a Constrained Horn Clause!
+	local asrts = sess.*.asserts as *const u32
+	local ai: u32 = 0
+	while ai < sess.*.asserts_len do
+		if not chc.add_rule_assertion(&sys, asrts[ai]) then
+			return abi.STATUS_UNKNOWN
+		end
+		ai = ai + 1
+	end
+	if sys.rules_len == 0 then
+		// Vacuously satisfiable: set every predicate to true!
+		if sys.preds_len > 0 then
+			if not _grow_arr(a, &sess.*.chc_preds, &sess.*.chc_preds_cap, sys.preds_len, sizeof(abi.ChcModelEntry)) then
+				return abi.STATUS_UNKNOWN
+			end
+			local cp = sess.*.chc_preds as *abi.ChcModelEntry
+			local preds = sys.preds as *const chc.ChcPred
+			local pi: u32 = 0
+			while pi < sys.preds_len do
+				cp[pi].sym = preds[pi].sym
+				cp[pi].arity = preds[pi].arity
+				cp[pi].body_tid = actx.*.true_term
+				cp[pi]._pad = 0
+				pi = pi + 1
+			end
+			sess.*.chc_preds_len = sys.preds_len
+		end
+		return abi.STATUS_SAT
+	end
+
+	// 3. Classify background theory fragment across ALL rule constraints + check linearity!
+	local phis_ptr = seg.seg_alloc(a, (sys.rules_len as usize) * 4)
+	if (phis_ptr as u64) == 0 then
+		return abi.STATUS_UNKNOWN
+	end
+	local phis = phis_ptr as *u32
+	local rules = sys.rules as *const chc.ChcRule
+	local all_linear = true
+	local ri: u32 = 0
+	while ri < sys.rules_len do
+		phis[ri] = rules[ri].phi_tid
+		if rules[ri].body_len > 1 then
+			all_linear = false
+		end
+		ri = ri + 1
+	end
+	local qa_dummy: quant.QuantArena
+	quant.init(&qa_dummy, a, actx)
+	local frag = _classify_quant_frag(actx, phis as *const u32, sys.rules_len, &qa_dummy, false)
+	quant.destroy(&qa_dummy)
+	seg.seg_free(a, phis_ptr)
+	// Also check predicate argument sorts to distinguish pure-Bool phis with Int/Real/BV/Bool state vars!
+	if frag == OPT_FRAG_UF then
+		local all_phi_bool = true
+		local bpi: u32 = 0
+		while bpi < sys.rules_len do
+			if not ast.term_is_pure_bool(actx, rules[bpi].phi_tid) then
+				all_phi_bool = false
+				break
+			end
+			bpi = bpi + 1
+		end
+		local has_uninterp_ps = false
+		local ps_all = sys.pred_sorts as *const u32
+		local psi: u32 = 0
+		while psi < sys.pred_sorts_l do
+			local sk = (actx.*.sorts as *const abi.SortNode)[ps_all[psi]].kind
+			if (sk == abi.SORT_INT) or (sk == abi.SORT_REAL) then
+				frag = OPT_FRAG_ARITH
+				break
+			elseif sk == abi.SORT_BITVEC then
+				frag = OPT_FRAG_BOOL_BV
+				break
+			elseif sk ~= abi.SORT_BOOL then
+				has_uninterp_ps = true
+			end
+			psi = psi + 1
+		end
+		if (frag == OPT_FRAG_UF) and all_phi_bool and (not has_uninterp_ps) then
+			frag = OPT_FRAG_BOOL_BV
+		end
+	end
+	if (frag ~= OPT_FRAG_ARITH) and (frag ~= OPT_FRAG_BOOL_BV) and (frag ~= OPT_FRAG_ABV) then
+		return abi.STATUS_UNKNOWN
+	end
+
+	// 4. Check immediate FACT_QUERY (`phi => false`) rules!
+	ri = 0
+	while ri < sys.rules_len do
+		if rules[ri].kind == chc.RULE_FACT_QUERY then
+			local fst = _chc_solve_isolated(sess, &rules[ri].phi_tid, 1, frag)
+			if fst == abi.STATUS_SAT then
+				return abi.STATUS_UNSAT
+			elseif fst ~= abi.STATUS_UNSAT then
+				return abi.STATUS_UNKNOWN
+			end
+		end
+		ri = ri + 1
+	end
+
+	// 5. Fast check: is `true` for every predicate already a valid inductive invariant?
+	if _chc_verify_fixpoint(sess, &sys, 0, frag) then
+		if sys.preds_len > 0 then
+			if not _grow_arr(a, &sess.*.chc_preds, &sess.*.chc_preds_cap, sys.preds_len, sizeof(abi.ChcModelEntry)) then
+				return abi.STATUS_UNKNOWN
+			end
+			local cp = sess.*.chc_preds as *abi.ChcModelEntry
+			local preds = sys.preds as *const chc.ChcPred
+			local pi: u32 = 0
+			while pi < sys.preds_len do
+				cp[pi].sym = preds[pi].sym
+				cp[pi].arity = preds[pi].arity
+				cp[pi].body_tid = actx.*.true_term
+				cp[pi]._pad = 0
+				pi = pi + 1
+			end
+			sess.*.chc_preds_len = sys.preds_len
+		end
+		return abi.STATUS_SAT
+	end
+
+	// 6. IC3 / PDR Frontier Loop (`frontier = 1, 2, ..., 32`)!
+	local batoms = sys.body_atoms as *const chc.ChcAtom
+	local aargs = sys.atom_args as *const u32
+	local frontier: u32 = 1
+	local total_steps: u32 = 0
+	while (frontier <= 32) and (total_steps < 96) do
+		sys.frontier = frontier
+		// 6a. Check every RULE_QUERY against current frontier `F_{frontier}`!
+		local found_bad = false
+		ri = 0
+		while ri < sys.rules_len do
+			local r = rules[ri]
+			if r.kind == chc.RULE_QUERY then
+				local qlen = r.body_len + 1
+				local qp = seg.seg_alloc(a, (qlen as usize) * 4)
+				if (qp as u64) == 0 then
+					return abi.STATUS_UNKNOWN
+				end
+				local qw = qp as *u32
+				qw[0] = r.phi_tid
+				local bi: u32 = 0
+				local ok_f = true
+				while bi < r.body_len do
+					local ba = batoms[r.body_off + bi]
+					local ff = chc.frame_formula(&sys, ba.pred_idx, frontier, &aargs[ba.args_off], ba.args_len)
+					if ff == abi.ID_NONE then
+						ok_f = false
+						break
+					end
+					local qidx1: u32 = bi + 1
+					qw[qidx1] = ff
+					bi = bi + 1
+				end
+				if not ok_f then
+					seg.seg_free(a, qp)
+					return abi.STATUS_UNKNOWN
+				end
+				if not scope_push(sess, 1) then
+					seg.seg_free(a, qp)
+					return abi.STATUS_UNKNOWN
+				end
+				local qst = _solve_quant_ground(sess, qw as *const u32, qlen, frag, true)
+				seg.seg_free(a, qp)
+				if qst == abi.STATUS_SAT then
+					// Extract bad-state cube for body atom 0!
+					local ba0 = batoms[r.body_off]
+					local c_p: u64 = 0
+					local c_len: u32 = 0
+					local ok_c = _chc_extract_cands(sess, &sys, ((ba0.pred_idx as u64) << 32) | (frag as u64), &aargs[ba0.args_off], &c_p, &c_len)
+					local _p = scope_pop(sess, 1)
+					if not ok_c then
+						return abi.STATUS_UNKNOWN
+					end
+					local pushed = chc.push_oblig(&sys, ba0.pred_idx, frontier, c_p as *const u32, c_len, 0)
+					seg.seg_free(a, c_p as *u8)
+					if not pushed then
+						return abi.STATUS_UNKNOWN
+					end
+					found_bad = true
+					break
+				end
+				local _p2 = scope_pop(sess, 1)
+				if qst ~= abi.STATUS_UNSAT then
+					return abi.STATUS_UNKNOWN
+				end
+			end
+			ri = ri + 1
+		end
+
+		// 6b. Discharge all Proof Obligations in Queue!
+		if found_bad then
+			local ob: chc.ChcOblig
+			while chc.pop_min_oblig(&sys, &ob) do
+				total_steps = total_steps + 1
+				if total_steps >= 96 then
+					return abi.STATUS_UNKNOWN
+				end
+				local ob_lits = &(sys.oblig_lits as *const u32)[ob.cube_off]
+				// First check Initiation (`F_0`): does any RULE_INIT reach `ob`?
+				local ist = _chc_check_init_blocked(sess, &sys, ob.pred_idx, ob_lits, ob.cube_len, frag)
+				if ist == abi.STATUS_SAT then
+					// Concrete counterexample trace reached Init!
+					if all_linear then
+						return abi.STATUS_UNSAT
+					end
+					return abi.STATUS_UNKNOWN
+				elseif ist ~= abi.STATUS_UNSAT then
+					return abi.STATUS_UNKNOWN
+				end
+
+				// Check if `ob` is blocked in 1 step from `F_{ob.level - 1}` across all RULE_TRANS into `ob.pred_idx`!
+				local prev_lvl: u32 = ob.level - 1
+				local pred_found = false
+				local rj: u32 = 0
+				while rj < sys.rules_len do
+					local r = rules[rj]
+					if (r.kind == chc.RULE_TRANS) and (r.head_pred == ob.pred_idx) then
+						local cb_head = chc.mk_cube_subst(&sys, ob.pred_idx, ob_lits, ob.cube_len, &aargs[r.head_a_off], r.head_a_len)
+						if cb_head == abi.ID_NONE then
+							return abi.STATUS_UNKNOWN
+						end
+						local qlen = r.body_len + 2
+						local qp = seg.seg_alloc(a, (qlen as usize) * 4)
+						if (qp as u64) == 0 then
+							return abi.STATUS_UNKNOWN
+						end
+						local qw = qp as *u32
+						qw[0] = r.phi_tid
+						qw[1] = cb_head
+						local bi: u32 = 0
+						local ok_f = true
+						while bi < r.body_len do
+							local ba = batoms[r.body_off + bi]
+							local ff = chc.frame_formula(&sys, ba.pred_idx, prev_lvl, &aargs[ba.args_off], ba.args_len)
+							if ff == abi.ID_NONE then
+								ok_f = false
+								break
+							end
+							local qidx2: u32 = bi + 2
+							qw[qidx2] = ff
+							bi = bi + 1
+						end
+						if not ok_f then
+							seg.seg_free(a, qp)
+							return abi.STATUS_UNKNOWN
+						end
+						if not scope_push(sess, 1) then
+							seg.seg_free(a, qp)
+							return abi.STATUS_UNKNOWN
+						end
+						local tst = _solve_quant_ground(sess, qw as *const u32, qlen, frag, true)
+						seg.seg_free(a, qp)
+						if tst == abi.STATUS_SAT then
+							// Found concrete predecessor state — extract cube BEFORE popping scope!
+							local ba0 = batoms[r.body_off]
+							local pc_p: u64 = 0
+							local pc_len: u32 = 0
+							local ok_pc = _chc_extract_cands(sess, &sys, ((ba0.pred_idx as u64) << 32) | (frag as u64), &aargs[ba0.args_off], &pc_p, &pc_len)
+							local _p4 = scope_pop(sess, 1)
+							if not ok_pc then
+								return abi.STATUS_UNKNOWN
+							end
+							if prev_lvl == 0 then
+								// Check if predecessor itself is in Init -> GENUINE COUNTEREXAMPLE!
+								local pist = _chc_check_init_blocked(sess, &sys, ba0.pred_idx, pc_p as *const u32, pc_len, frag)
+								if pist == abi.STATUS_SAT then
+									seg.seg_free(a, pc_p as *u8)
+									if all_linear then
+										return abi.STATUS_UNSAT
+									end
+									return abi.STATUS_UNKNOWN
+								elseif pist == abi.STATUS_UNSAT then
+									// Predecessor is NOT in Init — generalize & block predecessor at level 0!
+									local _g0 = _chc_mic_generalize(sess, &sys, ((ba0.pred_idx as u64) << 32), pc_p as *u32, pc_len, frag)
+									local lem0 = chc.mk_blocking_lemma(actx, pc_p as *const u32, pc_len, a)
+									seg.seg_free(a, pc_p as *u8)
+									if (lem0 == abi.ID_NONE) or (not chc.add_lemma(&sys, ba0.pred_idx, 0, lem0)) then
+										return abi.STATUS_UNKNOWN
+									end
+									// Re-push `ob` at its same level now that F_0 is strengthened (guard cube_len == 0 for 0-arity preds!)
+									local ok_r0 = false
+									if ob.cube_len == 0 then
+										ok_r0 = chc.push_oblig(&sys, ob.pred_idx, ob.level, 0 as *const u32, 0, ob.depth)
+									else
+										local ob_re0 = seg.seg_alloc(a, (ob.cube_len as usize) * 4)
+										if (ob_re0 as u64) == 0 then
+											return abi.STATUS_UNKNOWN
+										end
+										local ore0 = ob_re0 as *u32
+										local ol_r0 = &(sys.oblig_lits as *const u32)[ob.cube_off]
+										local oi0: u32 = 0
+										while oi0 < ob.cube_len do
+											ore0[oi0] = ol_r0[oi0]
+											oi0 = oi0 + 1
+										end
+										ok_r0 = chc.push_oblig(&sys, ob.pred_idx, ob.level, ore0 as *const u32, ob.cube_len, ob.depth)
+										seg.seg_free(a, ob_re0)
+									end
+									if not ok_r0 then
+										return abi.STATUS_UNKNOWN
+									end
+									pred_found = true
+									break
+								else
+									seg.seg_free(a, pc_p as *u8)
+									return abi.STATUS_UNKNOWN
+								end
+							else
+								// Push predecessor at `prev_lvl`, and re-queue `ob` at `ob.level` (copy `ob` lits BEFORE push_oblig realloc!)
+								local ok_p2 = false
+								if ob.cube_len == 0 then
+									local ok_p1 = chc.push_oblig(&sys, ba0.pred_idx, prev_lvl, pc_p as *const u32, pc_len, ob.depth + 1)
+									seg.seg_free(a, pc_p as *u8)
+									if ok_p1 then
+										ok_p2 = chc.push_oblig(&sys, ob.pred_idx, ob.level, 0 as *const u32, 0, ob.depth)
+									end
+								else
+									local ob_re1 = seg.seg_alloc(a, (ob.cube_len as usize) * 4)
+									if (ob_re1 as u64) == 0 then
+										seg.seg_free(a, pc_p as *u8)
+										return abi.STATUS_UNKNOWN
+									end
+									local ore1 = ob_re1 as *u32
+									local ol_r1 = &(sys.oblig_lits as *const u32)[ob.cube_off]
+									local oi1: u32 = 0
+									while oi1 < ob.cube_len do
+										ore1[oi1] = ol_r1[oi1]
+										oi1 = oi1 + 1
+									end
+									local ok_p1 = chc.push_oblig(&sys, ba0.pred_idx, prev_lvl, pc_p as *const u32, pc_len, ob.depth + 1)
+									seg.seg_free(a, pc_p as *u8)
+									if ok_p1 then
+										ok_p2 = chc.push_oblig(&sys, ob.pred_idx, ob.level, ore1 as *const u32, ob.cube_len, ob.depth)
+									end
+									seg.seg_free(a, ob_re1)
+								end
+								if not ok_p2 then
+									return abi.STATUS_UNKNOWN
+								end
+								pred_found = true
+								break
+							end
+						end
+						local _p5 = scope_pop(sess, 1)
+						if tst ~= abi.STATUS_UNSAT then
+							return abi.STATUS_UNKNOWN
+						end
+					end
+					rj = rj + 1
+				end
+
+				if not pred_found then
+					// `ob` is BLOCKED at `ob.level`! Run MIC inductive generalization & add lemma `not(gen_cube)`!
+					local lem: u32 = abi.ID_NONE
+					if ob.cube_len == 0 then
+						lem = actx.*.false_term
+					else
+						local gbuf_ptr = seg.seg_alloc(a, (ob.cube_len as usize) * 4)
+						if (gbuf_ptr as u64) == 0 then
+							return abi.STATUS_UNKNOWN
+						end
+						local gbuf = gbuf_ptr as *u32
+						local gi: u32 = 0
+						while gi < ob.cube_len do
+							gbuf[gi] = ob_lits[gi]
+							gi = gi + 1
+						end
+						local _gm = _chc_mic_generalize(sess, &sys, ((ob.pred_idx as u64) << 32) | (ob.level as u64), gbuf, ob.cube_len, frag)
+						lem = chc.mk_blocking_lemma(actx, gbuf as *const u32, ob.cube_len, a)
+						seg.seg_free(a, gbuf_ptr)
+					end
+					if (lem == abi.ID_NONE) or (not chc.add_lemma(&sys, ob.pred_idx, ob.level, lem)) then
+						return abi.STATUS_UNKNOWN
+					end
+					// Also push obligation forward if `ob.level < frontier` so frontier gets strengthened too!
+					if ob.level < frontier then
+						local ok_r2 = false
+						if ob.cube_len == 0 then
+							ok_r2 = chc.push_oblig(&sys, ob.pred_idx, ob.level + 1, 0 as *const u32, 0, ob.depth)
+						else
+							local ob_re2 = seg.seg_alloc(a, (ob.cube_len as usize) * 4)
+							if (ob_re2 as u64) == 0 then
+								return abi.STATUS_UNKNOWN
+							end
+							local ore2 = ob_re2 as *u32
+							local ol_r2 = &(sys.oblig_lits as *const u32)[ob.cube_off]
+							local oi2: u32 = 0
+							while oi2 < ob.cube_len do
+								ore2[oi2] = ol_r2[oi2]
+								oi2 = oi2 + 1
+							end
+							ok_r2 = chc.push_oblig(&sys, ob.pred_idx, ob.level + 1, ore2 as *const u32, ob.cube_len, ob.depth)
+							seg.seg_free(a, ob_re2)
+						end
+						if not ok_r2 then
+							return abi.STATUS_UNKNOWN
+						end
+					end
+				end
+			end
+			continue
+		end
+
+		// 6c. No bad state at `F_{frontier}`! Propagate lemmas forward & check for inductive fixpoint `F_i == F_{i+1}`!
+		local lvl_p: u32 = 0
+		while lvl_p <= frontier do
+			local all_pushed = true
+			local has_any = false
+			local li: u32 = 0
+			while li < sys.lemmas_len do
+				local lm = (sys.lemmas as *chc.ChcLemma)[li]
+				if lm.level == lvl_p then
+					has_any = true
+					// Test if `lm` holds at `lvl_p + 1` (i.e. `not(lm)` is unreachable in 1 step from `F_{lvl_p}`)!
+					local nlm = ast.mk_not(actx, lm.lemma_tid)
+					if nlm == abi.ID_NONE then
+						return abi.STATUS_UNKNOWN
+					end
+					local c1: [1]u32
+					c1[0] = nlm
+					if _chc_check_rel_ind(sess, &sys, ((lm.pred_idx as u64) << 32) | ((lvl_p + 1) as u64), &c1[0], 1, frag) == abi.STATUS_UNSAT then
+						local lms = sys.lemmas as *chc.ChcLemma
+						lms[li].level = lvl_p + 1
+					else
+						all_pushed = false
+					end
+				end
+				li = li + 1
+			end
+			// Fixpoint candidate: EVERY lemma at `lvl_p` pushed to `lvl_p + 1` -> run independent 3-clause verifier!
+			if all_pushed and (has_any or (lvl_p >= 1)) then
+				if _chc_verify_fixpoint(sess, &sys, lvl_p + 1, frag) then
+					// SYNTHESIZED INDUCTIVE INVARIANT 100% CERTIFIED!!
+					if sys.preds_len > 0 then
+						if not _grow_arr(a, &sess.*.chc_preds, &sess.*.chc_preds_cap, sys.preds_len, sizeof(abi.ChcModelEntry)) then
+							return abi.STATUS_UNKNOWN
+						end
+						local cp = sess.*.chc_preds as *abi.ChcModelEntry
+						local preds = sys.preds as *const chc.ChcPred
+						local pi: u32 = 0
+						while pi < sys.preds_len do
+							local btid = chc.build_invariant_body(&sys, pi, lvl_p + 1)
+							if btid == abi.ID_NONE then
+								return abi.STATUS_UNKNOWN
+							end
+							cp[pi].sym = preds[pi].sym
+							cp[pi].arity = preds[pi].arity
+							cp[pi].body_tid = btid
+							cp[pi]._pad = 0
+							pi = pi + 1
+						end
+						sess.*.chc_preds_len = sys.preds_len
+					end
+					return abi.STATUS_SAT
+				end
+			end
+			lvl_p = lvl_p + 1
+		end
+		frontier = frontier + 1
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+// ============================================================================
 // check-sat, check-sat-assuming & Mandatory Model Self-Verification
 // ============================================================================
 
@@ -4712,7 +5618,29 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		tstr.invalidate_model(sess.*.str_st as *abi.StrState)
 	end
 
+	sess.*.chc_preds_len = 0
 	if sess.*.oom ~= 0 then
+		sess.*.last_status = abi.STATUS_UNKNOWN
+		local _ = hsh.out_cstr(out, &s_unk[0])
+		return abi.STATUS_UNKNOWN
+	end
+
+	// M9C Constrained Horn Clauses (HORN) PDR / IC3 dispatch!
+	if (sess.*.logic == 21) and (num_assumps == 0) and (sess.*.objs_len == 0) and (sess.*.softs_len == 0) and (sess.*.named_len == 0) then
+		if sess.*.drat_proof ~= 0 then
+			local dp_c = sess.*.drat_proof as *abi.DratProof
+			dp_c.*.steps_len = 0
+		end
+		local cst = _run_chc_check_sat(sess)
+		if cst == abi.STATUS_SAT then
+			sess.*.last_status = abi.STATUS_SAT
+			local _ = hsh.out_cstr(out, &s_sat[0])
+			return abi.STATUS_SAT
+		elseif cst == abi.STATUS_UNSAT then
+			sess.*.last_status = abi.STATUS_UNSAT
+			local _ = hsh.out_cstr(out, &s_unsat[0])
+			return abi.STATUS_UNSAT
+		end
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
@@ -4742,6 +5670,10 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		qi_b = qi_b + 1
 	end
 	if has_quant then
+		if sess.*.drat_proof ~= 0 then
+			local dp_q = sess.*.drat_proof as *abi.DratProof
+			dp_q.*.steps_len = 0
+		end
 		// Save assumption TermIds & preserve arith non_linear_seen across assumption-only quantified calls!
 		local a_q = sess.*.alloc as *seg.SegAlloc
 		sess.*.last_assumps_len = 0
@@ -6262,6 +7194,58 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 		return false
 	end
 
+	// M9C CHC (HORN) synthesized inductive invariant model emitter!
+	if sess.*.chc_preds_len > 0 then
+		local cpreds = sess.*.chc_preds as *const abi.ChcModelEntry
+		local ci: u32 = 0
+		while ci < sess.*.chc_preds_len do
+			local ce = cpreds[ci]
+			if not hsh.out_cstr(out, &s_df[0]) then
+				return false
+			end
+			local np, nl = ast.sym_bytes(actx, ce.sym)
+			if (not hsh.out_smt_sym(out, np, nl)) or (not hsh.out_byte(out, 32)) or (not hsh.out_byte(out, 40)) then
+				return false
+			end
+			// Look up parameter sorts in fun_decls
+			local fdi: u32 = 0
+			local ffound: u32 = abi.ID_NONE
+			while fdi < sess.*.fun_decls_len do
+				if (fds[fdi].sym == ce.sym) and (fds[fdi].arity == ce.arity) then
+					ffound = fdi
+					break
+				end
+				fdi = fdi + 1
+			end
+			local pi: u32 = 0
+			while pi < ce.arity do
+				if pi > 0 then
+					if not hsh.out_byte(out, 32) then
+						return false
+					end
+				end
+				if (not hsh.out_cstr(out, &s_xarg[0])) or (not hsh.out_u64(out, pi as u64)) or (not hsh.out_byte(out, 32)) then
+					return false
+				end
+				if ffound ~= abi.ID_NONE then
+					if not _out_sort(out, actx, psorts[fds[ffound].params_off + pi], a) then
+						return false
+					end
+				end
+				if not hsh.out_byte(out, 41) then
+					return false
+				end
+				pi = pi + 1
+			end
+			local s_mb_chc = ") Bool "
+			if (not hsh.out_cstr(out, &s_mb_chc[0])) or (not alethe.fmt_term(actx, ce.body_tid, out, a)) or (not hsh.out_cstr(out, &s_end_nl[0])) then
+				return false
+			end
+			ci = ci + 1
+		end
+		return hsh.out_cstr(out, &s_close[0])
+	end
+
 	// 1. Collect all uninterpreted sorts referenced by declared functions/constants and emit universe elements
 	local sorts_len = actx.*.sorts_len
 	local seen_ptr: *u8 = 0 as *u8
@@ -7054,6 +8038,95 @@ export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *a
 	return false
 end
 
+// Lightweight SAT+Theory subset check for deletion-based MUS unsat-core minimization!
+// Returns STATUS_UNSAT iff `assumps[0..num_a-1]` is provably unsatisfiable under the active theory.
+function _solve_mus_subset(sess: *abi.SmtSession, assumps: *const u32, num_a: u32, frag: u32): u64
+	local sctx = sess.*.sat as *abi.SatSolver
+	local bus = sess.*.bus as *abi.TheoryBus
+	tbus.invalidate_model(bus)
+	if sess.*.dt ~= 0 then
+		tdt.invalidate_model(sess.*.dt as *abi.DtState)
+	end
+	if frag == OPT_FRAG_BOOL_BV then
+		return sat.solve_with_assumptions(sctx, assumps, num_a)
+	elseif (frag == OPT_FRAG_ABV) or (frag == OPT_FRAG_FP) then
+		local arr_st = sess.*.arr as *abi.ArrState
+		local fp_st = sess.*.fp as *abi.FpState
+		if (frag == OPT_FRAG_FP) and (fp_st.*.unsupported ~= 0) then
+			return abi.STATUS_UNKNOWN
+		end
+		while true do
+			local st = sat.solve_with_assumptions(sctx, assumps, num_a)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local ares = tarr.check_and_refine(arr_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+			if ares == abi.ARR_REFINED then
+				continue
+			elseif ares == abi.ARR_SAT then
+				return abi.STATUS_SAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	elseif frag == OPT_FRAG_ARITH then
+		local arith_st = sess.*.arith as *abi.ArithState
+		if arith_st.*.non_linear_seen ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		tarith.begin_check(arith_st)
+		while true do
+			local st = sat.solve_with_assumptions(sctx, assumps, num_a)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local ares = tarith.check_and_refine(arith_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+			if ares == abi.ARITH_REFINED then
+				continue
+			elseif ares == abi.ARITH_SAT then
+				return abi.STATUS_SAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	elseif (frag == OPT_FRAG_UF) or (frag == OPT_FRAG_DT) then
+		local dt_st = sess.*.dt as *abi.DtState
+		while true do
+			local st = sat.solve_with_assumptions(sctx, assumps, num_a)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local svals = sat.model_ptr(sctx)
+			local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+			if tres == abi.BUS_CONFLICT then
+				local larr = bus.*.lemma as *const u32
+				local pos: u32 = 0
+				local llen = bus.*.lemma_len
+				while pos < llen do
+					local cl_len = larr[pos]
+					pos = pos + 1
+					if ((pos + cl_len) > llen) or (not _sat_add(sess, &larr[pos], cl_len)) then
+						return abi.STATUS_UNKNOWN
+					end
+					pos = pos + cl_len
+				end
+				continue
+			elseif tres == abi.BUS_SAT then
+				if frag == OPT_FRAG_DT then
+					local dtres = tdt.check_and_propagate(dt_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+					if (dtres == abi.DT_CONFLICT) or (dtres == abi.DT_SPLIT) then
+						continue
+					elseif dtres == abi.DT_SAT then
+						return abi.STATUS_SAT
+					end
+					return abi.STATUS_UNKNOWN
+				end
+				return abi.STATUS_SAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	return abi.STATUS_UNKNOWN
+end
+
 export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
 	if sess.*.produce_cores == 0 then
 		local em0 = "unsat core generation is not enabled"
@@ -7065,11 +8138,160 @@ export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
 		emit_error(sess, &em[0])
 		return false
 	end
+	local a = sess.*.alloc as *seg.SegAlloc
 	local out = sess.*.out as *abi.OutBuf
-	local actx = sess.*.ast as *const abi.AstContext
-	local sctx = sess.*.sat as *const abi.SatSolver
+	local actx = sess.*.ast as *abi.AstContext
+	local sctx = sess.*.sat as *abi.SatSolver
 	local core_ptr, core_len = sat.unsat_core_ptr(sctx)
 	local narr = sess.*.named as *const abi.NamedAssert
+
+	// Collect deduplicated candidate named assertion indices from SAT unsat core!
+	local c_ptr: *u8 = 0 as *u8
+	local kept_ptr: *u8 = 0 as *u8
+	local c_len: u32 = 0
+	if (core_len > 0) and (sess.*.named_len > 0) then
+		c_ptr = seg.seg_alloc(a, (sess.*.named_len as usize) * 4)
+		kept_ptr = seg.seg_alloc(a, sess.*.named_len as usize)
+		if ((c_ptr as u64) == 0) or ((kept_ptr as u64) == 0) then
+			seg.seg_free(a, c_ptr)
+			seg.seg_free(a, kept_ptr)
+			sess.*.oom = 1
+			local eo0 = "out of memory formatting unsat core"
+			emit_error(sess, &eo0[0])
+			return false
+		end
+		local cands = c_ptr as *u32
+		local kept = kept_ptr as *u8
+		local ci: u32 = 0
+		while ci < core_len do
+			local alit = core_ptr[ci]
+			local nj: u32 = 0
+			while nj < sess.*.named_len do
+				if narr[nj].act_lit == alit then
+					local dup = false
+					local dk: u32 = 0
+					while dk < c_len do
+						if cands[dk] == nj then
+							dup = true
+							break
+						end
+						dk = dk + 1
+					end
+					if not dup then
+						cands[c_len] = nj
+						kept[c_len] = 1
+						c_len = c_len + 1
+					end
+					break
+				end
+				nj = nj + 1
+			end
+			ci = ci + 1
+		end
+	end
+	defer seg.seg_free(a, c_ptr)
+	defer seg.seg_free(a, kept_ptr)
+
+	// M9C Deletion-Based MUS Minimization: drop every redundant :named assertion while preserving UNSAT!
+	if (sess.*.minimal_cores ~= 0) and (c_len > 1) then
+		local frag: u32 = 0
+		local all_b = (sess.*.non_bool_cnt == 0)
+		local all_bv = (sess.*.non_bv_cnt == 0)
+		local all_abv = (sess.*.non_abv_cnt == 0)
+		local all_ar = (sess.*.non_arith_cnt == 0)
+		local all_fp = (sess.*.non_fp_cnt == 0)
+		local all_dt = (sess.*.non_dt_cnt == 0)
+		local all_uf = (sess.*.non_uf_cnt == 0)
+		local la = sess.*.last_assumps as *const u32
+		local li: u32 = 0
+		while li < sess.*.last_assumps_len do
+			if not ast.term_is_pure_bool(actx, la[li]) then
+				all_b = false
+			end
+			if not ast.term_is_pure_bv(actx, la[li]) then
+				all_bv = false
+			end
+			if not ast.term_is_pure_abv(actx, la[li]) then
+				all_abv = false
+			end
+			if not ast.term_is_pure_arith(actx, la[li]) then
+				all_ar = false
+			end
+			if not ast.term_is_pure_fp(actx, la[li]) then
+				all_fp = false
+			end
+			if not ast.term_is_pure_dt(actx, la[li]) then
+				all_dt = false
+			end
+			if not ast.term_is_pure_uf(actx, la[li]) then
+				all_uf = false
+			end
+			li = li + 1
+		end
+		if all_b or all_bv then
+			frag = OPT_FRAG_BOOL_BV
+		elseif all_abv then
+			frag = OPT_FRAG_ABV
+		elseif all_fp then
+			frag = OPT_FRAG_FP
+		elseif all_ar then
+			frag = OPT_FRAG_ARITH
+		elseif all_dt then
+			frag = OPT_FRAG_DT
+		elseif all_uf then
+			frag = OPT_FRAG_UF
+		end
+		if frag ~= 0 then
+			local fix_n = sess.*.last_assumps_len
+			local tr_ptr = seg.seg_alloc(a, ((fix_n + c_len) as usize) * 4)
+			if (tr_ptr as u64) ~= 0 then
+				local tr = tr_ptr as *u32
+				local ok_fix = true
+				li = 0
+				while li < fix_n do
+					local flit = _tseitin_encode(sess, la[li])
+					if flit == abi.LIT_NONE then
+						ok_fix = false
+						break
+					end
+					tr[li] = flit
+					li = li + 1
+				end
+				if ok_fix then
+					local cands = c_ptr as *const u32
+					local kept = kept_ptr as *u8
+					local k: u32 = 0
+					while k < c_len do
+						local tlen = fix_n
+						local m: u32 = 0
+						while m < c_len do
+							if (m ~= k) and (kept[m] ~= 0) then
+								tr[tlen] = narr[cands[m]].act_lit
+								tlen = tlen + 1
+							end
+							m = m + 1
+						end
+						if _solve_mus_subset(sess, tr as *const u32, tlen, frag) == abi.STATUS_UNSAT then
+							kept[k] = 0
+						end
+						k = k + 1
+					end
+					// Restore `sctx.unsat_core` to the EXACT minimized MUS so repeated `(get-unsat-core)` calls stay idempotent!
+					local flen = fix_n
+					local fm: u32 = 0
+					while fm < c_len do
+						if kept[fm] ~= 0 then
+							tr[flen] = narr[cands[fm]].act_lit
+							flen = flen + 1
+						end
+						fm = fm + 1
+					end
+					local _restore = _solve_mus_subset(sess, tr as *const u32, flen, frag)
+				end
+				seg.seg_free(a, tr_ptr)
+			end
+		end
+	end
 
 	if not hsh.out_byte(out, 40) then
 		sess.*.oom = 1
@@ -7078,12 +8300,12 @@ export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
 		return false
 	end
 	local printed: u32 = 0
-	local i: u32 = 0
-	while i < core_len do
-		local alit = core_ptr[i]
-		local j: u32 = 0
-		while j < sess.*.named_len do
-			if narr[j].act_lit == alit then
+	if c_len > 0 then
+		local cands = c_ptr as *const u32
+		local kept = kept_ptr as *const u8
+		local i: u32 = 0
+		while i < c_len do
+			if kept[i] ~= 0 then
 				if printed > 0 then
 					if not hsh.out_byte(out, 32) then
 						sess.*.oom = 1
@@ -7092,7 +8314,7 @@ export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
 						return false
 					end
 				end
-				local sptr, slen = ast.sym_bytes(actx, narr[j].sym)
+				local sptr, slen = ast.sym_bytes(actx, narr[cands[i]].sym)
 				if not hsh.out_smt_sym(out, sptr, slen) then
 					sess.*.oom = 1
 					local eo3 = "out of memory formatting unsat core"
@@ -7100,17 +8322,67 @@ export function cmd_get_unsat_core(sess: *abi.SmtSession): bool
 					return false
 				end
 				printed = printed + 1
-				break
 			end
-			j = j + 1
+			i = i + 1
 		end
-		i = i + 1
 	end
 	local close_nl = ")\n"
 	if not hsh.out_cstr(out, &close_nl[0]) then
 		sess.*.oom = 1
 		local eo4 = "out of memory formatting unsat core"
 		emit_error(sess, &eo4[0])
+		return false
+	end
+	return true
+end
+
+// M9C Alethe Proof Certificate Emitter (`(get-proof)`)
+export function cmd_get_proof(sess: *abi.SmtSession): bool
+	if sess.*.produce_proofs == 0 then
+		local em0 = "proof generation is not enabled"
+		emit_error(sess, &em0[0])
+		return false
+	end
+	if sess.*.last_status ~= abi.STATUS_UNSAT then
+		local em = "proof is not available"
+		emit_error(sess, &em[0])
+		return false
+	end
+	local a = sess.*.alloc as *seg.SegAlloc
+	local out = sess.*.out as *abi.OutBuf
+	local actx = sess.*.ast as *const abi.AstContext
+	local total = sess.*.asserts_len + sess.*.last_assumps_len
+	local all_ptr: *u8 = 0 as *u8
+	if total > 0 then
+		all_ptr = seg.seg_alloc(a, (total as usize) * 4)
+		if (all_ptr as u64) == 0 then
+			sess.*.oom = 1
+			local eo = "out of memory formatting proof"
+			emit_error(sess, &eo[0])
+			return false
+		end
+		local dst = all_ptr as *u32
+		local asrts = sess.*.asserts as *const u32
+		local i: u32 = 0
+		while i < sess.*.asserts_len do
+			dst[i] = asrts[i]
+			i = i + 1
+		end
+		local la = sess.*.last_assumps as *const u32
+		i = 0
+		while i < sess.*.last_assumps_len do
+			dst[sess.*.asserts_len + i] = la[i]
+			i = i + 1
+		end
+	end
+	defer seg.seg_free(a, all_ptr)
+	local drat_p: *const abi.DratProof = 0 as *const abi.DratProof
+	if (sess.*.drat_proof ~= 0) and (sess.*.scopes_len == 0) and (sess.*.named_len == 0) and (sess.*.last_assumps_len == 0) then
+		drat_p = sess.*.drat_proof as *const abi.DratProof
+	end
+	if not alethe.emit_proof(actx, all_ptr as *const u32, total, drat_p, out, a) then
+		local ef = "failed to construct or self-check Alethe proof"
+		emit_error(sess, &ef[0])
 		return false
 	end
 	return true

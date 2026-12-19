@@ -1,0 +1,873 @@
+// unown/opt/chc.hydro — Layer 1: Constrained Horn Clauses (HORN) Normalizer & PDR / IC3 State Structures
+// Features:
+//   - Standard SMT-LIB 2.6 HORN clause extraction from universally quantified assertions:
+//       INIT:       forall vars. (=> phi(vars) (P args))
+//       TRANS:      forall vars. (=> (and (P1 a1) ... (Pm am) phi(vars)) (Q b))
+//       QUERY:      forall vars. (=> (and (P1 a1) ... (Pm am) phi(vars)) false)
+//       FACT_QUERY: forall vars. (=> phi(vars) false)
+//   - Canonical predicate state-variable renaming (state_vars[0..arity-1] & next_vars[0..arity-1])
+//   - Monotone IC3 / PDR inductive frame storage `F_0, F_1, ..., F_k` with cube/lemma deduplication
+//   - Iterative Proof Obligation Priority Queue (state cube, predicate, frame level)
+//   - Synthesized inductive invariant AST builder over EXPR_PARAM(0..arity-1) for `(get-model)`!
+// Zero OS syscalls, zero global mutable state, zero artificial limits or caps.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/ast.asm" as ast
+
+const MAX_ITEMS: u32 = 0x1fffffff
+
+export const RULE_INIT: u32       = 11
+export const RULE_TRANS: u32      = 23
+export const RULE_QUERY: u32      = 37
+export const RULE_FACT_QUERY: u32 = 53
+
+// Declared HORN uninterpreted predicate (48 bytes)
+export struct ChcPred
+	sym:       u32
+	arity:     u32
+	sorts_off: u32 // offset into ChcSystem.pred_sorts
+	cur_off:   u32 // offset into ChcSystem.pred_cur_vars (canonical current-state EXPR_CONST TermIds)
+	nxt_off:   u32 // offset into ChcSystem.pred_nxt_vars (canonical next-state EXPR_CONST TermIds)
+	param_off: u32 // offset into ChcSystem.pred_params (EXPR_PARAM(0..arity-1) for define-fun model)
+end
+
+// Predicate occurrence inside a Horn rule body or head (16 bytes)
+export struct ChcAtom
+	pred_idx: u32
+	args_off: u32 // offset into ChcSystem.atom_args (TermIds over rule's skolemized vars!)
+	args_len: u32
+	_pad:     u32
+end
+
+// Normalized Constrained Horn Clause rule (32 bytes)
+export struct ChcRule
+	kind:        u32 // RULE_INIT / RULE_TRANS / RULE_QUERY / RULE_FACT_QUERY
+	body_off:    u32 // offset into ChcSystem.body_atoms
+	body_len:    u32 // number of predicate atoms in body (0 for INIT/FACT_QUERY, >= 1 for TRANS/QUERY)
+	head_pred:   u32 // pred_idx of head (abi.ID_NONE for QUERY/FACT_QUERY)
+	head_a_off:  u32 // offset into ChcSystem.atom_args for head args
+	head_a_len:  u32
+	phi_tid:     u32 // quantifier-free background constraint (Bool TermId over rule vars)
+	_pad:        u32
+end
+
+// Learned blocking lemma `not(cube)` in PDR frame sequence (16 bytes)
+// Each lemma is stored at `level` (meaning it holds in frames F_0 .. F_level; level = 0xffffffff means F_inf!)
+export struct ChcLemma
+	pred_idx:  u32
+	level:     u32
+	lemma_tid: u32 // Bool TermId over pred's canonical `cur_vars` (`not(cube)`)
+	_pad:      u32
+end
+
+// Proof obligation in IC3/PDR backward reachability queue (24 bytes)
+export struct ChcOblig
+	pred_idx: u32
+	level:    u32
+	cube_off: u32 // offset into ChcSystem.oblig_lits (Bool literal TermIds over pred's canonical `cur_vars`)
+	cube_len: u32
+	depth:    u32
+	_pad:     u32
+end
+
+// Caller-owned CHC / PDR workspace (zero globals)
+export struct ChcSystem
+	alloc:         u64
+	ast:           u64
+	seq:           u32
+	oom:           u32
+	preds:         u64 // *ChcPred
+	preds_len:     u32
+	preds_cap:     u32
+	pred_sorts:    u64 // *u32
+	pred_sorts_l:  u32
+	pred_sorts_c:  u32
+	pred_cur_vars: u64 // *u32
+	pred_nxt_vars: u64 // *u32
+	pred_params:   u64 // *u32
+	pred_vars_len: u32
+	pred_cur_cap:  u32
+	pred_nxt_cap:  u32
+	pred_par_cap:  u32
+	body_atoms:    u64 // *ChcAtom
+	body_atoms_l:  u32
+	body_atoms_c:  u32
+	atom_args:     u64 // *u32
+	atom_args_l:   u32
+	atom_args_c:   u32
+	rules:         u64 // *ChcRule
+	rules_len:     u32
+	rules_cap:     u32
+	lemmas:        u64 // *ChcLemma
+	lemmas_len:    u32
+	lemmas_cap:    u32
+	obligs:        u64 // *ChcOblig
+	obligs_len:    u32
+	obligs_cap:    u32
+	oblig_lits:    u64 // *u32
+	oblig_lits_l:  u32
+	oblig_lits_c:  u32
+	frontier:      u32
+	_pad0:         u32
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return false
+	end
+	ptr_p.* = np as u64
+	cap_p.* = ncap
+	return true
+end
+
+export function init(sys: *ChcSystem, alloc: *seg.SegAlloc, actx: *abi.AstContext)
+	_zero(sys as *u8, sizeof(ChcSystem))
+	sys.*.alloc = alloc as u64
+	sys.*.ast = actx as u64
+end
+
+export function destroy(sys: *ChcSystem)
+	if (sys as u64) == 0 then
+		return
+	end
+	local a = sys.*.alloc as *seg.SegAlloc
+	if (a as u64) ~= 0 then
+		seg.seg_free(a, sys.*.preds as *u8)
+		seg.seg_free(a, sys.*.pred_sorts as *u8)
+		seg.seg_free(a, sys.*.pred_cur_vars as *u8)
+		seg.seg_free(a, sys.*.pred_nxt_vars as *u8)
+		seg.seg_free(a, sys.*.pred_params as *u8)
+		seg.seg_free(a, sys.*.body_atoms as *u8)
+		seg.seg_free(a, sys.*.atom_args as *u8)
+		seg.seg_free(a, sys.*.rules as *u8)
+		seg.seg_free(a, sys.*.lemmas as *u8)
+		seg.seg_free(a, sys.*.obligs as *u8)
+		seg.seg_free(a, sys.*.oblig_lits as *u8)
+	end
+	_zero(sys as *u8, sizeof(ChcSystem))
+end
+
+// Collision-proof fresh CHC constant of sort `sid`
+export function mk_fresh_var(sys: *ChcSystem, sid: u32): u32
+	local actx = sys.*.ast as *abi.AstContext
+	local buf: [48]u8
+	buf[0] = 33 // '!'
+	buf[1] = 99 // 'c'
+	buf[2] = 104 // 'h'
+	buf[3] = 99 // 'c'
+	buf[4] = 33 // '!'
+	while true do
+		local seq = sys.*.seq
+		sys.*.seq = seq + 1
+		local tmp: [16]u8
+		local tn: usize = 0
+		local v = seq
+		if v == 0 then
+			tmp[0] = 48
+			tn = 1
+		else
+			while v > 0 do
+				tmp[tn] = (48 + (v % 10)) as u8
+				v = v / 10
+				tn = tn + 1
+			end
+		end
+		local n: usize = 5
+		while tn > 0 do
+			tn = tn - 1
+			buf[n] = tmp[tn]
+			n = n + 1
+		end
+		local prev_syms = actx.*.syms_len
+		local sym = ast.intern_sym(actx, &buf[0], n)
+		if sym == abi.ID_NONE then
+			sys.*.oom = 1
+			return abi.ID_NONE
+		end
+		if sym >= prev_syms then
+			local cid = ast.mk_term(actx, abi.EXPR_CONST, sid, sym, 0 as *const u32, 0)
+			if cid == abi.ID_NONE then
+				sys.*.oom = 1
+			end
+			return cid
+		end
+	end
+	return abi.ID_NONE
+end
+
+// Find predicate index by symbol ID (returns abi.ID_NONE if not a registered HORN predicate)
+export function find_pred(sys: *const ChcSystem, sym: u32): u32
+	local preds = sys.*.preds as *const ChcPred
+	local i: u32 = 0
+	while i < sys.*.preds_len do
+		if preds[i].sym == sym then
+			return i
+		end
+		i = i + 1
+	end
+	return abi.ID_NONE
+end
+
+// Register a declared uninterpreted Bool predicate (with canonical cur_vars, nxt_vars, and EXPR_PARAMs)
+export function add_pred(sys: *ChcSystem, sym: u32, param_sorts: *const u32, arity: u32): bool
+	if find_pred(sys, sym) ~= abi.ID_NONE then
+		return true
+	end
+	local a = sys.*.alloc as *seg.SegAlloc
+	local actx = sys.*.ast as *abi.AstContext
+	if not _grow(a, &sys.*.preds, &sys.*.preds_cap, sys.*.preds_len + 1, sizeof(ChcPred)) then
+		sys.*.oom = 1
+		return false
+	end
+	local sorts_off = sys.*.pred_sorts_l
+	local vars_off = sys.*.pred_vars_len
+	if arity > 0 then
+		if not _grow(a, &sys.*.pred_sorts, &sys.*.pred_sorts_c, sorts_off + arity, 4) then
+			sys.*.oom = 1
+			return false
+		end
+		if not _grow(a, &sys.*.pred_cur_vars, &sys.*.pred_cur_cap, vars_off + arity, 4) then
+			sys.*.oom = 1
+			return false
+		end
+		if not _grow(a, &sys.*.pred_nxt_vars, &sys.*.pred_nxt_cap, vars_off + arity, 4) then
+			sys.*.oom = 1
+			return false
+		end
+		if not _grow(a, &sys.*.pred_params, &sys.*.pred_par_cap, vars_off + arity, 4) then
+			sys.*.oom = 1
+			return false
+		end
+
+		local i: u32 = 0
+		while i < arity do
+			local sid = param_sorts[i]
+			local cv = mk_fresh_var(sys, sid)
+			local nv = mk_fresh_var(sys, sid)
+			local pv = ast.mk_param(actx, i, sid)
+			if (cv == abi.ID_NONE) or (nv == abi.ID_NONE) or (pv == abi.ID_NONE) then
+				sys.*.oom = 1
+				return false
+			end
+			local ps_w = sys.*.pred_sorts as *u32
+			local pc_w = sys.*.pred_cur_vars as *u32
+			local pn_w = sys.*.pred_nxt_vars as *u32
+			local pp_w = sys.*.pred_params as *u32
+			ps_w[sorts_off + i] = sid
+			pc_w[vars_off + i] = cv
+			pn_w[vars_off + i] = nv
+			pp_w[vars_off + i] = pv
+			i = i + 1
+		end
+		sys.*.pred_sorts_l = sorts_off + arity
+		sys.*.pred_vars_len = vars_off + arity
+	end
+	local p = sys.*.preds as *ChcPred
+	local idx = sys.*.preds_len
+	p[idx].sym = sym
+	p[idx].arity = arity
+	p[idx].sorts_off = sorts_off
+	p[idx].cur_off = vars_off
+	p[idx].nxt_off = vars_off
+	p[idx].param_off = vars_off
+	sys.*.preds_len = idx + 1
+	return true
+end
+
+// Check if term `tid` is an application of a registered HORN predicate; returns pred_idx or abi.ID_NONE
+function _as_pred_atom(sys: *const ChcSystem, tid: u32): u32
+	local actx = sys.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if (nd.kind == abi.EXPR_APPLY) and (nd.aux == 0) then
+		local pidx = find_pred(sys, nd.sym)
+		if pidx ~= abi.ID_NONE then
+			local pr = (sys.*.preds as *const ChcPred)[pidx]
+			if pr.arity == nd.args_len then
+				return pidx
+			end
+		end
+	elseif (nd.kind == abi.EXPR_CONST) and (nd.sort == actx.*.bool_sort) then
+		local pidx = find_pred(sys, nd.sym)
+		if pidx ~= abi.ID_NONE then
+			local pr = (sys.*.preds as *const ChcPred)[pidx]
+			if pr.arity == 0 then
+				return pidx
+			end
+		end
+	end
+	return abi.ID_NONE
+end
+
+// Verify a background constraint `root` contains NO HORN predicate applications and NO quantifiers!
+function _is_pure_bg(sys: *const ChcSystem, root: u32): bool
+	local actx = sys.*.ast as *const abi.AstContext
+	local a = sys.*.alloc as *seg.SegAlloc
+	if ast.term_has_quant(actx, root) then
+		return false
+	end
+	local n = actx.*.terms_len
+	local vis_ptr = seg.seg_alloc(a, n as usize)
+	if (vis_ptr as u64) == 0 then
+		return false
+	end
+	_zero(vis_ptr, n as usize)
+	defer seg.seg_free(a, vis_ptr)
+	local vis = vis_ptr as *u8
+
+	local stk_cap: u32 = 32
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	vis[root] = 1
+	stk[0] = root
+	local sp: u32 = 1
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	while sp > 0 do
+		sp = sp - 1
+		local tid = stk[sp]
+		if _as_pred_atom(sys, tid) ~= abi.ID_NONE then
+			return false
+		end
+		local nd = terms[tid]
+		local j: u32 = 0
+		while j < nd.args_len do
+			local cid = targs[nd.args_off + j]
+			if (cid < n) and (vis[cid] == 0) then
+				if (sp + 1) > stk_cap then
+					local ncap = stk_cap * 2
+					local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+					if (np as u64) == 0 then
+						return false
+					end
+					stk_ptr = np
+					stk_cap = ncap
+					stk = stk_ptr as *u32
+				end
+				vis[cid] = 1
+				stk[sp] = cid
+				sp = sp + 1
+			end
+			j = j + 1
+		end
+	end
+	return true
+end
+
+// Parse and normalize one HORN assertion into a ChcRule!
+// Handles:
+//   - `(forall ((v0 S0) ...) body)` (arbitrarily nested outer foralls!)
+//   - `(=> antecedent consequent)`
+//   - `(not antecedent)` -> `(=> antecedent false)`
+//   - `(or (not b1) ... (not bm) head)` -> `(=> (and b1 ... bm) head)`
+//   - bare `(P args)` -> `(=> true (P args))`
+export function add_rule_assertion(sys: *ChcSystem, root: u32): bool
+	local a = sys.*.alloc as *seg.SegAlloc
+	local actx = sys.*.ast as *abi.AstContext
+
+	// 1. Peel any leading EXPR_FORALL binders by instantiating with fresh rule-local constants!
+	local cur = root
+	while true do
+		local nd = (actx.*.terms as *const abi.TermNode)[cur]
+		if nd.kind ~= abi.EXPR_FORALL then
+			break
+		end
+		local qd = (actx.*.quants as *const abi.QuantDesc)[nd.aux]
+		local k = qd.vars_len
+		local vs_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		if (vs_ptr as u64) == 0 then
+			sys.*.oom = 1
+			return false
+		end
+		local vs = vs_ptr as *u32
+		local j: u32 = 0
+		while j < k do
+			local sid = (actx.*.quant_var_sorts as *const u32)[qd.vars_off + j]
+			local fv = mk_fresh_var(sys, sid)
+			if fv == abi.ID_NONE then
+				seg.seg_free(a, vs_ptr)
+				return false
+			end
+			vs[j] = fv
+			j = j + 1
+		end
+		local next_cur = ast.subst_quant_body(actx, qd.body_tid, vs as *const u32, k)
+		seg.seg_free(a, vs_ptr)
+		if next_cur == abi.ID_NONE then
+			sys.*.oom = 1
+			return false
+		end
+		cur = next_cur
+	end
+	if ast.term_has_quant(actx, cur) then
+		return false
+	end
+
+	// 2. Decompose into (antecedent list `ants[]`, consequent `head_tid`)!
+	local ant_p: u64 = 0
+	local ant_len: u32 = 0
+	local ant_cap: u32 = 0
+	defer seg.seg_free(a, ant_p as *u8)
+	local head_tid: u32 = cur
+
+	local cnd = (actx.*.terms as *const abi.TermNode)[cur]
+	if (cnd.kind == abi.EXPR_IMPLIES) and (cnd.args_len >= 2) then
+		local j: u32 = 0
+		while (j + 1) < cnd.args_len do
+			if not _grow(a, &ant_p, &ant_cap, ant_len + 1, 4) then
+				sys.*.oom = 1
+				return false
+			end
+			local aw = ant_p as *u32
+			aw[ant_len] = (actx.*.term_args as *const u32)[cnd.args_off + j]
+			ant_len = ant_len + 1
+			j = j + 1
+		end
+		head_tid = (actx.*.term_args as *const u32)[cnd.args_off + cnd.args_len - 1]
+	elseif cnd.kind == abi.EXPR_NOT then
+		if not _grow(a, &ant_p, &ant_cap, 1, 4) then
+			sys.*.oom = 1
+			return false
+		end
+		local aw = ant_p as *u32
+		aw[0] = (actx.*.term_args as *const u32)[cnd.args_off]
+		ant_len = 1
+		head_tid = actx.*.false_term
+	elseif cnd.kind == abi.EXPR_OR then
+		// Clausal Horn form: `(or (not b1) ... (not bm) head)` (at most 1 positive predicate atom!)
+		local pos_pred_tid: u32 = abi.ID_NONE
+		local j: u32 = 0
+		while j < cnd.args_len do
+			local dj = (actx.*.term_args as *const u32)[cnd.args_off + j]
+			if _as_pred_atom(sys, dj) ~= abi.ID_NONE then
+				if pos_pred_tid ~= abi.ID_NONE then
+					return false // Non-Horn (2 positive predicate atoms)!
+				end
+				pos_pred_tid = dj
+			else
+				local ndj = ast.mk_not(actx, dj)
+				if (ndj == abi.ID_NONE) or (not _grow(a, &ant_p, &ant_cap, ant_len + 1, 4)) then
+					sys.*.oom = 1
+					return false
+				end
+				local aw = ant_p as *u32
+				aw[ant_len] = ndj
+				ant_len = ant_len + 1
+			end
+			j = j + 1
+		end
+		if pos_pred_tid ~= abi.ID_NONE then
+			head_tid = pos_pred_tid
+		else
+			head_tid = actx.*.false_term
+		end
+	end
+
+	// 3. Flatten conjunctive antecedents (`EXPR_AND` & double negations) into predicate body atoms vs background phi!
+	local bg_p: u64 = 0
+	local bg_len: u32 = 0
+	local bg_cap: u32 = 0
+	defer seg.seg_free(a, bg_p as *u8)
+
+	local body_off = sys.*.body_atoms_l
+	local body_cnt: u32 = 0
+
+	// Check head: must be either a HORN predicate atom OR `false` (or pure background negated into body)!
+	local head_pred = _as_pred_atom(sys, head_tid)
+	local head_a_off = sys.*.atom_args_l
+	local head_a_len: u32 = 0
+	if head_pred ~= abi.ID_NONE then
+		local hnd = (actx.*.terms as *const abi.TermNode)[head_tid]
+		head_a_len = hnd.args_len
+		if head_a_len > 0 then
+			if not _grow(a, &sys.*.atom_args, &sys.*.atom_args_c, head_a_off + head_a_len, 4) then
+				sys.*.oom = 1
+				return false
+			end
+			local aaw = sys.*.atom_args as *u32
+			local k: u32 = 0
+			while k < head_a_len do
+				local harg = (actx.*.term_args as *const u32)[hnd.args_off + k]
+				if not _is_pure_bg(sys, harg) then
+					return false
+				end
+				aaw[head_a_off + k] = harg
+				k = k + 1
+			end
+			sys.*.atom_args_l = head_a_off + head_a_len
+		end
+	elseif head_tid ~= actx.*.false_term then
+		// Pure background head `(=> body psi)` -> query `(=> (and body (not psi)) false)`!
+		if not _is_pure_bg(sys, head_tid) then
+			return false
+		end
+		local nh = ast.mk_not(actx, head_tid)
+		if (nh == abi.ID_NONE) or (not _grow(a, &ant_p, &ant_cap, ant_len + 1, 4)) then
+			sys.*.oom = 1
+			return false
+		end
+		local aw = ant_p as *u32
+		aw[ant_len] = nh
+		ant_len = ant_len + 1
+		head_tid = actx.*.false_term
+	end
+
+	// Process antecedent worklist
+	while ant_len > 0 do
+		ant_len = ant_len - 1
+		local it = (ant_p as *const u32)[ant_len]
+		local ind = (actx.*.terms as *const abi.TermNode)[it]
+		if ind.kind == abi.EXPR_TRUE then
+			continue
+		elseif ind.kind == abi.EXPR_AND then
+			if not _grow(a, &ant_p, &ant_cap, ant_len + ind.args_len, 4) then
+				sys.*.oom = 1
+				return false
+			end
+			local aw = ant_p as *u32
+			local k: u32 = 0
+			while k < ind.args_len do
+				aw[ant_len] = (actx.*.term_args as *const u32)[ind.args_off + k]
+				ant_len = ant_len + 1
+				k = k + 1
+			end
+			continue
+		elseif ind.kind == abi.EXPR_NOT then
+			local sub = (actx.*.term_args as *const u32)[ind.args_off]
+			if (actx.*.terms as *const abi.TermNode)[sub].kind == abi.EXPR_NOT then
+				if not _grow(a, &ant_p, &ant_cap, ant_len + 1, 4) then
+					sys.*.oom = 1
+					return false
+				end
+				local aw = ant_p as *u32
+				aw[ant_len] = (actx.*.term_args as *const u32)[(actx.*.terms as *const abi.TermNode)[sub].args_off]
+				ant_len = ant_len + 1
+				continue
+			end
+		end
+		local bpred = _as_pred_atom(sys, it)
+		if bpred ~= abi.ID_NONE then
+			local aoff = sys.*.atom_args_l
+			local alen = ind.args_len
+			if alen > 0 then
+				if not _grow(a, &sys.*.atom_args, &sys.*.atom_args_c, aoff + alen, 4) then
+					sys.*.oom = 1
+					return false
+				end
+				local aaw = sys.*.atom_args as *u32
+				local k: u32 = 0
+				while k < alen do
+					aaw[aoff + k] = (actx.*.term_args as *const u32)[ind.args_off + k]
+					k = k + 1
+				end
+				sys.*.atom_args_l = aoff + alen
+			end
+			if not _grow(a, &sys.*.body_atoms, &sys.*.body_atoms_c, sys.*.body_atoms_l + 1, sizeof(ChcAtom)) then
+				sys.*.oom = 1
+				return false
+			end
+			local ba = sys.*.body_atoms as *ChcAtom
+			local bidx = sys.*.body_atoms_l
+			ba[bidx].pred_idx = bpred
+			ba[bidx].args_off = aoff
+			ba[bidx].args_len = alen
+			ba[bidx]._pad = 0
+			sys.*.body_atoms_l = bidx + 1
+			body_cnt = body_cnt + 1
+		else
+			if not _is_pure_bg(sys, it) then
+				return false
+			end
+			if not _grow(a, &bg_p, &bg_cap, bg_len + 1, 4) then
+				sys.*.oom = 1
+				return false
+			end
+			local bw = bg_p as *u32
+			bw[bg_len] = it
+			bg_len = bg_len + 1
+		end
+	end
+
+	local phi_tid = actx.*.true_term
+	if bg_len == 1 then
+		phi_tid = (bg_p as *const u32)[0]
+	elseif bg_len > 1 then
+		phi_tid = ast.mk_and(actx, bg_p as *const u32, bg_len)
+		if phi_tid == abi.ID_NONE then
+			sys.*.oom = 1
+			return false
+		end
+	end
+
+	local rkind: u32 = RULE_QUERY
+	if head_pred ~= abi.ID_NONE then
+		if body_cnt == 0 then
+			rkind = RULE_INIT
+		else
+			rkind = RULE_TRANS
+		end
+	else
+		if body_cnt == 0 then
+			rkind = RULE_FACT_QUERY
+		else
+			rkind = RULE_QUERY
+		end
+	end
+
+	if not _grow(a, &sys.*.rules, &sys.*.rules_cap, sys.*.rules_len + 1, sizeof(ChcRule)) then
+		sys.*.oom = 1
+		return false
+	end
+	local r = sys.*.rules as *ChcRule
+	local ridx = sys.*.rules_len
+	r[ridx].kind = rkind
+	r[ridx].body_off = body_off
+	r[ridx].body_len = body_cnt
+	r[ridx].head_pred = head_pred
+	r[ridx].head_a_off = head_a_off
+	r[ridx].head_a_len = head_a_len
+	r[ridx].phi_tid = phi_tid
+	r[ridx]._pad = 0
+	sys.*.rules_len = ridx + 1
+	return true
+end
+
+// ============================================================================
+// PDR / IC3 Frame & Proof-Obligation Operations
+// ============================================================================
+
+// Add blocking lemma `lemma_tid` (over pred `pidx`'s canonical `cur_vars`) valid through `level` (deduplicated / bumped!)
+export function add_lemma(sys: *ChcSystem, pidx: u32, level: u32, lemma_tid: u32): bool
+	local ls = sys.*.lemmas as *ChcLemma
+	local i: u32 = 0
+	while i < sys.*.lemmas_len do
+		if (ls[i].pred_idx == pidx) and (ls[i].lemma_tid == lemma_tid) then
+			if level > ls[i].level then
+				ls[i].level = level
+			end
+			return true
+		end
+		i = i + 1
+	end
+	local a = sys.*.alloc as *seg.SegAlloc
+	if not _grow(a, &sys.*.lemmas, &sys.*.lemmas_cap, sys.*.lemmas_len + 1, sizeof(ChcLemma)) then
+		sys.*.oom = 1
+		return false
+	end
+	ls = sys.*.lemmas as *ChcLemma
+	local idx = sys.*.lemmas_len
+	ls[idx].pred_idx = pidx
+	ls[idx].level = level
+	ls[idx].lemma_tid = lemma_tid
+	ls[idx]._pad = 0
+	sys.*.lemmas_len = idx + 1
+	return true
+end
+
+// Build conjunction of all active lemmas for predicate `pidx` at frame `>= min_level`,
+// substituted from `pred.cur_vars` to `target_args[0..arity-1]`!
+export function frame_formula(sys: *const ChcSystem, pidx: u32, min_level: u32, target_args: *const u32, arity: u32): u32
+	local actx = sys.*.ast as *abi.AstContext
+	local a = sys.*.alloc as *seg.SegAlloc
+	local pr = (sys.*.preds as *const ChcPred)[pidx]
+	local cur_v = &(sys.*.pred_cur_vars as *const u32)[pr.cur_off]
+	local ls = sys.*.lemmas as *const ChcLemma
+
+	local c_p: u64 = 0
+	local c_len: u32 = 0
+	local c_cap: u32 = 0
+	defer seg.seg_free(a, c_p as *u8)
+
+	local i: u32 = 0
+	while i < sys.*.lemmas_len do
+		if (ls[i].pred_idx == pidx) and (ls[i].level >= min_level) then
+			local lt = ls[i].lemma_tid
+			if arity > 0 then
+				lt = ast.subst_consts(actx, lt, cur_v, target_args, arity)
+				if lt == abi.ID_NONE then
+					return abi.ID_NONE
+				end
+			end
+			if not _grow(a, &c_p, &c_cap, c_len + 1, 4) then
+				return abi.ID_NONE
+			end
+			local cw = c_p as *u32
+			cw[c_len] = lt
+			c_len = c_len + 1
+		end
+		i = i + 1
+	end
+	if c_len == 0 then
+		return actx.*.true_term
+	end
+	if c_len == 1 then
+		return (c_p as *const u32)[0]
+	end
+	return ast.mk_and(actx, c_p as *const u32, c_len)
+end
+
+// Build `F_0(pidx)` = disjunction of all INIT rule instances for `pidx` projected onto `target_args[0..arity-1]`!
+// (For each INIT rule `phi(rv) => P(h_0..h_{a-1})`: `phi(rv) /\ (h_0 = t_0) /\ ...` -> returns true if any INIT matches!)
+// Wait: for SMT queries we instead test each INIT rule `r` directly: `r.phi_tid /\ bad(r.head_args)`!
+// Here we also build a clean `define-fun` body for `pidx` at fixpoint level `fix_lvl` using `EXPR_PARAM(0..arity-1)`!
+export function build_invariant_body(sys: *const ChcSystem, pidx: u32, fix_lvl: u32): u32
+	local pr = (sys.*.preds as *const ChcPred)[pidx]
+	local params = &(sys.*.pred_params as *const u32)[pr.param_off]
+	return frame_formula(sys, pidx, fix_lvl, params, pr.arity)
+end
+
+// Push a proof obligation `(pidx, level, lits[0..len-1], depth)` onto the queue
+export function push_oblig(sys: *ChcSystem, pidx: u32, level: u32, lits: *const u32, len: u32, depth: u32): bool
+	local a = sys.*.alloc as *seg.SegAlloc
+	local off = sys.*.oblig_lits_l
+	if len > 0 then
+		if not _grow(a, &sys.*.oblig_lits, &sys.*.oblig_lits_c, off + len, 4) then
+			sys.*.oom = 1
+			return false
+		end
+		local dst = sys.*.oblig_lits as *u32
+		local i: u32 = 0
+		while i < len do
+			dst[off + i] = lits[i]
+			i = i + 1
+		end
+		sys.*.oblig_lits_l = off + len
+	end
+	if not _grow(a, &sys.*.obligs, &sys.*.obligs_cap, sys.*.obligs_len + 1, sizeof(ChcOblig)) then
+		sys.*.oom = 1
+		return false
+	end
+	local ob = sys.*.obligs as *ChcOblig
+	local idx = sys.*.obligs_len
+	ob[idx].pred_idx = pidx
+	ob[idx].level = level
+	ob[idx].cube_off = off
+	ob[idx].cube_len = len
+	ob[idx].depth = depth
+	ob[idx]._pad = 0
+	sys.*.obligs_len = idx + 1
+	return true
+end
+
+// Pop lowest-level proof obligation from queue into `out_ob`; returns false if queue empty!
+export function pop_min_oblig(sys: *ChcSystem, out_ob: *ChcOblig): bool
+	if sys.*.obligs_len == 0 then
+		return false
+	end
+	local ob = sys.*.obligs as *ChcOblig
+	local best: u32 = 0
+	local i: u32 = 1
+	while i < sys.*.obligs_len do
+		if ob[i].level < ob[best].level then
+			best = i
+		end
+		i = i + 1
+	end
+	out_ob.* = ob[best]
+	sys.*.obligs_len = sys.*.obligs_len - 1
+	if best < sys.*.obligs_len then
+		ob[best] = ob[sys.*.obligs_len]
+	end
+	return true
+end
+
+// Build `not(and lits[0..len-1])` blocking lemma (ignoring entries equal to abi.ID_NONE)
+export function mk_blocking_lemma(actx: *abi.AstContext, lits: *const u32, len: u32, a: *seg.SegAlloc): u32
+	local p: u64 = 0
+	local cnt: u32 = 0
+	local cap: u32 = 0
+	defer seg.seg_free(a, p as *u8)
+	local i: u32 = 0
+	while i < len do
+		if lits[i] ~= abi.ID_NONE then
+			local nl = ast.mk_not(actx, lits[i])
+			if (nl == abi.ID_NONE) or (not _grow(a, &p, &cap, cnt + 1, 4)) then
+				return abi.ID_NONE
+			end
+			local pw = p as *u32
+			pw[cnt] = nl
+			cnt = cnt + 1
+		end
+		i = i + 1
+	end
+	if cnt == 0 then
+		return actx.*.false_term
+	end
+	if cnt == 1 then
+		return (p as *const u32)[0]
+	end
+	return ast.mk_or(actx, p as *const u32, cnt)
+end
+
+// Build `(and lits[0..len-1])` cube over `cur_vars` substituted to `target_args[0..arity-1]`
+export function mk_cube_subst(sys: *const ChcSystem, pidx: u32, lits: *const u32, len: u32, target_args: *const u32, arity: u32): u32
+	local actx = sys.*.ast as *abi.AstContext
+	local a = sys.*.alloc as *seg.SegAlloc
+	local pr = (sys.*.preds as *const ChcPred)[pidx]
+	local cur_v = &(sys.*.pred_cur_vars as *const u32)[pr.cur_off]
+	local p: u64 = 0
+	local cnt: u32 = 0
+	local cap: u32 = 0
+	defer seg.seg_free(a, p as *u8)
+	local i: u32 = 0
+	while i < len do
+		if lits[i] ~= abi.ID_NONE then
+			local lt = lits[i]
+			if arity > 0 then
+				lt = ast.subst_consts(actx, lt, cur_v, target_args, arity)
+				if lt == abi.ID_NONE then
+					return abi.ID_NONE
+				end
+			end
+			if not _grow(a, &p, &cap, cnt + 1, 4) then
+				return abi.ID_NONE
+			end
+			local pw = p as *u32
+			pw[cnt] = lt
+			cnt = cnt + 1
+		end
+		i = i + 1
+	end
+	if cnt == 0 then
+		return actx.*.true_term
+	end
+	if cnt == 1 then
+		return (p as *const u32)[0]
+	end
+	return ast.mk_and(actx, p as *const u32, cnt)
+end
+
+end

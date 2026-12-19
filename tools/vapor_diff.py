@@ -4615,9 +4615,121 @@ def run_quant_mode(args: argparse.Namespace, z3_path: str) -> int:
     return 0
 
 
+def gen_chc_script(rng: random.Random, idx: int) -> Tuple[str, str]:
+    si = lambda n: f"(- {-n})" if n < 0 else str(n)
+    fam = idx % 4
+    lines: List[str] = ["(set-logic HORN)"]
+    if fam == 0:
+        # 1-var monotonic counter loop (safe or unsafe)
+        x0 = rng.randint(0, 5)
+        step = rng.randint(1, 3)
+        safe = rng.random() < 0.55
+        lines.append("(declare-fun Inv (Int) Bool)")
+        lines.append(f"(assert (forall ((x Int)) (=> (= x {si(x0)}) (Inv x))))")
+        lines.append(f"(assert (forall ((x Int) (x1 Int)) (=> (and (Inv x) (= x1 (+ x {step}))) (Inv x1))))")
+        if safe:
+            bad = x0 - rng.randint(1, 4)
+            lines.append(f"(assert (forall ((x Int)) (=> (and (Inv x) (<= x {si(bad)})) false)))")
+        else:
+            bad = x0 + step * rng.randint(1, 4)
+            lines.append(f"(assert (forall ((x Int)) (=> (and (Inv x) (>= x {si(bad)})) false)))")
+    elif fam == 1:
+        # 2-var relational loop (x - y preserved or bounded!)
+        x0 = rng.randint(-2, 4)
+        diff = rng.randint(-3, 3)
+        y0 = x0 - diff
+        step = rng.randint(1, 2)
+        safe = rng.random() < 0.55
+        lines.append("(declare-fun R (Int Int) Bool)")
+        lines.append(f"(assert (forall ((x Int) (y Int)) (=> (and (= x {si(x0)}) (= y {si(y0)})) (R x y))))")
+        lines.append(f"(assert (forall ((x Int) (y Int) (x1 Int) (y1 Int)) (=> (and (R x y) (= x1 (+ x {step})) (= y1 (+ y {step}))) (R x1 y1))))")
+        if safe:
+            lines.append(f"(assert (forall ((x Int) (y Int)) (=> (and (R x y) (not (= (- x y) {si(diff)}))) false)))")
+        else:
+            bad_x = x0 + step * rng.randint(1, 3)
+            lines.append(f"(assert (forall ((x Int) (y Int)) (=> (and (R x y) (= x {si(bad_x)})) false)))")
+    elif fam == 2:
+        # Multi-predicate pipeline P -> Q
+        lo = rng.randint(0, 6)
+        delta = rng.randint(1, 4)
+        safe = rng.random() < 0.55
+        lines.append("(declare-fun P (Int) Bool)")
+        lines.append("(declare-fun Q (Int) Bool)")
+        lines.append(f"(assert (forall ((x Int)) (=> (>= x {si(lo)}) (P x))))")
+        lines.append(f"(assert (forall ((x Int) (y Int)) (=> (and (P x) (= y (+ x {delta}))) (Q y))))")
+        if safe:
+            lines.append(f"(assert (forall ((y Int)) (=> (and (Q y) (< y {si(lo + delta)})) false)))")
+        else:
+            lines.append(f"(assert (forall ((y Int)) (=> (and (Q y) (>= y {si(lo + delta + 1)})) false)))")
+    else:
+        # Bounded 8-bit BV counter loop
+        x0 = rng.randint(2, 10)
+        hi = x0 + rng.randint(2, 6)
+        safe = rng.random() < 0.55
+        lines.append("(declare-fun B ( (_ BitVec 8) ) Bool)")
+        lines.append(f"(assert (forall ((x (_ BitVec 8))) (=> (= x #x{x0:02x}) (B x))))")
+        lines.append(f"(assert (forall ((x (_ BitVec 8)) (x1 (_ BitVec 8))) (=> (and (B x) (bvult x #x{hi:02x}) (= x1 (bvadd x #x01))) (B x1))))")
+        if safe:
+            lines.append(f"(assert (forall ((x (_ BitVec 8))) (=> (and (B x) (bvult x #x{x0:02x})) false)))")
+        else:
+            lines.append(f"(assert (forall ((x (_ BitVec 8))) (=> (and (B x) (= x #x{hi:02x})) false)))")
+    lines.append("(check-sat)")
+    return (f"chc_{idx}_f{fam}", "\n".join(lines) + "\n")
+
+
+def run_chc_mode(args: argparse.Namespace, z3_path: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_chc_script(rng, i) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    def eval_one(item: Tuple[str, str]):
+        name, script = item
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+        z_st, z_out, z_ms, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_out, z_ms, z_rc
+
+    t_start = time.monotonic()
+    sat_cnt = unsat_cnt = unk_cnt = soundness_bugs = errors = 0
+    total_u_ms = total_z_ms = 0.0
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for idx, (name, script, u_st, u_out, u_ms, u_rc, z_st, z_out, z_ms, z_rc) in enumerate(pool.map(eval_one, cases), 1):
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+            if u_rc != 0:
+                errors += 1
+                save_regression(name, script, ".smt2")
+                print(f"[ERROR] {name}: unown rc={u_rc} out={u_out.strip()!r}", file=sys.stderr)
+                continue
+            if z_rc != 0 or len(u_st) != len(z_st):
+                if z_rc != 0:
+                    continue
+                errors += 1
+                save_regression(name, script, ".smt2")
+                continue
+            for us, zs in zip(u_st, z_st):
+                if us == "sat":
+                    sat_cnt += 1
+                elif us == "unsat":
+                    unsat_cnt += 1
+                else:
+                    unk_cnt += 1
+                if us in ("sat", "unsat") and zs in ("sat", "unsat") and us != zs:
+                    soundness_bugs += 1
+                    save_regression(name, script, ".smt2")
+                    print(f"[P0 SOUNDNESS BUG] {name}: unown={us} vs z3={zs}", file=sys.stderr)
+    wall = time.monotonic() - t_start
+    print(f"# vapor CHC summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat, {unk_cnt} unk), {soundness_bugs} soundness_bugs, {errors} errors | wall={wall:.2f}s | avg unown={total_u_ms / max(len(cases), 1):.2f}ms vs z3={total_z_ms / max(len(cases), 1):.2f}ms")
+    if soundness_bugs > 0 or errors > 0:
+        return 1
+    if args.strict and unk_cnt > 0:
+        return 1
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia", "fp", "dt", "str", "omt", "quant"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia", "fp", "dt", "str", "omt", "quant", "chc"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
@@ -4660,6 +4772,8 @@ def main() -> int:
         return run_omt_mode(args, z3_path)
     if args.mode == "quant":
         return run_quant_mode(args, z3_path)
+    if args.mode == "chc":
+        return run_chc_mode(args, z3_path)
     return run_smt_mode(args, z3_path)
 
 

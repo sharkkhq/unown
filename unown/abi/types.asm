@@ -41,8 +41,9 @@ enum Logic
 	QF_DT
 	AUFLIA
 	BV
+	HORN
 end
-assert Logic.COUNT == 21
+assert Logic.COUNT == 22
 
 // SMT-LIB 2.6 token kinds
 enum TokenKind
@@ -595,8 +596,13 @@ struct SmtSession, layout=c
 	softs:               u64
 	softs_len:           u32
 	softs_cap:           u32
+	produce_proofs:      u32
+	minimal_cores:       u32
+	chc_preds:           u64
+	chc_preds_len:       u32
+	chc_preds_cap:       u32
 end
-assert SmtSession.SIZE == 352
+assert SmtSession.SIZE == 376
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
@@ -1666,3 +1672,16 @@ struct QuantDesc, layout=c
 	_pad1:     u32
 end
 assert QuantDesc.SIZE == 32
+
+// ============================================================================
+// M9C: Alethe Proofs, Minimal Unsat Cores & CHC (HORN / PDR-IC3)
+// ============================================================================
+
+// Synthesized inductive invariant model entry for a HORN predicate (16 bytes)
+struct ChcModelEntry, layout=c
+	sym:      u32
+	arity:    u32
+	body_tid: u32 // Bool AST term over EXPR_PARAM(0..arity-1)
+	_pad:     u32
+end
+assert ChcModelEntry.SIZE == 16

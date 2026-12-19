@@ -4196,6 +4196,7 @@ function _cmd_set_logic(p: *PState): bool
 	local s_uflia = "UFLIA"
 	local s_uflra = "UFLRA"
 	local s_ufnia = "UFNIA"
+	local s_horn = "HORN"
 	local lg: u64 = 0
 	local valid = true
 	if _tok_eq_cstr(p, lo, ll, &s_all[0]) then
@@ -4240,6 +4241,8 @@ function _cmd_set_logic(p: *PState): bool
 		lg = 19
 	elseif _tok_eq_cstr(p, lo, ll, &s_bv[0]) then
 		lg = 20
+	elseif _tok_eq_cstr(p, lo, ll, &s_horn[0]) then
+		lg = 21
 	elseif _tok_eq_cstr(p, lo, ll, &s_qfl[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl2[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl3[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl4[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl5[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl6[0]) or _tok_eq_cstr(p, lo, ll, &s_qflira[0]) or _tok_eq_cstr(p, lo, ll, &s_qfabvfp[0]) or _tok_eq_cstr(p, lo, ll, &s_qfbvfp[0]) or _tok_eq_cstr(p, lo, ll, &s_lia[0]) or _tok_eq_cstr(p, lo, ll, &s_lra[0]) or _tok_eq_cstr(p, lo, ll, &s_nia[0]) or _tok_eq_cstr(p, lo, ll, &s_nra[0]) or _tok_eq_cstr(p, lo, ll, &s_uf[0]) or _tok_eq_cstr(p, lo, ll, &s_abv[0]) or _tok_eq_cstr(p, lo, ll, &s_lira[0]) or _tok_eq_cstr(p, lo, ll, &s_auflira[0]) or _tok_eq_cstr(p, lo, ll, &s_uflia[0]) or _tok_eq_cstr(p, lo, ll, &s_uflra[0]) or _tok_eq_cstr(p, lo, ll, &s_ufnia[0]) then
 		lg = 0
 	else
@@ -4265,9 +4268,11 @@ function _cmd_set_option(p: *PState): bool
 	local s_ps = ":print-success"
 	local s_pm = ":produce-models"
 	local s_pc = ":produce-unsat-cores"
+	local s_pp = ":produce-proofs"
+	local s_mc = ":minimal-unsat-cores"
 	local s_true = "true"
 	local s_false = "false"
-	if _tok_eq_cstr(p, ko, kl, &s_ps[0]) or _tok_eq_cstr(p, ko, kl, &s_pm[0]) or _tok_eq_cstr(p, ko, kl, &s_pc[0]) then
+	if _tok_eq_cstr(p, ko, kl, &s_ps[0]) or _tok_eq_cstr(p, ko, kl, &s_pm[0]) or _tok_eq_cstr(p, ko, kl, &s_pc[0]) or _tok_eq_cstr(p, ko, kl, &s_pp[0]) or _tok_eq_cstr(p, ko, kl, &s_mc[0]) then
 		local vt: abi.Token
 		if not _expect_kind(p, abi.TOK_SYMBOL, &vt) then
 			return false
@@ -4286,8 +4291,15 @@ function _cmd_set_option(p: *PState): bool
 			session.*.print_success = bval
 		elseif _tok_eq_cstr(p, ko, kl, &s_pm[0]) then
 			session.*.produce_models = bval
-		else
+		elseif _tok_eq_cstr(p, ko, kl, &s_pc[0]) then
 			session.*.produce_cores = bval
+		elseif _tok_eq_cstr(p, ko, kl, &s_pp[0]) then
+			session.*.produce_proofs = bval
+			if (bval ~= 0) and (session.*.asserts_len == 0) and (session.*.scopes_len == 0) then
+				local _d = sess.set_check_drat(session, true)
+			end
+		else
+			session.*.minimal_cores = bval
 		end
 	else
 		if not _ensure_tok(p) then
@@ -5251,6 +5263,18 @@ function _cmd_get_unsat_core(p: *PState): bool
 	return true
 end
 
+function _cmd_get_proof(p: *PState): bool
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.cmd_get_proof(session) then
+		p.*.emitted = 1
+		return false
+	end
+	return true
+end
+
 function _cmd_reset(p: *PState): bool
 	if not _expect_rparen(p) then
 		return false
@@ -5417,6 +5441,7 @@ function _execute_script(p: *PState): bool
 	local s_get_value = "get-value"
 	local s_get_objectives = "get-objectives"
 	local s_get_unsat_core = "get-unsat-core"
+	local s_get_proof = "get-proof"
 	local s_reset = "reset"
 	local s_reset_assertions = "reset-assertions"
 	local s_exit = "exit"
@@ -5489,6 +5514,8 @@ function _execute_script(p: *PState): bool
 			ok = _cmd_get_objectives(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_get_unsat_core[0]) then
 			ok = _cmd_get_unsat_core(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_get_proof[0]) then
+			ok = _cmd_get_proof(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_reset[0]) then
 			ok = _cmd_reset(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_reset_assertions[0]) then

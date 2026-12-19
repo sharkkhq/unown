@@ -150,13 +150,12 @@ L3 (Standalone CLI & portfolio)
   - *(M8C Complete)* Strings & regular expressions (`QF_S`, `QF_SLIA`): all 32 SMT-LIB 2.6 String & RegLan operators, canonical Brzozowski symbolic minterm regex engine (emptiness, shortest witness, exact min/max length bounds, `inter`/`comp`/`diff`/`*`/`+`/`opt`/`range`/`^`/`loop`), scope-exact CDCL(T) over Dual Simplex LIA + character-slot Union-Find pinning & backtracking + independent `str_eval.hydro` verifier.
 - **VAPOR Gate:** Differential fuzzing + SMT-COMP `QF_FP`/`QF_S`/`QF_DT` subsets vs Z3 (`0` disagreements).
 
-### M9 — Optimization (`MaxSMT` / `OMT`), Quantifiers, Unsat Cores, Proofs & CHC
-- **Modules:** `unown/opt/omt.hydro` *(M9A Complete)*, `unown/quant/quant.hydro` *(M9B Complete)*, `unown/proof/alethe.hydro`, `unown/opt/chc.hydro` *(M9C Next)*.
+### M9 — Optimization (`MaxSMT` / `OMT`), Quantifiers, Unsat Cores, Proofs & CHC *(Complete)*
+- **Modules:** `unown/opt/omt.hydro`, `unown/quant/quant.hydro`, `unown/proof/alethe.hydro`, `unown/opt/chc.hydro`.
 - **Features:**
   - *(M9A Complete)* Optimization Modulo Theories (`maximize`/`minimize`, `get-objectives`, lexicographic multi-objective over `QF_LIA`/`QF_LRA`/`QF_BV`/`QF_ABV` via Primal Simplex `optimize_tableau` with exact `DeltaRat` `v ± epsilon` & `±oo`, LP-guided exponential/binary integer search, O(w) MSB-to-LSB arbitrary-width BV search) + Weighted MaxSMT (`assert-soft :weight :id` via core-guided RC2/OLL + balanced iterative Totalizer across Bool/UF/DT/BV/ABV/LIA/LRA).
   - *(M9B Complete)* First-Order Quantifiers (`forall`/`exists` with De Bruijn AST & capture-free `let` shifting, `:pattern` arbitrary-arity multi-patterns & automatic E-matching, iterative NNF/Skolemization & two-sided proxy elimination, closed finite-universe UF/EPR MBQI, Symbolic MBQI with LRA extreme-vertex snapping for `LIA`/`LRA`/`LIRA`/`BV`/`ABV`, and sound ground Ackermannization for `UFLIA`/`AUFLIA`/`UFLRA`/`UFBV`).
-  - Minimal unsat cores (`get-unsat-core` over `:named` assumptions) & Alethe proof certificates (`get-proof`).
-  - Constrained Horn Clauses (`PDR` / `IC3`) for automated inductive loop invariant synthesis (directly feeding back into `sapphire prove`!).
+  - *(M9C Complete)* Deletion-based MUS Minimal Unsat Cores (`get-unsat-core`, `:minimal-unsat-cores`), DRAT-backed Alethe Proof Certificates (`get-proof`, `:produce-proofs`, freestanding structural self-checker `alethe.verify_syntax`), and Constrained Horn Clauses (`set-logic HORN`, PDR/IC3 inductive invariant synthesizer with half-space & relational MIC generalization, certified `(get-model)` invariants, and BMC counterexample traces).
 - **VAPOR Gate:** Quantified, MaxSMT, unsat-core, and CHC benchmark suites vs Z3 (`0` disagreements).
 
 ### M10 — Performance Engineering, Inprocessing & Parallel Portfolio

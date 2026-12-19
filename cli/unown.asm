@@ -16,6 +16,7 @@ import "build/asm/unown/core/bignum.asm" as bignum
 import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/smt2/lexer.asm" as lexer
 import "build/asm/unown/proof/drat.asm" as drat
+import "build/asm/unown/proof/alethe.asm" as alethe
 import "build/asm/unown/proof/fp_eval.asm" as fpeval
 import "build/asm/unown/proof/dt_eval.asm" as dteval
 import "build/asm/unown/proof/str_eval.asm" as streval
@@ -32,6 +33,7 @@ import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
 import "build/asm/unown/opt/omt.asm" as omt
+import "build/asm/unown/opt/chc.asm" as chc
 import "build/asm/unown/quant/quant.asm" as quant
 import "build/asm/unown/smt2/session.asm" as smtsess
 import "build/asm/unown/smt2/parser.asm" as smtparse
@@ -63,6 +65,8 @@ emit bignum.rodata
 emit ast.text
 emit lexer.text
 emit drat.text
+emit alethe.text
+emit alethe.rodata
 emit fpeval.text
 emit dteval.text
 emit dteval.rodata
@@ -84,6 +88,7 @@ emit nlapoly.rodata
 emit tstr.text
 emit omt.text
 emit omt.rodata
+emit chc.text
 emit quant.text
 emit quant.rodata
 emit smtsess.text
