@@ -6065,7 +6065,16 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 					sess.*.last_assumps_len = num_assumps
 				end
 			end
-			local ok_a1 = (sess.*.asserts_len == 0) or tauflia.supports_terms(actx, sess.*.asserts as *const u32, sess.*.asserts_len, a_au)
+			local synced_au: u32 = 0
+			if sess.*.auflia_inc ~= 0 then
+				local sl_au = tauflia.inc_synced_len(sess.*.auflia_inc, sess.*.scopes_len)
+				if sl_au <= sess.*.asserts_len then
+					synced_au = sl_au
+				end
+			end
+			local asserts_p_au = sess.*.asserts as *const u32
+			local rem_au = sess.*.asserts_len - synced_au
+			local ok_a1 = (rem_au == 0) or tauflia.supports_terms(actx, &asserts_p_au[synced_au], rem_au, a_au)
 			local ok_a2 = (num_assumps == 0) or tauflia.supports_terms(actx, assumps, num_assumps, a_au)
 			if ok_a1 and ok_a2 then
 				if sess.*.drat_proof ~= 0 then
@@ -6086,27 +6095,35 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 				iq.num_assumps = num_assumps
 				iq.scopes_len = sess.*.scopes_len
 				iq._pad = 0
-				local marks_ptr: *u8 = 0 as *u8
+				local marks_stk: [32]u32
+				local marks_heap: *u8 = 0 as *u8
+				local marks_use: *u32 = 0 as *u32
 				if sess.*.scopes_len > 0 then
-					marks_ptr = seg.seg_alloc(a_au, (sess.*.scopes_len as usize) * 4)
-					if (marks_ptr as u64) == 0 then
-						seg.seg_free(a_au, mv_ptr)
-						sess.*.oom = 1
-						sess.*.last_status = abi.STATUS_UNKNOWN
-						local _ = hsh.out_cstr(out, &s_unk[0])
-						return abi.STATUS_UNKNOWN
+					if sess.*.scopes_len <= 32 then
+						marks_use = &marks_stk[0]
+					else
+						marks_heap = seg.seg_alloc(a_au, (sess.*.scopes_len as usize) * 4)
+						if (marks_heap as u64) == 0 then
+							seg.seg_free(a_au, mv_ptr)
+							sess.*.oom = 1
+							sess.*.last_status = abi.STATUS_UNKNOWN
+							local _ = hsh.out_cstr(out, &s_unk[0])
+							return abi.STATUS_UNKNOWN
+						end
+						marks_use = marks_heap as *u32
 					end
-					local mp = marks_ptr as *u32
 					local sc_arr = sess.*.scopes as *const abi.ScopeFrame
 					local smi: u32 = 0
 					while smi < sess.*.scopes_len do
-						mp[smi] = sc_arr[smi].asserts_len
+						marks_use[smi] = sc_arr[smi].asserts_len
 						smi = smi + 1
 					end
 				end
-				iq.scope_marks = marks_ptr as u64
+				iq.scope_marks = marks_use as u64
 				local ax_st = tauflia.solve_model_inc(a_au, actx, &iq, &sess.*.auflia_inc, mv_ptr as *abi.AufliaModelView)
-				seg.seg_free(a_au, marks_ptr)
+				if (marks_heap as u64) ~= 0 then
+					seg.seg_free(a_au, marks_heap)
+				end
 				if ax_st == abi.STATUS_SAT then
 					sess.*.last_status = abi.STATUS_SAT
 					sess.*.auflia_model = mv_ptr as u64

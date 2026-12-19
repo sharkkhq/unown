@@ -161,6 +161,197 @@ function _grow_bytes(a: *seg.SegAlloc, old: *u8, old_cap: u32, req: u32, elem_sz
 end
 
 // ============================================================================
+// Inline BigRat / DeltaRat Fast-Path Helpers & Persistent Position Map
+// ============================================================================
+
+function _br_init_fast(r: *abi.BigRat)
+	r.*.n_limbs = 0
+	r.*.n_val = 0
+	r.*.n_len = 0
+	r.*.n_cap = 0
+	r.*.n_sign = 0
+	r.*._npad = 0
+	r.*.d_limbs = 0
+	r.*.d_val = 1
+	r.*.d_len = 0
+	r.*.d_cap = 0
+	r.*.d_sign = 1
+	r.*._dpad = 0
+end
+
+function _br_free_fast(a: *seg.SegAlloc, r: *abi.BigRat)
+	if ((r.*.n_limbs | r.*.d_limbs) ~= 0) then
+		bn.br_free(a, r)
+		return
+	end
+	r.*.n_val = 0
+	r.*.n_len = 0
+	r.*.n_sign = 0
+	r.*.d_val = 1
+	r.*.d_len = 0
+	r.*.d_sign = 1
+end
+
+function _br_copy_fast(a: *seg.SegAlloc, dst: *abi.BigRat, src: *const abi.BigRat): bool
+	if (src.*.n_len == 0) and (src.*.d_len == 0) then
+		local snv = src.*.n_val
+		local sns = src.*.n_sign
+		local sdv = src.*.d_val
+		local sds = src.*.d_sign
+		dst.*.n_val = snv
+		dst.*.n_len = 0
+		dst.*.n_sign = sns
+		dst.*.d_val = sdv
+		dst.*.d_len = 0
+		dst.*.d_sign = sds
+		return true
+	end
+	return bn.br_copy(a, dst, src)
+end
+
+function _br_add_fast(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	if (x.*.n_len == 0) and (x.*.d_len == 0) and (x.*.d_val == 1) and (y.*.n_len == 0) and (y.*.d_len == 0) and (y.*.d_val == 1) then
+		local xv = x.*.n_val
+		local yv = y.*.n_val
+		local xs = x.*.n_sign
+		local ys = y.*.n_sign
+		if xs == 0 then
+			dst.*.n_val = yv
+			dst.*.n_len = 0
+			dst.*.n_sign = ys
+			dst.*.d_val = 1
+			dst.*.d_len = 0
+			dst.*.d_sign = 1
+			return true
+		end
+		if ys == 0 then
+			dst.*.n_val = xv
+			dst.*.n_len = 0
+			dst.*.n_sign = xs
+			dst.*.d_val = 1
+			dst.*.d_len = 0
+			dst.*.d_sign = 1
+			return true
+		end
+		if xs == ys then
+			if xv <= (0xffffffffffffffff - yv) then
+				dst.*.n_val = xv + yv
+				dst.*.n_len = 0
+				dst.*.n_sign = xs
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			end
+		else
+			if xv == yv then
+				dst.*.n_val = 0
+				dst.*.n_len = 0
+				dst.*.n_sign = 0
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			elseif xv > yv then
+				dst.*.n_val = xv - yv
+				dst.*.n_len = 0
+				dst.*.n_sign = xs
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			else
+				dst.*.n_val = yv - xv
+				dst.*.n_len = 0
+				dst.*.n_sign = ys
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			end
+		end
+	end
+	return bn.br_add(a, dst, x, y)
+end
+
+function _dr_copy_fast(a: *seg.SegAlloc, dst: *abi.DeltaRat, src: *const abi.DeltaRat): bool
+	local dv = (dst as *u8) as *abi.BigRat
+	local sv = (src as *const u8) as *const abi.BigRat
+	if not _br_copy_fast(a, dv, sv) then
+		return false
+	end
+	local dd = (&(dst as *u8)[64]) as *abi.BigRat
+	local sd = (&(src as *const u8)[64]) as *const abi.BigRat
+	return _br_copy_fast(a, dd, sd)
+end
+
+function _dr_cmp_fast(a: *seg.SegAlloc, x: *const abi.DeltaRat, y: *const abi.DeltaRat): (i32, bool)
+	local xv = (x as *const u8) as *const abi.BigRat
+	local yv = (y as *const u8) as *const abi.BigRat
+	local xd = (&(x as *const u8)[64]) as *const abi.BigRat
+	local yd = (&(y as *const u8)[64]) as *const abi.BigRat
+	if (xv.*.n_len == 0) and (xv.*.d_len == 0) and (xv.*.d_val == 1) and (yv.*.n_len == 0) and (yv.*.d_len == 0) and (yv.*.d_val == 1) and (xd.*.n_sign == 0) and (yd.*.n_sign == 0) then
+		local xs = xv.*.n_sign
+		local ys = yv.*.n_sign
+		if xs ~= ys then
+			if xs < ys then
+				return -1, true
+			end
+			return 1, true
+		end
+		if xs == 0 then
+			return 0, true
+		end
+		local xval = xv.*.n_val
+		local yval = yv.*.n_val
+		if xval == yval then
+			return 0, true
+		end
+		if xs > 0 then
+			if xval < yval then
+				return -1, true
+			end
+			return 1, true
+		end
+		if xval > yval then
+			return -1, true
+		end
+		return 1, true
+	end
+	local c, ok = bn.dr_cmp(a, x, y)
+	return c, ok
+end
+
+function _ensure_pos_map(st: *abi.ArithState, need: u32): bool
+	if need <= st.*.pos_map_cap then
+		return true
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	local old_cap = st.*.pos_map_cap
+	local np, nc = _grow_bytes(a, st.*.pos_map as *u8, old_cap, need, 4)
+	if (np as u64) == 0 then
+		return false
+	end
+	local pm = np as *u32
+	local i = old_cap
+	while i < nc do
+		pm[i] = abi.ID_NONE
+		i = i + 1
+	end
+	st.*.pos_map = np as u64
+	st.*.pos_map_cap = nc
+	return true
+end
+
+function _pm_clear_row(pm: *u32, es: *const RowEntry, n: u32)
+	local ci: u32 = 0
+	while ci < n do
+		pm[es[ci].var_id] = abi.ID_NONE
+		ci = ci + 1
+	end
+end
+
+// ============================================================================
 // Column Occurrence Lists & Unit-Rational Fast-Path Helpers
 // ============================================================================
 
@@ -234,10 +425,16 @@ end
 
 // dst += y (exact DeltaRat addition without br_mul scratch)
 function _dr_add(a: *seg.SegAlloc, dst: *abi.DeltaRat, x: *const abi.DeltaRat, y: *const abi.DeltaRat): bool
-	if not bn.br_add(a, bn.dr_v(dst), bn.dr_v_c(x), bn.dr_v_c(y)) then
+	local dv = (dst as *u8) as *abi.BigRat
+	local xv = (x as *const u8) as *const abi.BigRat
+	local yv = (y as *const u8) as *const abi.BigRat
+	if not _br_add_fast(a, dv, xv, yv) then
 		return false
 	end
-	return bn.br_add(a, bn.dr_d(dst), bn.dr_d_c(x), bn.dr_d_c(y))
+	local dd = (&(dst as *u8)[64]) as *abi.BigRat
+	local xd = (&(x as *const u8)[64]) as *const abi.BigRat
+	local yd = (&(y as *const u8)[64]) as *const abi.BigRat
+	return _br_add_fast(a, dd, xd, yd)
 end
 
 // ============================================================================
@@ -268,18 +465,18 @@ function _lin_free(a: *seg.SegAlloc, e: *LinExpr)
 end
 
 function _lin_add_term(a: *seg.SegAlloc, e: *LinExpr, vid: u32, coeff: *const abi.BigRat): bool
-	if bn.br_is_zero(coeff) then
+	if coeff.*.n_sign == 0 then
 		return true
 	end
 	local ts = e.*.terms as *RowEntry
 	local i: u32 = 0
 	while i < e.*.len do
 		if ts[i].var_id == vid then
-			if not bn.br_add(a, &ts[i].coeff, &ts[i].coeff, coeff) then
+			if not _br_add_fast(a, &ts[i].coeff, &ts[i].coeff, coeff) then
 				return false
 			end
-			if bn.br_is_zero(&ts[i].coeff) then
-				bn.br_free(a, &ts[i].coeff)
+			if ts[i].coeff.n_sign == 0 then
+				_br_free_fast(a, &ts[i].coeff)
 				local last = e.*.len - 1
 				if i ~= last then
 					ts[i] = ts[last]
@@ -300,9 +497,9 @@ function _lin_add_term(a: *seg.SegAlloc, e: *LinExpr, vid: u32, coeff: *const ab
 	local idx = e.*.len
 	ts[idx].var_id = vid
 	ts[idx]._pad = 0
-	bn.br_init(&ts[idx].coeff)
-	if not bn.br_copy(a, &ts[idx].coeff, coeff) then
-		bn.br_free(a, &ts[idx].coeff)
+	_br_init_fast(&ts[idx].coeff)
+	if not _br_copy_fast(a, &ts[idx].coeff, coeff) then
+		_br_free_fast(a, &ts[idx].coeff)
 		return false
 	end
 	e.*.len = idx + 1
@@ -455,6 +652,10 @@ export function destroy(st: *abi.ArithState)
 		return
 	end
 	_free_contents(st)
+	local a = st.*.alloc as *seg.SegAlloc
+	if ((a as u64) ~= 0) and (st.*.pos_map ~= 0) then
+		seg.seg_free(a, st.*.pos_map as *u8)
+	end
 	_zero(st as *u8, sizeof(abi.ArithState))
 end
 
@@ -464,6 +665,8 @@ export function reset(st: *abi.ArithState)
 	local sctx = st.*.sat as *abi.SatSolver
 	local dlog = st.*.drat_log
 	local budget = st.*.split_budget
+	local pmap = st.*.pos_map
+	local pmcap = st.*.pos_map_cap
 	_free_contents(st)
 	_zero(st as *u8, sizeof(abi.ArithState))
 	st.*.alloc = alloc as u64
@@ -471,6 +674,8 @@ export function reset(st: *abi.ArithState)
 	st.*.sat = sctx as u64
 	st.*.drat_log = dlog
 	st.*.split_budget = budget
+	st.*.pos_map = pmap
+	st.*.pos_map_cap = pmcap
 end
 
 export function set_drat_log(st: *abi.ArithState, log: *abi.ClauseLog)
@@ -584,7 +789,7 @@ export function pop(st: *abi.ArithState)
 				local bvar = rs_c[found].basic_var
 				local tgt: abi.DeltaRat
 				bn.dr_init(&tgt)
-				if not bn.dr_copy(a, &tgt, &vs[bvar].val) then
+				if not _dr_copy_fast(a, &tgt, &vs[bvar].val) then
 					bn.dr_free(a, &tgt)
 					st.*.oom = 1
 					return
@@ -900,7 +1105,7 @@ function _add_uncond_bound(st: *abi.ArithState, vid: u32, is_upper: u32, bnd: *c
 	ubs[idx].var_id = vid
 	ubs[idx].is_upper = is_upper
 	bn.dr_init(&ubs[idx].bound)
-	if not bn.dr_copy(a, &ubs[idx].bound, bnd) then
+	if not _dr_copy_fast(a, &ubs[idx].bound, bnd) then
 		bn.dr_free(a, &ubs[idx].bound)
 		st.*.oom = 1
 		return false
@@ -933,7 +1138,7 @@ function _register_bound_atom(st: *abi.ArithState, vid: u32, is_upper: u32, bnd:
 	ats[idx]._pad = 0
 	bn.dr_init(&ats[idx].bound)
 	bn.dr_init(&ats[idx].neg_bound)
-	if (not bn.dr_copy(a, &ats[idx].bound, bnd)) or (not bn.dr_copy(a, &ats[idx].neg_bound, neg_bnd)) then
+	if (not _dr_copy_fast(a, &ats[idx].bound, bnd)) or (not _dr_copy_fast(a, &ats[idx].neg_bound, neg_bnd)) then
 		bn.dr_free(a, &ats[idx].bound)
 		bn.dr_free(a, &ats[idx].neg_bound)
 		st.*.oom = 1
@@ -2358,11 +2563,11 @@ function _update_nonbasic(st: *abi.ArithState, nb_var: u32, new_val: *const abi.
 	if bn.br_is_zero(bn.dr_v_c(&delta)) and bn.br_is_zero(bn.dr_d_c(&delta)) then
 		return true
 	end
-	if not bn.dr_copy(a, &vs[nb_var].val, new_val) then
+	if not _dr_copy_fast(a, &vs[nb_var].val, new_val) then
 		st.*.oom = 1
 		return false
 	end
-	if not bn.dr_copy(a, &neg_delta, &delta) then
+	if not _dr_copy_fast(a, &neg_delta, &delta) then
 		st.*.oom = 1
 		return false
 	end
@@ -2417,18 +2622,18 @@ function _row_add_entry(st: *abi.ArithState, rid: u32, vid: u32, coeff: *const a
 	local a = st.*.alloc as *seg.SegAlloc
 	local rs = st.*.rows as *TableauRow
 	local row = &rs[rid]
-	if bn.br_is_zero(coeff) then
+	if coeff.*.n_sign == 0 then
 		return true
 	end
 	local es = row.*.entries as *RowEntry
 	local i: u32 = 0
 	while i < row.*.len do
 		if es[i].var_id == vid then
-			if not bn.br_add(a, &es[i].coeff, &es[i].coeff, coeff) then
+			if not _br_add_fast(a, &es[i].coeff, &es[i].coeff, coeff) then
 				return false
 			end
-			if bn.br_is_zero(&es[i].coeff) then
-				bn.br_free(a, &es[i].coeff)
+			if es[i].coeff.n_sign == 0 then
+				_br_free_fast(a, &es[i].coeff)
 				local last = row.*.len - 1
 				if i ~= last then
 					es[i] = es[last]
@@ -2450,20 +2655,20 @@ function _row_add_entry(st: *abi.ArithState, rid: u32, vid: u32, coeff: *const a
 	local idx = row.*.len
 	es[idx].var_id = vid
 	es[idx]._pad = 0
-	bn.br_init(&es[idx].coeff)
-	if not bn.br_copy(a, &es[idx].coeff, coeff) then
-		bn.br_free(a, &es[idx].coeff)
+	_br_init_fast(&es[idx].coeff)
+	if not _br_copy_fast(a, &es[idx].coeff, coeff) then
+		_br_free_fast(a, &es[idx].coeff)
 		return false
 	end
 	if not _col_add(st, vid, rid) then
-		bn.br_free(a, &es[idx].coeff)
+		_br_free_fast(a, &es[idx].coeff)
 		return false
 	end
 	row.*.len = idx + 1
 	return true
 end
 
-// C15: O(len_r + len_piv) scatter-gather substitution of x_j into all rows containing j_var
+// C15/C16: O(len_r + len_piv) scatter-gather substitution of x_j into all rows containing j_var
 function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
 	local a = st.*.alloc as *seg.SegAlloc
 	local rs = st.*.rows as *TableauRow
@@ -2472,35 +2677,29 @@ function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
 	local c_rj: abi.BigRat
 	local neg_c: abi.BigRat
 	local prod: abi.BigRat
-	bn.br_init(&c_rj)
-	bn.br_init(&neg_c)
-	bn.br_init(&prod)
-	defer bn.br_free(a, &c_rj)
-	defer bn.br_free(a, &neg_c)
-	defer bn.br_free(a, &prod)
+	_br_init_fast(&c_rj)
+	_br_init_fast(&neg_c)
+	_br_init_fast(&prod)
+	defer _br_free_fast(a, &c_rj)
+	defer _br_free_fast(a, &neg_c)
+	defer _br_free_fast(a, &prod)
 
 	local nvars = st.*.vars_len
-	local use_map = (piv_len >= 3) and (nvars > 0)
-	local pos_ptr: *u8 = 0 as *u8
+	local use_map = (piv_len >= 2) and (nvars > 0)
 	local pm: *u32 = 0 as *u32
 	if use_map then
-		pos_ptr = seg.seg_alloc(a, (nvars as usize) * 4)
-		if (pos_ptr as u64) == 0 then
+		if not _ensure_pos_map(st, nvars) then
 			st.*.oom = 1
 			return false
 		end
-		pm = pos_ptr as *u32
-		local zi: u32 = 0
-		while zi < nvars do
-			pm[zi] = abi.ID_NONE
-			zi = zi + 1
-		end
+		pm = st.*.pos_map as *u32
 	end
-	defer seg.seg_free(a, pos_ptr)
 
 	local vs = st.*.vars as *ArithVar
 	while vs[j_var].col_rows_len > 0 do
-		local r = (vs[j_var].col_rows as *const u32)[0]
+		local n_cr = vs[j_var].col_rows_len - 1
+		vs[j_var].col_rows_len = n_cr
+		local r = (vs[j_var].col_rows as *const u32)[n_cr]
 		local r_es = rs[r].entries as *RowEntry
 		local rlen0 = rs[r].len
 		local p2: u32 = abi.ID_NONE
@@ -2522,14 +2721,16 @@ function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
 					ci0 = ci0 + 1
 				end
 			end
-			_col_del(st, j_var, r)
 			continue
 		end
-		if not bn.br_copy(a, &c_rj, &r_es[p2].coeff) then
+		if not _br_copy_fast(a, &c_rj, &r_es[p2].coeff) then
+			if use_map then
+				_pm_clear_row(pm, r_es, rlen0)
+			end
 			st.*.oom = 1
 			return false
 		end
-		bn.br_free(a, &r_es[p2].coeff)
+		_br_free_fast(a, &r_es[p2].coeff)
 		local rlast = rlen0 - 1
 		if p2 ~= rlast then
 			r_es[p2] = r_es[rlast]
@@ -2541,9 +2742,11 @@ function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
 		if use_map then
 			pm[j_var] = abi.ID_NONE
 		end
-		_col_del(st, j_var, r)
 
-		if not bn.br_copy(a, &neg_c, &c_rj) then
+		if not _br_copy_fast(a, &neg_c, &c_rj) then
+			if use_map then
+				_pm_clear_row(pm, r_es, rlast)
+			end
 			st.*.oom = 1
 			return false
 		end
@@ -2558,6 +2761,7 @@ function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
 					dp = &neg_c
 				elseif psgn ~= 1 then
 					if not bn.br_mul(a, &prod, &c_rj, &piv_es[k].coeff) then
+						_pm_clear_row(pm, r_es, rs[r].len)
 						st.*.oom = 1
 						return false
 					end
@@ -2565,9 +2769,10 @@ function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
 				end
 				local e_idx = pm[pv_var]
 				if e_idx == abi.ID_NONE then
-					if not bn.br_is_zero(dp) then
+					if dp.*.n_sign ~= 0 then
 						local np, nc = _grow_bytes(a, rs[r].entries as *u8, rs[r].cap, rs[r].len + 1, sizeof(RowEntry))
 						if (np as u64) == 0 then
+							_pm_clear_row(pm, r_es, rs[r].len)
 							st.*.oom = 1
 							return false
 						end
@@ -2577,27 +2782,30 @@ function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
 						local idx = rs[r].len
 						r_es[idx].var_id = pv_var
 						r_es[idx]._pad = 0
-						bn.br_init(&r_es[idx].coeff)
-						if not bn.br_copy(a, &r_es[idx].coeff, dp) then
-							bn.br_free(a, &r_es[idx].coeff)
+						_br_init_fast(&r_es[idx].coeff)
+						if not _br_copy_fast(a, &r_es[idx].coeff, dp) then
+							_br_free_fast(a, &r_es[idx].coeff)
+							_pm_clear_row(pm, r_es, rs[r].len)
 							st.*.oom = 1
 							return false
 						end
 						if not _col_add(st, pv_var, r) then
-							bn.br_free(a, &r_es[idx].coeff)
+							_br_free_fast(a, &r_es[idx].coeff)
+							_pm_clear_row(pm, r_es, rs[r].len)
 							st.*.oom = 1
 							return false
 						end
 						rs[r].len = idx + 1
 						pm[pv_var] = idx
 					end
-				elseif not bn.br_is_zero(dp) then
-					if not bn.br_add(a, &r_es[e_idx].coeff, &r_es[e_idx].coeff, dp) then
+				elseif dp.*.n_sign ~= 0 then
+					if not _br_add_fast(a, &r_es[e_idx].coeff, &r_es[e_idx].coeff, dp) then
+						_pm_clear_row(pm, r_es, rs[r].len)
 						st.*.oom = 1
 						return false
 					end
-					if bn.br_is_zero(&r_es[e_idx].coeff) then
-						bn.br_free(a, &r_es[e_idx].coeff)
+					if r_es[e_idx].coeff.n_sign == 0 then
+						_br_free_fast(a, &r_es[e_idx].coeff)
 						local rnlen = rs[r].len - 1
 						if e_idx ~= rnlen then
 							r_es[e_idx] = r_es[rnlen]
@@ -2712,7 +2920,7 @@ function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_v
 			return false
 		end
 	end
-	if (not bn.dr_copy(a, &neg_theta, &theta)) then
+	if (not _dr_copy_fast(a, &neg_theta, &theta)) then
 		st.*.oom = 1
 		return false
 	end
@@ -2720,7 +2928,7 @@ function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_v
 	bn.br_neg(bn.dr_d(&neg_theta))
 
 	// Update values: val[i_var] = target_val, val[j_var] += theta, and for all other rows r containing j_var: val[b_r] += a_{r,j} * theta!
-	if not bn.dr_copy(a, &vs[i_var].val, target_val) then
+	if not _dr_copy_fast(a, &vs[i_var].val, target_val) then
 		st.*.oom = 1
 		return false
 	end
@@ -2833,7 +3041,7 @@ function _assert_bound(st: *abi.ArithState, vid: u32, is_upper: u32, bnd: *const
 	local vs = st.*.vars as *ArithVar
 	if is_upper ~= 0 then
 		if vs[vid].has_hi ~= 0 then
-			local c, ok = bn.dr_cmp(a, bnd, &vs[vid].hi)
+			local c, ok = _dr_cmp_fast(a, bnd, &vs[vid].hi)
 			if not ok then
 				st.*.oom = 1
 				return 3
@@ -2844,7 +3052,7 @@ function _assert_bound(st: *abi.ArithState, vid: u32, is_upper: u32, bnd: *const
 		end
 		// Check immediate contradiction with lower bound: bnd < lo
 		if vs[vid].has_lo ~= 0 then
-			local c, ok = bn.dr_cmp(a, bnd, &vs[vid].lo)
+			local c, ok = _dr_cmp_fast(a, bnd, &vs[vid].lo)
 			if not ok then
 				st.*.oom = 1
 				return 3
@@ -2869,14 +3077,14 @@ function _assert_bound(st: *abi.ArithState, vid: u32, is_upper: u32, bnd: *const
 				return 1
 			end
 		end
-		if not bn.dr_copy(a, &vs[vid].hi, bnd) then
+		if not _dr_copy_fast(a, &vs[vid].hi, bnd) then
 			st.*.oom = 1
 			return 3
 		end
 		vs[vid].has_hi = 1
 		vs[vid].hi_reason = reason
 		if vs[vid].is_basic == 0 then
-			local cv, ok = bn.dr_cmp(a, &vs[vid].val, bnd)
+			local cv, ok = _dr_cmp_fast(a, &vs[vid].val, bnd)
 			if not ok then
 				st.*.oom = 1
 				return 3
@@ -2889,7 +3097,7 @@ function _assert_bound(st: *abi.ArithState, vid: u32, is_upper: u32, bnd: *const
 		end
 	else
 		if vs[vid].has_lo ~= 0 then
-			local c, ok = bn.dr_cmp(a, bnd, &vs[vid].lo)
+			local c, ok = _dr_cmp_fast(a, bnd, &vs[vid].lo)
 			if not ok then
 				st.*.oom = 1
 				return 3
@@ -2899,7 +3107,7 @@ function _assert_bound(st: *abi.ArithState, vid: u32, is_upper: u32, bnd: *const
 			end
 		end
 		if vs[vid].has_hi ~= 0 then
-			local c, ok = bn.dr_cmp(a, bnd, &vs[vid].hi)
+			local c, ok = _dr_cmp_fast(a, bnd, &vs[vid].hi)
 			if not ok then
 				st.*.oom = 1
 				return 3
@@ -2924,14 +3132,14 @@ function _assert_bound(st: *abi.ArithState, vid: u32, is_upper: u32, bnd: *const
 				return 1
 			end
 		end
-		if not bn.dr_copy(a, &vs[vid].lo, bnd) then
+		if not _dr_copy_fast(a, &vs[vid].lo, bnd) then
 			st.*.oom = 1
 			return 3
 		end
 		vs[vid].has_lo = 1
 		vs[vid].lo_reason = reason
 		if vs[vid].is_basic == 0 then
-			local cv, ok = bn.dr_cmp(a, &vs[vid].val, bnd)
+			local cv, ok = _dr_cmp_fast(a, &vs[vid].val, bnd)
 			if not ok then
 				st.*.oom = 1
 				return 3
@@ -2970,7 +3178,7 @@ function _simplex_solve(st: *abi.ArithState): u32
 				local is_v = false
 				local vlo = false
 				if vs[vi].has_lo ~= 0 then
-					local c, ok = bn.dr_cmp(a, &vs[vi].val, &vs[vi].lo)
+					local c, ok = _dr_cmp_fast(a, &vs[vi].val, &vs[vi].lo)
 					if not ok then
 						st.*.oom = 1
 						return abi.ARITH_ERR
@@ -2981,7 +3189,7 @@ function _simplex_solve(st: *abi.ArithState): u32
 					end
 				end
 				if (not is_v) and (vs[vi].has_hi ~= 0) then
-					local c, ok = bn.dr_cmp(a, &vs[vi].val, &vs[vi].hi)
+					local c, ok = _dr_cmp_fast(a, &vs[vi].val, &vs[vi].hi)
 					if not ok then
 						st.*.oom = 1
 						return abi.ARITH_ERR
@@ -3033,7 +3241,7 @@ function _simplex_solve(st: *abi.ArithState): u32
 					if vs[j].has_hi == 0 then
 						can_use = true
 					else
-						local c, ok = bn.dr_cmp(a, &vs[j].val, &vs[j].hi)
+						local c, ok = _dr_cmp_fast(a, &vs[j].val, &vs[j].hi)
 						if not ok then
 							st.*.oom = 1
 							return abi.ARITH_ERR
@@ -3046,7 +3254,7 @@ function _simplex_solve(st: *abi.ArithState): u32
 					if vs[j].has_lo == 0 then
 						can_use = true
 					else
-						local c, ok = bn.dr_cmp(a, &vs[j].val, &vs[j].lo)
+						local c, ok = _dr_cmp_fast(a, &vs[j].val, &vs[j].lo)
 						if not ok then
 							st.*.oom = 1
 							return abi.ARITH_ERR
@@ -3062,7 +3270,7 @@ function _simplex_solve(st: *abi.ArithState): u32
 					if vs[j].has_lo == 0 then
 						can_use = true
 					else
-						local c, ok = bn.dr_cmp(a, &vs[j].val, &vs[j].lo)
+						local c, ok = _dr_cmp_fast(a, &vs[j].val, &vs[j].lo)
 						if not ok then
 							st.*.oom = 1
 							return abi.ARITH_ERR
@@ -3075,7 +3283,7 @@ function _simplex_solve(st: *abi.ArithState): u32
 					if vs[j].has_hi == 0 then
 						can_use = true
 					else
-						local c, ok = bn.dr_cmp(a, &vs[j].val, &vs[j].hi)
+						local c, ok = _dr_cmp_fast(a, &vs[j].val, &vs[j].hi)
 						if not ok then
 							st.*.oom = 1
 							return abi.ARITH_ERR
@@ -3157,9 +3365,9 @@ function _simplex_solve(st: *abi.ArithState): u32
 		bn.dr_init(&tgt)
 		local ok_c = false
 		if viol_lo then
-			ok_c = bn.dr_copy(a, &tgt, &vs[bad_v].lo)
+			ok_c = _dr_copy_fast(a, &tgt, &vs[bad_v].lo)
 		else
-			ok_c = bn.dr_copy(a, &tgt, &vs[bad_v].hi)
+			ok_c = _dr_copy_fast(a, &tgt, &vs[bad_v].hi)
 		end
 		if not ok_c then
 			bn.dr_free(a, &tgt)
@@ -4465,7 +4673,7 @@ function _materialize_model(st: *abi.ArithState): bool
 		local old_m = st.*.model_entries as *abi.ArithModelEntry
 		local mi: u32 = 0
 		while mi < st.*.model_ent_len do
-			bn.br_free(a, (&old_m[mi].val_raw[0]) as *abi.BigRat)
+			_br_free_fast(a, (&old_m[mi].val_raw[0]) as *abi.BigRat)
 			mi = mi + 1
 		end
 	end
@@ -4494,9 +4702,9 @@ function _materialize_model(st: *abi.ArithState): bool
 			mes[idx].term_id = vs[vi].term_id
 			mes[idx].is_int = vs[vi].is_int
 			local rv = (&mes[idx].val_raw[0]) as *abi.BigRat
-			bn.br_init(rv)
-			if (not bn.br_copy(a, rv, bn.dr_v_c(&vs[vi].val))) or (not bn.br_add_mul(a, rv, bn.dr_d_c(&vs[vi].val), &delta0)) then
-				bn.br_free(a, rv)
+			_br_init_fast(rv)
+			if (not _br_copy_fast(a, rv, bn.dr_v_c(&vs[vi].val))) or (not bn.br_add_mul(a, rv, bn.dr_d_c(&vs[vi].val), &delta0)) then
+				_br_free_fast(a, rv)
 				st.*.oom = 1
 				return false
 			end
@@ -4533,11 +4741,11 @@ function _snap_nonbasic_deltas(st: *abi.ArithState): bool
 			local picked = false
 			if (vs[vi].has_lo ~= 0) and (vs[vi].has_hi ~= 0) then
 				if bn.br_is_zero(bn.dr_d_c(&vs[vi].lo)) then
-					if bn.dr_copy(a, &cand_dr, &vs[vi].lo) then
+					if _dr_copy_fast(a, &cand_dr, &vs[vi].lo) then
 						picked = true
 					end
 				elseif bn.br_is_zero(bn.dr_d_c(&vs[vi].hi)) then
-					if bn.dr_copy(a, &cand_dr, &vs[vi].hi) then
+					if _dr_copy_fast(a, &cand_dr, &vs[vi].hi) then
 						picked = true
 					end
 				else
@@ -4550,7 +4758,7 @@ function _snap_nonbasic_deltas(st: *abi.ArithState): bool
 				end
 			elseif vs[vi].has_lo ~= 0 then
 				if bn.br_is_zero(bn.dr_d_c(&vs[vi].lo)) then
-					if bn.dr_copy(a, &cand_dr, &vs[vi].lo) then
+					if _dr_copy_fast(a, &cand_dr, &vs[vi].lo) then
 						picked = true
 					end
 				elseif bn.br_add(a, &cand_v, bn.dr_v_c(&vs[vi].lo), &one) and bn.dr_set_rat(a, &cand_dr, &cand_v, 0) then
@@ -4558,7 +4766,7 @@ function _snap_nonbasic_deltas(st: *abi.ArithState): bool
 				end
 			elseif vs[vi].has_hi ~= 0 then
 				if bn.br_is_zero(bn.dr_d_c(&vs[vi].hi)) then
-					if bn.dr_copy(a, &cand_dr, &vs[vi].hi) then
+					if _dr_copy_fast(a, &cand_dr, &vs[vi].hi) then
 						picked = true
 					end
 				elseif bn.br_sub(a, &cand_v, bn.dr_v_c(&vs[vi].hi), &one) and bn.dr_set_rat(a, &cand_dr, &cand_v, 0) then
@@ -4800,7 +5008,7 @@ function _opt_pick_entering(st: *abi.ArithState, rc: *const abi.BigRat, nvars: u
 			if s > 0 then
 				local room = true
 				if vs[j].has_hi ~= 0 then
-					local c, ok = bn.dr_cmp(a, &vs[j].val, &vs[j].hi)
+					local c, ok = _dr_cmp_fast(a, &vs[j].val, &vs[j].hi)
 					if not ok then
 						st.*.oom = 1
 						return abi.ID_NONE, false
@@ -4815,7 +5023,7 @@ function _opt_pick_entering(st: *abi.ArithState, rc: *const abi.BigRat, nvars: u
 			elseif s < 0 then
 				local room = true
 				if vs[j].has_lo ~= 0 then
-					local c, ok = bn.dr_cmp(a, &vs[j].val, &vs[j].lo)
+					local c, ok = _dr_cmp_fast(a, &vs[j].val, &vs[j].lo)
 					if not ok then
 						st.*.oom = 1
 						return abi.ID_NONE, false
@@ -4952,7 +5160,7 @@ function _opt_ratio(st: *abi.ArithState, j: u32, dir: i32, out_theta: *abi.Delta
 				if not has_best then
 					better = true
 				else
-					local c, ok = bn.dr_cmp(a, &cand, &best)
+					local c, ok = _dr_cmp_fast(a, &cand, &best)
 					if not ok then
 						st.*.oom = 1
 						return RATIO_ERR
@@ -4966,7 +5174,7 @@ function _opt_ratio(st: *abi.ArithState, j: u32, dir: i32, out_theta: *abi.Delta
 					end
 				end
 				if better then
-					if not bn.dr_copy(a, &best, &cand) then
+					if not _dr_copy_fast(a, &best, &cand) then
 						st.*.oom = 1
 						return RATIO_ERR
 					end
@@ -4986,7 +5194,7 @@ function _opt_ratio(st: *abi.ArithState, j: u32, dir: i32, out_theta: *abi.Delta
 	if not has_best then
 		return RATIO_UNBOUNDED
 	end
-	if not bn.dr_copy(a, out_theta, &best) then
+	if not _dr_copy_fast(a, out_theta, &best) then
 		st.*.oom = 1
 		return RATIO_ERR
 	end
@@ -5150,7 +5358,7 @@ export function optimize_tableau(st: *abi.ArithState, obj_tid: u32, is_max: bool
 				bn.br_neg(bn.dr_v(&target))
 				bn.br_neg(bn.dr_d(&target))
 			end
-			if not bn.dr_copy(a, out_val, &target) then
+			if not _dr_copy_fast(a, out_val, &target) then
 				st.*.oom = 1
 				return abi.TAB_OPT_ERR
 			end
@@ -5186,12 +5394,12 @@ export function optimize_tableau(st: *abi.ArithState, obj_tid: u32, is_max: bool
 		local vs = st.*.vars as *ArithVar
 		if leave == abi.ID_NONE then
 			if dir > 0 then
-				if not bn.dr_copy(a, &target, &vs[entering].hi) then
+				if not _dr_copy_fast(a, &target, &vs[entering].hi) then
 					st.*.oom = 1
 					return abi.TAB_OPT_ERR
 				end
 			else
-				if not bn.dr_copy(a, &target, &vs[entering].lo) then
+				if not _dr_copy_fast(a, &target, &vs[entering].lo) then
 					st.*.oom = 1
 					return abi.TAB_OPT_ERR
 				end
@@ -5200,7 +5408,7 @@ export function optimize_tableau(st: *abi.ArithState, obj_tid: u32, is_max: bool
 				return abi.TAB_OPT_ERR
 			end
 		else
-			if not bn.dr_copy(a, &new_xj, &vs[entering].val) then
+			if not _dr_copy_fast(a, &new_xj, &vs[entering].val) then
 				st.*.oom = 1
 				return abi.TAB_OPT_ERR
 			end
@@ -5219,12 +5427,12 @@ export function optimize_tableau(st: *abi.ArithState, obj_tid: u32, is_max: bool
 				return abi.TAB_OPT_ERR
 			end
 			if leave_hi ~= 0 then
-				if not bn.dr_copy(a, &target, &vs[leave].hi) then
+				if not _dr_copy_fast(a, &target, &vs[leave].hi) then
 					st.*.oom = 1
 					return abi.TAB_OPT_ERR
 				end
 			else
-				if not bn.dr_copy(a, &target, &vs[leave].lo) then
+				if not _dr_copy_fast(a, &target, &vs[leave].lo) then
 					st.*.oom = 1
 					return abi.TAB_OPT_ERR
 				end

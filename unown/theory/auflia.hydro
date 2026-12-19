@@ -2092,6 +2092,9 @@ function _eval_term_eq(ls: *const LocalSolver, amv: *const abi.ArithModelView, u
 			local ents = amv.*.entries as *const abi.ArithModelEntry
 			local p1 = &ents[e1].val_raw[0] as *const abi.BigRat
 			local p2 = &ents[e2].val_raw[0] as *const abi.BigRat
+			if (p1.*.n_len == 0) and (p2.*.n_len == 0) and (p1.*.d_len == 0) and (p2.*.d_len == 0) then
+				return ((p1.*.n_sign == p2.*.n_sign) and (p1.*.n_val == p2.*.n_val) and (p1.*.d_val == p2.*.d_val)), true
+			end
 			local c, okc = bn.br_cmp(a, p1, p2)
 			if not okc then
 				return false, false
@@ -2100,38 +2103,87 @@ function _eval_term_eq(ls: *const LocalSolver, amv: *const abi.ArithModelView, u
 		end
 		local r1: abi.BigRat
 		local r2: abi.BigRat
-		bn.br_init(&r1)
-		bn.br_init(&r2)
-		defer bn.br_free(a, &r1)
-		defer bn.br_free(a, &r2)
+		r1.n_limbs = 0
+		r1.n_val = 0
+		r1.n_len = 0
+		r1.n_cap = 0
+		r1.n_sign = 0
+		r1.d_limbs = 0
+		r1.d_val = 1
+		r1.d_len = 0
+		r1.d_cap = 0
+		r1.d_sign = 1
+		r2.n_limbs = 0
+		r2.n_val = 0
+		r2.n_len = 0
+		r2.n_cap = 0
+		r2.n_sign = 0
+		r2.d_limbs = 0
+		r2.d_val = 1
+		r2.d_len = 0
+		r2.d_cap = 0
+		r2.d_sign = 1
 		local ok1 = false
 		local ok2 = false
 		if (e1 ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
 			local ents = amv.*.entries as *const abi.ArithModelEntry
-			ok1 = bn.br_copy(a, &r1, &ents[e1].val_raw[0] as *const abi.BigRat)
+			local pe1 = &ents[e1].val_raw[0] as *const abi.BigRat
+			if (pe1.*.n_len == 0) and (pe1.*.d_len == 0) then
+				r1.n_val = pe1.*.n_val
+				r1.n_sign = pe1.*.n_sign
+				r1.d_val = pe1.*.d_val
+				r1.d_sign = pe1.*.d_sign
+				ok1 = true
+			else
+				ok1 = bn.br_copy(a, &r1, pe1)
+			end
 		elseif _eval_arith_fast(ls, amv, t1, &r1) then
 			ok1 = true
 		else
 			local _, o1 = mchk.eval_arith_term(actx, amv, t1, &r1, a)
 			ok1 = o1
 		end
-		if (e2 ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
-			local ents = amv.*.entries as *const abi.ArithModelEntry
-			ok2 = bn.br_copy(a, &r2, &ents[e2].val_raw[0] as *const abi.BigRat)
-		elseif _eval_arith_fast(ls, amv, t2, &r2) then
-			ok2 = true
-		else
-			local _, o2 = mchk.eval_arith_term(actx, amv, t2, &r2, a)
-			ok2 = o2
+		if ok1 then
+			if (e2 ~= abi.ID_NONE) and (amv.*.entries ~= 0) then
+				local ents = amv.*.entries as *const abi.ArithModelEntry
+				local pe2 = &ents[e2].val_raw[0] as *const abi.BigRat
+				if (pe2.*.n_len == 0) and (pe2.*.d_len == 0) then
+					r2.n_val = pe2.*.n_val
+					r2.n_sign = pe2.*.n_sign
+					r2.d_val = pe2.*.d_val
+					r2.d_sign = pe2.*.d_sign
+					ok2 = true
+				else
+					ok2 = bn.br_copy(a, &r2, pe2)
+				end
+			elseif _eval_arith_fast(ls, amv, t2, &r2) then
+				ok2 = true
+			else
+				local _, o2 = mchk.eval_arith_term(actx, amv, t2, &r2, a)
+				ok2 = o2
+			end
 		end
-		if (not ok1) or (not ok2) then
-			return false, false
+		local res_eq = false
+		local res_ok = false
+		if ok1 and ok2 then
+			if (r1.n_len == 0) and (r2.n_len == 0) and (r1.d_len == 0) and (r2.d_len == 0) then
+				res_eq = (r1.n_sign == r2.n_sign) and (r1.n_val == r2.n_val) and (r1.d_val == r2.d_val)
+				res_ok = true
+			else
+				local c, okc = bn.br_cmp(a, &r1, &r2)
+				if okc then
+					res_eq = (c == 0)
+					res_ok = true
+				end
+			end
 		end
-		local c, okc = bn.br_cmp(a, &r1, &r2)
-		if not okc then
-			return false, false
+		if (r1.n_limbs | r1.d_limbs) ~= 0 then
+			bn.br_free(a, &r1)
 		end
-		return (c == 0), true
+		if (r2.n_limbs | r2.d_limbs) ~= 0 then
+			bn.br_free(a, &r2)
+		end
+		return res_eq, res_ok
 	else
 		// Array or Uninterp: compare EUF model values!
 		local t2v = umv.*.term_to_val as *const u64
@@ -5561,6 +5613,17 @@ export function inc_destroy(alloc: *seg.SegAlloc, handle: u64)
 		return
 	end
 	_destroy_local(handle as *LocalSolver)
+end
+
+export function inc_synced_len(handle: u64, scopes_len: u32): u32
+	if handle == 0 then
+		return 0
+	end
+	local ls = handle as *const LocalSolver
+	if (ls.*.oom ~= 0) or (ls.*.dt_oom ~= 0) or (ls.*.scopes_len ~= scopes_len) then
+		return 0
+	end
+	return ls.*.asserts_synced
 end
 
 export struct IncSolveQuery

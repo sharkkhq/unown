@@ -1189,8 +1189,11 @@ struct ArithState, layout=c
 	nla_alg_entries: u64
 	nla_alg_len:     u32
 	nla_alg_cap:     u32
+	pos_map:         u64
+	pos_map_cap:     u32
+	_pad_pm:         u32
 end
-assert ArithState.SIZE == 304
+assert ArithState.SIZE == 320
 
 // ============================================================================
 // M7: Nonlinear Arithmetic (QF_NRA / QF_NIA / QF_NIRA) — Poly, RealAlg & NLA
