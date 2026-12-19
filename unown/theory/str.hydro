@@ -73,6 +73,12 @@ struct StrVal
 	cap: u32
 end
 
+struct StrSpan
+	ptr: u64
+	len: u32
+	_pad: u32
+end
+
 // Active SAT/LIA/String problem context for one solve_slia invocation
 struct SliaCtx
 	alloc:        u64
@@ -174,6 +180,75 @@ function _grow_arr(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_s
 	end
 	ptr_p.* = np as u64
 	cap_p.* = ncap
+	return true
+end
+
+function _str_cp_push(a: *seg.SegAlloc, ptr_p: *u64, len_p: *u32, cap_p: *u32, cp: u32): bool
+	if len_p.* == 0xffffffff then
+		return false
+	end
+	local need = len_p.* + 1
+	if not _grow_arr(a, ptr_p, cap_p, need, 4) then
+		return false
+	end
+	local arr = ptr_p.* as *u32
+	arr[len_p.*] = cp
+	len_p.* = need
+	return true
+end
+
+// Exact SMT-LIB 2.6 str.replace_all(s, pat, rep) over concrete codepoint buffers.
+function _replace_all_chars(a: *seg.SegAlloc, s: *const StrSpan, pat: *const StrSpan, rep: *const StrSpan, out_p: *u64, out_len: *u32): bool
+	out_p.* = 0
+	out_len.* = 0
+	local cap: u32 = 0
+	local ok = true
+	local s_ptr = s.*.ptr as *const u32
+	local s_len = s.*.len
+	local pat_ptr = pat.*.ptr as *const u32
+	local pat_len = pat.*.len
+	local rep_ptr = rep.*.ptr as *const u32
+	local rep_len = rep.*.len
+	if pat_len == 0 then
+		local i: u32 = 0
+		while (i < s_len) and ok do
+			ok = _str_cp_push(a, out_p, out_len, &cap, s_ptr[i])
+			i = i + 1
+		end
+	else
+		local i: u32 = 0
+		while (i < s_len) and ok do
+			local hit = false
+			if (s_len - i) >= pat_len then
+				hit = true
+				local j: u32 = 0
+				while j < pat_len do
+					if s_ptr[i + j] ~= pat_ptr[j] then
+						hit = false
+						break
+					end
+					j = j + 1
+				end
+			end
+			if hit then
+				local j: u32 = 0
+				while (j < rep_len) and ok do
+					ok = _str_cp_push(a, out_p, out_len, &cap, rep_ptr[j])
+					j = j + 1
+				end
+				i = i + pat_len
+			else
+				ok = _str_cp_push(a, out_p, out_len, &cap, s_ptr[i])
+				i = i + 1
+			end
+		end
+	end
+	if not ok then
+		seg.seg_free(a, out_p.* as *u8)
+		out_p.* = 0
+		out_len.* = 0
+		return false
+	end
 	return true
 end
 
@@ -2264,6 +2339,404 @@ function _sc_encode_bool(sc: *SliaCtx, root: u32): u32
 	return (sc.*.ttl as *const u32)[root]
 end
 
+// ============================================================================
+// Theory Axiom Helpers: Literal Construction, Replace-All Folding, Structural Contains
+// ============================================================================
+
+function _sc_byte_push(a: *seg.SegAlloc, p: *u64, len_p: *u32, cap_p: *u32, b: u8): bool
+	if not _grow_arr(a, p, cap_p, len_p.* + 1, 1) then
+		return false
+	end
+	local arr = p.* as *u8
+	arr[len_p.*] = b
+	len_p.* = len_p.* + 1
+	return true
+end
+
+function _sc_mk_str_lit_chars(sc: *SliaCtx, chars: *const u32, len: u32): u32
+	local a = sc.*.alloc as *seg.SegAlloc
+	local actx = sc.*.ast as *abi.AstContext
+	local raw_p: u64 = 0
+	local raw_cap: u32 = 0
+	local packed_len: u32 = 0
+	defer seg.seg_free(a, raw_p as *u8)
+	local ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, 34)
+	local i: u32 = 0
+	while (i < len) and ok do
+		local cp = chars[i]
+		if cp == 34 then
+			ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, 34)
+			if ok then
+				ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, 34)
+			end
+		elseif (cp == 92) or (cp < 32) or (cp > 126) then
+			ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, 92)
+			if ok then
+				ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, 117)
+			end
+			if ok then
+				ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, 123)
+			end
+			local digits: [8]u8
+			local nd: u32 = 0
+			local v = cp
+			if v == 0 then
+				digits[0] = 48
+				nd = 1
+			else
+				while v ~= 0 do
+					local nib = v & 15
+					if nib < 10 then
+						digits[nd as usize] = (48 + nib) as u8
+					else
+						digits[nd as usize] = (87 + nib) as u8
+					end
+					v = v >> 4
+					nd = nd + 1
+				end
+			end
+			while (nd > 0) and ok do
+				nd = nd - 1
+				ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, digits[nd])
+			end
+			if ok then
+				ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, 125)
+			end
+		else
+			ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, cp as u8)
+		end
+		i = i + 1
+	end
+	if ok then
+		ok = _sc_byte_push(a, &raw_p, &packed_len, &raw_cap, 34)
+	end
+	if not ok then
+		sc.*.oom = 1
+		return abi.ID_NONE
+	end
+	local sym = ast.intern_sym(actx, raw_p as *const u8, packed_len as usize)
+	if sym == abi.ID_NONE then
+		sc.*.oom = 1
+		return abi.ID_NONE
+	end
+	local tid = ast.mk_term(actx, abi.EXPR_STRING_LIT, sc.*.str_sort, sym, 0 as *const u32, 0)
+	if tid == abi.ID_NONE then
+		sc.*.oom = 1
+		return abi.ID_NONE
+	end
+	if not _sc_decode_and_cache_lit(sc, tid) then
+		return abi.ID_NONE
+	end
+	return tid
+end
+
+function _sc_mk_str_lit_cp(sc: *SliaCtx, cp: u32): u32
+	local arr: [1]u32
+	arr[0] = cp
+	return _sc_mk_str_lit_chars(sc, &arr[0], 1)
+end
+
+function _sc_mk_str_eq_lit(sc: *SliaCtx, lhs: u32, rhs: u32): u32
+	local actx = sc.*.ast as *abi.AstContext
+	local eq_t = ast.mk_eq(actx, lhs, rhs)
+	if eq_t == abi.ID_NONE then
+		sc.*.oom = 1
+		return abi.LIT_NONE
+	end
+	return _sc_encode_bool(sc, eq_t)
+end
+
+function _sc_mk_contains_lit(sc: *SliaCtx, s_t: u32, t_t: u32): u32
+	local actx = sc.*.ast as *abi.AstContext
+	local args: [2]u32
+	args[0] = s_t
+	args[1] = t_t
+	local ct = ast.mk_str_apply(actx, abi.STR_OP_CONTAINS, actx.*.bool_sort, &args[0], 2, 0)
+	if ct == abi.ID_NONE then
+		sc.*.oom = 1
+		return abi.LIT_NONE
+	end
+	return _sc_encode_bool(sc, ct)
+end
+
+function _sc_numeral_is(sc: *const SliaCtx, tid: u32, want: u64): bool
+	local actx = sc.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.kind ~= abi.EXPR_NUMERAL then
+		return false
+	end
+	local ptr, len = ast.sym_bytes(actx, nd.sym)
+	if len == 0 then
+		return false
+	end
+	local acc: u64 = 0
+	local i: usize = 0
+	while i < len do
+		local b = ptr[i]
+		if (b < 48) or (b > 57) then
+			return false
+		end
+		local d = (b - 48) as u64
+		if acc > 922337203685477580 then
+			return false
+		end
+		acc = (acc * 10) + d
+		i = i + 1
+	end
+	return acc == want
+end
+
+function _sc_str_terms_equal(sc: *SliaCtx, a: u32, b: u32): bool
+	if a == b then
+		return true
+	end
+	local actx = sc.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	if (terms[a].kind ~= abi.EXPR_STRING_LIT) or (terms[b].kind ~= abi.EXPR_STRING_LIT) then
+		return false
+	end
+	if (not _sc_decode_and_cache_lit(sc, a)) or (not _sc_decode_and_cache_lit(sc, b)) then
+		return false
+	end
+	local la = (sc.*.lit_len as *const u32)[a]
+	local lb = (sc.*.lit_len as *const u32)[b]
+	if la ~= lb then
+		return false
+	end
+	local loa = (sc.*.lit_off as *const u32)[a]
+	local lob = (sc.*.lit_off as *const u32)[b]
+	local lch = sc.*.lit_chars as *const u32
+	local i: u32 = 0
+	while i < la do
+		if lch[loa + i] ~= lch[lob + i] then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _sc_find_contains_lit(sc: *const SliaCtx, s_t: u32, src_t: u32): u32
+	local actx = sc.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local i: u32 = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local nd = terms[atid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_CONTAINS) and (nd.args_len == 2) then
+			if (targs[nd.args_off] == s_t) and (targs[nd.args_off + 1] == src_t) then
+				return (sc.*.ttl as *const u32)[atid]
+			end
+		end
+		i = i + 1
+	end
+	return abi.LIT_NONE
+end
+
+function _sc_fold_replace_all(sc: *SliaCtx, stid: u32): u32
+	local actx = sc.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	local nd = terms[stid]
+	if (nd.kind ~= abi.EXPR_APPLY) or (nd.aux ~= abi.STR_OP_REPLACE_ALL) or (nd.args_len ~= 3) then
+		return abi.ID_NONE
+	end
+	local targs = actx.*.term_args as *const u32
+	local a0 = targs[nd.args_off]
+	local a1 = targs[nd.args_off + 1]
+	local a2 = targs[nd.args_off + 2]
+	if (terms[a0].kind ~= abi.EXPR_STRING_LIT) or (terms[a1].kind ~= abi.EXPR_STRING_LIT) or (terms[a2].kind ~= abi.EXPR_STRING_LIT) then
+		return abi.ID_NONE
+	end
+	if (not _sc_decode_and_cache_lit(sc, a0)) or (not _sc_decode_and_cache_lit(sc, a1)) or (not _sc_decode_and_cache_lit(sc, a2)) then
+		return abi.ID_NONE
+	end
+	local lch = sc.*.lit_chars as *const u32
+	local o0 = (sc.*.lit_off as *const u32)[a0]
+	local l0 = (sc.*.lit_len as *const u32)[a0]
+	local o1 = (sc.*.lit_off as *const u32)[a1]
+	local l1 = (sc.*.lit_len as *const u32)[a1]
+	local o2 = (sc.*.lit_off as *const u32)[a2]
+	local l2 = (sc.*.lit_len as *const u32)[a2]
+	local outp: u64 = 0
+	local outl: u32 = 0
+	local a = sc.*.alloc as *seg.SegAlloc
+	local ss: StrSpan
+	ss.ptr = (&lch[o0]) as u64
+	ss.len = l0
+	ss._pad = 0
+	local sp: StrSpan
+	sp.ptr = (&lch[o1]) as u64
+	sp.len = l1
+	sp._pad = 0
+	local sr: StrSpan
+	sr.ptr = (&lch[o2]) as u64
+	sr.len = l2
+	sr._pad = 0
+	if not _replace_all_chars(a, &ss, &sp, &sr, &outp, &outl) then
+		sc.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, outp as *u8)
+	return _sc_mk_str_lit_chars(sc, outp as *const u32, outl)
+end
+
+function _sc_comp_push(a: *seg.SegAlloc, out_p: *u64, out_len: *u32, out_cap: *u32, comp: u64): bool
+	if not _grow_arr(a, out_p, out_cap, out_len.* + 1, 8) then
+		return false
+	end
+	local arr = out_p.* as *u64
+	arr[out_len.*] = comp
+	out_len.* = out_len.* + 1
+	return true
+end
+
+function _sc_flatten_comps(sc: *SliaCtx, root: u32, out_p: *u64, out_len: *u32, out_cap: *u32): bool
+	local a = sc.*.alloc as *seg.SegAlloc
+	local actx = sc.*.ast as *const abi.AstContext
+	local stk_p: u64 = 0
+	local stk_len: u32 = 0
+	local stk_cap: u32 = 0
+	defer seg.seg_free(a, stk_p as *u8)
+	if not _grow_arr(a, &stk_p, &stk_cap, 1, 4) then
+		return false
+	end
+	local stk0 = stk_p as *u32
+	stk0[0] = root
+	stk_len = 1
+	local char_tag: u64 = (1 as u64) << 63
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		local tid = (stk_p as *const u32)[stk_len]
+		local terms = actx.*.terms as *const abi.TermNode
+		local nd = terms[tid]
+		if nd.kind == abi.EXPR_STRING_LIT then
+			if not _sc_decode_and_cache_lit(sc, tid) then
+				return false
+			end
+			local lo = (sc.*.lit_off as *const u32)[tid]
+			local ll = (sc.*.lit_len as *const u32)[tid]
+			local lch = sc.*.lit_chars as *const u32
+			local i: u32 = 0
+			while i < ll do
+				if not _sc_comp_push(a, out_p, out_len, out_cap, char_tag | (lch[lo + i] as u64)) then
+					return false
+				end
+				i = i + 1
+			end
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_CONCAT) then
+			local targs = actx.*.term_args as *const u32
+			local extra = nd.args_len
+			if not _grow_arr(a, &stk_p, &stk_cap, stk_len + extra, 4) then
+				return false
+			end
+			local stkw = stk_p as *u32
+			local k = extra
+			while k > 0 do
+				k = k - 1
+				stkw[stk_len] = targs[nd.args_off + k]
+				stk_len = stk_len + 1
+			end
+		else
+			if not _sc_comp_push(a, out_p, out_len, out_cap, tid as u64) then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+function _sc_comps_contains(h_ptr: *const u64, h_len: u32, n_ptr: *const u64, n_len: u32): bool
+	if n_len == 0 then
+		return true
+	end
+	if n_len > h_len then
+		return false
+	end
+	local last = h_len - n_len
+	local p: u32 = 0
+	while p <= last do
+		local ok = true
+		local k: u32 = 0
+		while k < n_len do
+			if h_ptr[p + k] ~= n_ptr[k] then
+				ok = false
+				break
+			end
+			k = k + 1
+		end
+		if ok then
+			return true
+		end
+		p = p + 1
+	end
+	return false
+end
+
+function _sc_contains_struct_true(sc: *SliaCtx, h_tid: u32, n_tid: u32): bool
+	local a = sc.*.alloc as *seg.SegAlloc
+	local h_p: u64 = 0
+	local h_len: u32 = 0
+	local h_cap: u32 = 0
+	local n_p: u64 = 0
+	local n_len: u32 = 0
+	local n_cap: u32 = 0
+	defer seg.seg_free(a, h_p as *u8)
+	defer seg.seg_free(a, n_p as *u8)
+	if not _sc_flatten_comps(sc, h_tid, &h_p, &h_len, &h_cap) then
+		sc.*.oom = 1
+		return false
+	end
+	if not _sc_flatten_comps(sc, n_tid, &n_p, &n_len, &n_cap) then
+		sc.*.oom = 1
+		return false
+	end
+	return _sc_comps_contains(h_p as *const u64, h_len, n_p as *const u64, n_len)
+end
+
+function _sc_collect_concat_leaves(sc: *SliaCtx, root: u32, out_p: *u64, out_len: *u32, out_cap: *u32): bool
+	local a = sc.*.alloc as *seg.SegAlloc
+	local actx = sc.*.ast as *const abi.AstContext
+	local stk_p: u64 = 0
+	local stk_len: u32 = 0
+	local stk_cap: u32 = 0
+	defer seg.seg_free(a, stk_p as *u8)
+	if not _grow_arr(a, &stk_p, &stk_cap, 1, 4) then
+		return false
+	end
+	local stk0 = stk_p as *u32
+	stk0[0] = root
+	stk_len = 1
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		local tid = (stk_p as *const u32)[stk_len]
+		local terms = actx.*.terms as *const abi.TermNode
+		local nd = terms[tid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_CONCAT) then
+			local targs = actx.*.term_args as *const u32
+			local extra = nd.args_len
+			if not _grow_arr(a, &stk_p, &stk_cap, stk_len + extra, 4) then
+				return false
+			end
+			local stkw = stk_p as *u32
+			local k = extra
+			while k > 0 do
+				k = k - 1
+				stkw[stk_len] = targs[nd.args_off + k]
+				stk_len = stk_len + 1
+			end
+		else
+			if not _grow_arr(a, out_p, out_cap, out_len.* + 1, 4) then
+				return false
+			end
+			local outw = out_p.* as *u32
+			outw[out_len.*] = tid
+			out_len.* = out_len.* + 1
+		end
+	end
+	return true
+end
+
 // Emit exact LIA length & range axioms for all registered String terms and String/Regex atoms!
 function _sc_emit_lia_axioms(sc: *SliaCtx): bool
 	local actx = sc.*.ast as *abi.AstContext
@@ -2353,6 +2826,20 @@ function _sc_emit_lia_axioms(sc: *SliaCtx): bool
 				if (not _sc_sat_c3(sc, i_ge0 ^ 1, i_lt ^ 1, l_eq1)) or (not _sc_sat_c2(sc, i_ge0, l_eq0)) or (not _sc_sat_c2(sc, i_lt, l_eq0)) then
 					return false
 				end
+				// len(s) == 1 => str.at(s, 0) == s
+				if _sc_numeral_is(sc, idx_t, 0) then
+					local ls_eq1 = _sc_arith_lit(sc, 0, ls, c1)
+					if ls_eq1 == abi.LIT_NONE then
+						return false
+					end
+					local at_eq_lit = _sc_mk_str_eq_lit(sc, stid, s0_t)
+					if at_eq_lit == abi.LIT_NONE then
+						return false
+					end
+					if not _sc_sat_c2(sc, ls_eq1 ^ 1, at_eq_lit) then
+						return false
+					end
+				end
 			elseif op == abi.STR_OP_SUBSTR then
 				local s0_t = targs[nd.args_off]
 				local idx_t = targs[nd.args_off + 1]
@@ -2397,6 +2884,92 @@ function _sc_emit_lia_axioms(sc: *SliaCtx): bool
 				local _2 = sat.add_clause(sctx, &c5[0], 5)
 				if sctx.*.oom ~= 0 then
 					sc.*.oom = 1
+					return false
+				end
+				// len(s) == 1 => str.substr(s, 0, 1) == s
+				if _sc_numeral_is(sc, idx_t, 0) and _sc_numeral_is(sc, n_t, 1) then
+					local ls_eq1 = _sc_arith_lit(sc, 0, ls, c1)
+					if ls_eq1 == abi.LIT_NONE then
+						return false
+					end
+					local sub_eq_lit = _sc_mk_str_eq_lit(sc, stid, s0_t)
+					if sub_eq_lit == abi.LIT_NONE then
+						return false
+					end
+					if not _sc_sat_c2(sc, ls_eq1 ^ 1, sub_eq_lit) then
+						return false
+					end
+				end
+			elseif op == abi.STR_OP_REPLACE_ALL then
+				local s_t = targs[nd.args_off]
+				local src_t = targs[nd.args_off + 1]
+				local dst_t = targs[nd.args_off + 2]
+				local ls = _sc_get_len_tid(sc, s_t)
+				local lsrc = _sc_get_len_tid(sc, src_t)
+				local ldst = _sc_get_len_tid(sc, dst_t)
+				if (ls == abi.ID_NONE) or (lsrc == abi.ID_NONE) or (ldst == abi.ID_NONE) then
+					return false
+				end
+				local lsrc_eq_ldst = _sc_arith_lit(sc, 0, lsrc, ldst)
+				local lra_eq_ls = _sc_arith_lit(sc, 0, ltid, ls)
+				if (lsrc_eq_ldst == abi.LIT_NONE) or (lra_eq_ls == abi.LIT_NONE) then
+					return false
+				end
+				if not _sc_sat_c2(sc, lsrc_eq_ldst ^ 1, lra_eq_ls) then
+					return false
+				end
+				local ldst_le_lsrc = _sc_arith_lit(sc, abi.ARITH_OP_LE, ldst, lsrc)
+				local lra_le_ls = _sc_arith_lit(sc, abi.ARITH_OP_LE, ltid, ls)
+				if (ldst_le_lsrc == abi.LIT_NONE) or (lra_le_ls == abi.LIT_NONE) then
+					return false
+				end
+				if not _sc_sat_c2(sc, ldst_le_lsrc ^ 1, lra_le_ls) then
+					return false
+				end
+				local ldst_ge_lsrc = _sc_arith_lit(sc, abi.ARITH_OP_GE, ldst, lsrc)
+				local lra_ge_ls = _sc_arith_lit(sc, abi.ARITH_OP_GE, ltid, ls)
+				if (ldst_ge_lsrc == abi.LIT_NONE) or (lra_ge_ls == abi.LIT_NONE) then
+					return false
+				end
+				if not _sc_sat_c2(sc, ldst_ge_lsrc ^ 1, lra_ge_ls) then
+					return false
+				end
+				local eq_ra_s = _sc_mk_str_eq_lit(sc, stid, s_t)
+				if eq_ra_s == abi.LIT_NONE then
+					return false
+				end
+				// Empty needle: len(src) == 0 => replace_all(s, src, dst) == s
+				local lsrc_eq0 = _sc_arith_lit(sc, 0, lsrc, c0)
+				if lsrc_eq0 == abi.LIT_NONE then
+					return false
+				end
+				if not _sc_sat_c2(sc, lsrc_eq0 ^ 1, eq_ra_s) then
+					return false
+				end
+				// src == dst => replace_all(s, src, src) == s
+				if _sc_str_terms_equal(sc, src_t, dst_t) then
+					if not _sc_sat_c1(sc, eq_ra_s) then
+						return false
+					end
+				end
+				// Non-occurrence reduction: ~str.contains(s, src) => replace_all(s, src, dst) == s
+				local ctn_lit = _sc_find_contains_lit(sc, s_t, src_t)
+				if ctn_lit ~= abi.LIT_NONE then
+					if not _sc_sat_c2(sc, ctn_lit, eq_ra_s) then
+						return false
+					end
+				end
+				// Ground constant folding when s, src, dst are all concrete literals
+				local fold_lit = _sc_fold_replace_all(sc, stid)
+				if fold_lit ~= abi.ID_NONE then
+					local eq_fold = _sc_mk_str_eq_lit(sc, stid, fold_lit)
+					if eq_fold == abi.LIT_NONE then
+						return false
+					end
+					if not _sc_sat_c1(sc, eq_fold) then
+						return false
+					end
+				elseif sc.*.oom ~= 0 then
 					return false
 				end
 			elseif op == abi.STR_OP_FROM_CODE then
@@ -2592,6 +3165,84 @@ function _sc_emit_lia_axioms(sc: *SliaCtx): bool
 				if (not _sc_sat_c2(sc, alit ^ 1, le)) or (not _sc_sat_c2(sc, t0 ^ 1, alit)) then
 					return false
 				end
+				// Structural concat containment: if needle components occur contiguously in haystack, atom is true!
+				if _sc_contains_struct_true(sc, s_t, t_t) then
+					if sc.*.oom ~= 0 then
+						return false
+					end
+					if not _sc_sat_c1(sc, alit) then
+						return false
+					end
+				elseif sc.*.oom ~= 0 then
+					return false
+				end
+				// Single-character needle distribution over string concatenation:
+				// contains(a ++ b, "c") <=> contains(a, "c") \/ contains(b, "c")
+				local s_is_concat = false
+				if s_t < actx.*.terms_len then
+					local s_nd = (actx.*.terms as *const abi.TermNode)[s_t]
+					if (s_nd.kind == abi.EXPR_APPLY) and (s_nd.aux == abi.STR_OP_CONCAT) then
+						s_is_concat = true
+					end
+				end
+				local needle_is_one = false
+				if t_t < actx.*.terms_len then
+					local t_nd = (actx.*.terms as *const abi.TermNode)[t_t]
+					if t_nd.kind == abi.EXPR_STRING_LIT then
+						local have = (t_t < sc.*.lit_cap) and ((sc.*.lit_off as *const u32)[t_t] ~= abi.ID_NONE)
+						if not have then
+							if not _sc_decode_and_cache_lit(sc, t_t) then
+								return false
+							end
+						end
+						if (sc.*.lit_len as *const u32)[t_t] == 1 then
+							needle_is_one = true
+						end
+					end
+				end
+				if s_is_concat and needle_is_one then
+					local a = sc.*.alloc as *seg.SegAlloc
+					local lv_p: u64 = 0
+					local lv_len: u32 = 0
+					local lv_cap: u32 = 0
+					defer seg.seg_free(a, lv_p as *u8)
+					if not _sc_collect_concat_leaves(sc, s_t, &lv_p, &lv_len, &lv_cap) then
+						sc.*.oom = 1
+						return false
+					end
+					if lv_len > 0 then
+						local cl_p: u64 = 0
+						local cl_cap: u32 = 0
+						defer seg.seg_free(a, cl_p as *u8)
+						if not _grow_arr(a, &cl_p, &cl_cap, lv_len + 1, 4) then
+							sc.*.oom = 1
+							return false
+						end
+						local cl0 = cl_p as *u32
+						cl0[0] = alit ^ 1
+						local j: u32 = 0
+						while j < lv_len do
+							local leaf = (lv_p as *const u32)[j]
+							local ci = _sc_mk_contains_lit(sc, leaf, t_t)
+							if ci == abi.LIT_NONE then
+								return false
+							end
+							if not _sc_sat_c2(sc, ci ^ 1, alit) then
+								return false
+							end
+							local clw = cl_p as *u32
+							local slot: u32 = j + 1
+							clw[slot] = ci
+							j = j + 1
+						end
+						local sctx = sc.*.sat as *abi.SatSolver
+						local _ = sat.add_clause(sctx, cl_p as *const u32, lv_len + 1)
+						if sctx.*.oom ~= 0 then
+							sc.*.oom = 1
+							return false
+						end
+					end
+				end
 			elseif op == abi.STR_OP_IS_DIGIT then
 				local s_t = targs[nd.args_off]
 				local ls = _sc_get_len_tid(sc, s_t)
@@ -2665,6 +3316,50 @@ function _sc_emit_lia_axioms(sc: *SliaCtx): bool
 								if not _sc_sat_c2(sc, alit, le) then
 									return false
 								end
+							end
+						end
+					end
+				end
+				// Small finite range regex: positive in_re(x, re.range c1 c2) => x = lit(c1) \/ ... \/ x = lit(c2)
+				local rnd = (rp.*.nodes as *const ReNode)[rid]
+				if rnd.kind == RE_RANGE then
+					local lo = rnd.a
+					local hi = rnd.b
+					if (lo <= hi) and (hi <= abi.STR_MAX_CHAR) then
+						local span = hi - lo + 1
+						if span <= 16 then
+							local cl: [18]u32
+							cl[0] = alit ^ 1
+							local idx: u32 = 0
+							local cp = lo
+							local build_ok = true
+							while cp <= hi do
+								local lit_t = _sc_mk_str_lit_cp(sc, cp)
+								if lit_t == abi.ID_NONE then
+									build_ok = false
+									break
+								end
+								local eq_l = _sc_mk_str_eq_lit(sc, s_t, lit_t)
+								if eq_l == abi.LIT_NONE then
+									build_ok = false
+									break
+								end
+								local cslot: u32 = idx + 1
+								cl[cslot as usize] = eq_l
+								idx = idx + 1
+								if cp == hi then
+									break
+								end
+								cp = cp + 1
+							end
+							if not build_ok then
+								return false
+							end
+							local sctx = sc.*.sat as *abi.SatSolver
+							local _ = sat.add_clause(sctx, &cl[0], 1 + idx)
+							if sctx.*.oom ~= 0 then
+								sc.*.oom = 1
+								return false
 							end
 						end
 					end
@@ -2839,6 +3534,78 @@ function _check_regex_inter_conflicts(sc: *SliaCtx, svals: *const u8, nsv: u32):
 				end
 				local clw2 = cl_p as *u32
 				clw2[cl_len] = neg_l
+				cl_len = cl_len + 1
+			end
+		end
+		i = i + 1
+	end
+
+	// Intersect concrete-needle str.contains(s, "lit") (positive & negative!) as exact regex membership!
+	// contains(s, lit) <=> s in re.all . literals(lit) . re.all
+	i = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local nd = terms[atid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_CONTAINS) and (nd.args_len == 2) then
+			local s_t = targs[nd.args_off]
+			local n_t = targs[nd.args_off + 1]
+			local is_lit = false
+			if n_t < actx.*.terms_len then
+				if (actx.*.terms as *const abi.TermNode)[n_t].kind == abi.EXPR_STRING_LIT then
+					is_lit = true
+				end
+			end
+			if is_lit then
+				if not _sc_decode_and_cache_lit(sc, n_t) then
+					return 2
+				end
+				local ll = (sc.*.lit_len as *const u32)[n_t]
+				local rlit = rp.*.all_id
+				if ll > 0 then
+					local lo = (sc.*.lit_off as *const u32)[n_t]
+					local lch = sc.*.lit_chars as *const u32
+					local lre = _rp_mk_str(rp, &lch[lo], ll)
+					if lre == abi.ID_NONE then
+						sc.*.oom = 1
+						return 2
+					end
+					local tail = _rp_mk_concat(rp, lre, rp.*.all_id)
+					if tail == abi.ID_NONE then
+						sc.*.oom = 1
+						return 2
+					end
+					rlit = _rp_mk_concat(rp, rp.*.all_id, tail)
+					if rlit == abi.ID_NONE then
+						sc.*.oom = 1
+						return 2
+					end
+				end
+				local alit = ttl[atid]
+				local is_t = _lit_is_true(svals, nsv, alit)
+				local use_r = rlit
+				local neg_l = alit ^ 1
+				if not is_t then
+					use_r = _rp_mk_comp(rp, rlit)
+					if use_r == abi.ID_NONE then
+						sc.*.oom = 1
+						return 2
+					end
+					neg_l = alit
+				end
+				local r = _uf_find(par, s_t)
+				local inter_r = _rp_mk_inter(rp, cls_re[r], use_r)
+				if inter_r == abi.ID_NONE then
+					sc.*.oom = 1
+					return 2
+				end
+				cls_re[r] = inter_r
+				any_re = true
+				if not _grow_arr(a, &cl_p, &cl_cap, cl_len + 1, 4) then
+					sc.*.oom = 1
+					return 2
+				end
+				local clw3 = cl_p as *u32
+				clw3[cl_len] = neg_l
 				cl_len = cl_len + 1
 			end
 		end
@@ -3398,6 +4165,45 @@ function _eval_str_concrete(ss: *const SlotSolve, tid: u32, out_p: *u64, out_len
 			out_p.* = buf as u64
 			out_len.* = tot
 			return true
+		elseif op == abi.STR_OP_REPLACE_ALL then
+			local ps: u64 = 0
+			local ls: u32 = 0
+			local pt: u64 = 0
+			local lt: u32 = 0
+			local pu: u64 = 0
+			local lu: u32 = 0
+			if not _eval_str_concrete(ss, targs[nd.args_off], &ps, &ls) then
+				return false
+			end
+			defer seg.seg_free(a, ps as *u8)
+			if not _eval_str_concrete(ss, targs[nd.args_off + 1], &pt, &lt) then
+				return false
+			end
+			defer seg.seg_free(a, pt as *u8)
+			if not _eval_str_concrete(ss, targs[nd.args_off + 2], &pu, &lu) then
+				return false
+			end
+			defer seg.seg_free(a, pu as *u8)
+			local outp: u64 = 0
+			local outl: u32 = 0
+			local ss: StrSpan
+			ss.ptr = ps
+			ss.len = ls
+			ss._pad = 0
+			local sp: StrSpan
+			sp.ptr = pt
+			sp.len = lt
+			sp._pad = 0
+			local sr: StrSpan
+			sr.ptr = pu
+			sr.len = lu
+			sr._pad = 0
+			if not _replace_all_chars(a, &ss, &sp, &sr, &outp, &outl) then
+				return false
+			end
+			out_p.* = outp
+			out_len.* = outl
+			return true
 		elseif op == abi.STR_OP_FROM_CODE then
 			local nv, ok = _eval_int_i64(sc, ss.*.amv as *const abi.ArithModelView, targs[nd.args_off])
 			if not ok then
@@ -3732,7 +4538,7 @@ function _check_slot_assignment(ss: *SlotSolve): bool
 	while i < sc.*.s_terms_len do
 		local stid = (sc.*.s_terms as *const u32)[i]
 		local nd = terms[stid]
-		if (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.STR_OP_REPLACE) or (nd.aux == abi.STR_OP_FROM_INT)) then
+		if (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.STR_OP_REPLACE) or (nd.aux == abi.STR_OP_REPLACE_ALL) or (nd.aux == abi.STR_OP_FROM_INT)) then
 			local ltid = _sc_get_len_tid(sc, stid)
 			local want_l, w_ok = _amv_get_i64(amv, ltid)
 			if not w_ok then
@@ -4646,7 +5452,7 @@ function _solve_slots_at_lengths(st: *abi.StrState, sc: *SliaCtx, amv: *const ab
 			while i < sc.*.s_terms_len do
 				local stid = (sc.*.s_terms as *const u32)[i]
 				local nd = terms[stid]
-				if (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.STR_OP_REPLACE) or (nd.aux == abi.STR_OP_FROM_INT)) then
+				if (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.STR_OP_REPLACE) or (nd.aux == abi.STR_OP_REPLACE_ALL) or (nd.aux == abi.STR_OP_FROM_INT)) then
 					local ltid = _sc_get_len_tid(sc, stid)
 					local want_l, w_ok = _amv_get_i64(amv, ltid)
 					local p0: u64 = 0

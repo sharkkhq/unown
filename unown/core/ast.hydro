@@ -1801,17 +1801,55 @@ end
 
 // First-class BitVector theory application (aux = BV_OP_*, aux2 = indexed param e.g. extract lo / extend i)
 export function mk_bv_apply(ctx: *abi.AstContext, bv_op: u32, ret_sort: u32, args: *const u32, len: u32, idx_param: u32): u32
+	local swapped: [2]u32
+	local use_args = args
 	if len == 2 then
+		local a0 = args[0]
+		local a1 = args[1]
 		if bv_op == abi.BV_OP_ADD then
-			if _is_bv_zero_lit(ctx, args[1]) then
-				return args[0]
-			elseif _is_bv_zero_lit(ctx, args[0]) then
-				return args[1]
+			if _is_bv_zero_lit(ctx, a1) then
+				return a0
+			elseif _is_bv_zero_lit(ctx, a0) then
+				return a1
 			end
 		elseif bv_op == abi.BV_OP_SUB then
-			if _is_bv_zero_lit(ctx, args[1]) then
-				return args[0]
+			if _is_bv_zero_lit(ctx, a1) then
+				return a0
 			end
+		elseif bv_op == abi.BV_OP_MUL then
+			if _is_bv_zero_lit(ctx, a0) then
+				return a0
+			elseif _is_bv_zero_lit(ctx, a1) then
+				return a1
+			end
+		elseif bv_op == abi.BV_OP_AND then
+			if a0 == a1 then
+				return a0
+			elseif _is_bv_zero_lit(ctx, a0) then
+				return a0
+			elseif _is_bv_zero_lit(ctx, a1) then
+				return a1
+			end
+		elseif bv_op == abi.BV_OP_OR then
+			if a0 == a1 then
+				return a0
+			elseif _is_bv_zero_lit(ctx, a1) then
+				return a0
+			elseif _is_bv_zero_lit(ctx, a0) then
+				return a1
+			end
+		elseif bv_op == abi.BV_OP_XOR then
+			if _is_bv_zero_lit(ctx, a1) then
+				return a0
+			elseif _is_bv_zero_lit(ctx, a0) then
+				return a1
+			end
+		end
+		// Canonicalize commutative binary BV ops by TermId so (bvmul z c) and (bvmul c z) share one AST node!
+		if (a0 > a1) and ((bv_op == abi.BV_OP_ADD) or (bv_op == abi.BV_OP_MUL) or (bv_op == abi.BV_OP_AND) or (bv_op == abi.BV_OP_OR) or (bv_op == abi.BV_OP_XOR) or (bv_op == abi.BV_OP_NAND) or (bv_op == abi.BV_OP_NOR) or (bv_op == abi.BV_OP_XNOR) or (bv_op == abi.BV_OP_COMP)) then
+			swapped[0] = a1
+			swapped[1] = a0
+			use_args = &swapped[0]
 		end
 	end
 	local nd: abi.TermNode
@@ -1824,7 +1862,7 @@ export function mk_bv_apply(ctx: *abi.AstContext, bv_op: u32, ret_sort: u32, arg
 	nd.hash = 0
 	nd.flags = 0
 	nd.aux2 = idx_param
-	return _term_intern(ctx, &nd, args)
+	return _term_intern(ctx, &nd, use_args)
 end
 
 // First-class Array theory application (aux = ARR_OP_SELECT | ARR_OP_STORE | ARR_OP_CONST)

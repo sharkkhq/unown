@@ -1943,15 +1943,20 @@ function _str_plain_op(p: *const PState, off: usize, len: usize): u32
 	local s7 = "str.contains"
 	local s8 = "str.indexof"
 	local s9 = "str.replace"
+	local s9a = "str.replace_all"
 	local s10 = "str.<"
 	local s11 = "str.<="
 	local s12 = "str.to_int"
+	local s12a = "str.to.int"
 	local s13 = "str.from_int"
+	local s13a = "int.to.str"
 	local s14 = "str.to_code"
 	local s15 = "str.from_code"
 	local s16 = "str.is_digit"
 	local s17 = "str.in_re"
+	local s17a = "str.in.re"
 	local s18 = "str.to_re"
+	local s18a = "str.to.re"
 	local s19 = "re.++"
 	local s20 = "re.union"
 	local s21 = "re.inter"
@@ -1979,13 +1984,15 @@ function _str_plain_op(p: *const PState, off: usize, len: usize): u32
 		return abi.STR_OP_INDEXOF
 	elseif _tok_eq_cstr(p, off, len, &s9[0]) then
 		return abi.STR_OP_REPLACE
+	elseif _tok_eq_cstr(p, off, len, &s9a[0]) then
+		return abi.STR_OP_REPLACE_ALL
 	elseif _tok_eq_cstr(p, off, len, &s10[0]) then
 		return abi.STR_OP_LT
 	elseif _tok_eq_cstr(p, off, len, &s11[0]) then
 		return abi.STR_OP_LE
-	elseif _tok_eq_cstr(p, off, len, &s12[0]) then
+	elseif _tok_eq_cstr(p, off, len, &s12[0]) or _tok_eq_cstr(p, off, len, &s12a[0]) then
 		return abi.STR_OP_TO_INT
-	elseif _tok_eq_cstr(p, off, len, &s13[0]) then
+	elseif _tok_eq_cstr(p, off, len, &s13[0]) or _tok_eq_cstr(p, off, len, &s13a[0]) then
 		return abi.STR_OP_FROM_INT
 	elseif _tok_eq_cstr(p, off, len, &s14[0]) then
 		return abi.STR_OP_TO_CODE
@@ -1993,9 +2000,9 @@ function _str_plain_op(p: *const PState, off: usize, len: usize): u32
 		return abi.STR_OP_FROM_CODE
 	elseif _tok_eq_cstr(p, off, len, &s16[0]) then
 		return abi.STR_OP_IS_DIGIT
-	elseif _tok_eq_cstr(p, off, len, &s17[0]) then
+	elseif _tok_eq_cstr(p, off, len, &s17[0]) or _tok_eq_cstr(p, off, len, &s17a[0]) then
 		return abi.STR_OP_IN_RE
-	elseif _tok_eq_cstr(p, off, len, &s18[0]) then
+	elseif _tok_eq_cstr(p, off, len, &s18[0]) or _tok_eq_cstr(p, off, len, &s18a[0]) then
 		return abi.STR_OP_TO_RE
 	elseif _tok_eq_cstr(p, off, len, &s19[0]) then
 		return abi.STR_OP_RE_CONCAT
@@ -2772,7 +2779,7 @@ function _build_str_op(p: *PState, op: u32, vals: *const u32, start: u32, n: u32
 			return abi.ID_NONE
 		end
 		return ast.mk_str_apply(actx, op, ints, &vals[start], 3, 0)
-	elseif op == abi.STR_OP_REPLACE then
+	elseif (op == abi.STR_OP_REPLACE) or (op == abi.STR_OP_REPLACE_ALL) then
 		if n ~= 3 then
 			_err(p, ERR_ARITY)
 			return abi.ID_NONE
@@ -5449,6 +5456,101 @@ end
 // SMT-LIB 2.6 Command Handlers
 // ============================================================================
 
+function _match_logic_prefix(src: *const u8, pos: usize, end_pos: usize, lit: *const u8, lit_len: usize): bool
+	if (pos + lit_len) > end_pos then
+		return false
+	end
+	local i: usize = 0
+	while i < lit_len do
+		if src[pos + i] ~= lit[i] then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+// Complete SMT-LIB 2.6/2.7 logic grammar validator: accepts ALL, HORN, [QF_][A][UF][DT][S][BV][FP][IDL|RDL|LIA|LRA|LIRA|NIA|NRA|NIRA], QF_BOOL, [QF_]AX
+function _is_valid_smtlib_logic(p: *const PState, lo: usize, ll: usize): bool
+	if ll == 0 then
+		return false
+	end
+	local src = p.*.src as *const u8
+	local pos = lo
+	local end_pos = lo + ll
+	local s_qf = "QF_"
+	local s_ax = "AX"
+	local s_bool = "BOOL"
+	local s_uf = "UF"
+	local s_dt = "DT"
+	local s_bv = "BV"
+	local s_fp = "FP"
+	local s_lira = "LIRA"
+	local s_nira = "NIRA"
+	local s_lia = "LIA"
+	local s_lra = "LRA"
+	local s_nia = "NIA"
+	local s_nra = "NRA"
+	local s_idl = "IDL"
+	local s_rdl = "RDL"
+	if _match_logic_prefix(src, pos, end_pos, &s_qf[0], 3) then
+		pos = pos + 3
+	end
+	if (pos + 2 == end_pos) and _match_logic_prefix(src, pos, end_pos, &s_ax[0], 2) then
+		return true
+	end
+	if (pos + 4 == end_pos) and _match_logic_prefix(src, pos, end_pos, &s_bool[0], 4) then
+		return true
+	end
+	// Consume valid non-repeating SMT-LIB theory letters/tokens!
+	local mask: u32 = 0
+	local ntok: u32 = 0
+	while pos < end_pos do
+		if ((mask & 1) == 0) and (src[pos] == 65) then
+			// 'A' (Arrays)
+			mask = mask | 1
+			pos = pos + 1
+			ntok = ntok + 1
+		elseif ((mask & 2) == 0) and _match_logic_prefix(src, pos, end_pos, &s_uf[0], 2) then
+			mask = mask | 2
+			pos = pos + 2
+			ntok = ntok + 1
+		elseif ((mask & 4) == 0) and _match_logic_prefix(src, pos, end_pos, &s_dt[0], 2) then
+			mask = mask | 4
+			pos = pos + 2
+			ntok = ntok + 1
+		elseif ((mask & 8) == 0) and (src[pos] == 83) then
+			// 'S' (Strings)
+			mask = mask | 8
+			pos = pos + 1
+			ntok = ntok + 1
+		elseif ((mask & 16) == 0) and _match_logic_prefix(src, pos, end_pos, &s_bv[0], 2) then
+			mask = mask | 16
+			pos = pos + 2
+			ntok = ntok + 1
+		elseif ((mask & 32) == 0) and _match_logic_prefix(src, pos, end_pos, &s_fp[0], 2) then
+			mask = mask | 32
+			pos = pos + 2
+			ntok = ntok + 1
+		elseif (mask & 64) == 0 then
+			if _match_logic_prefix(src, pos, end_pos, &s_lira[0], 4) or _match_logic_prefix(src, pos, end_pos, &s_nira[0], 4) then
+				mask = mask | 64
+				pos = pos + 4
+				ntok = ntok + 1
+			elseif _match_logic_prefix(src, pos, end_pos, &s_lia[0], 3) or _match_logic_prefix(src, pos, end_pos, &s_lra[0], 3) or _match_logic_prefix(src, pos, end_pos, &s_nia[0], 3) or _match_logic_prefix(src, pos, end_pos, &s_nra[0], 3) or _match_logic_prefix(src, pos, end_pos, &s_idl[0], 3) or _match_logic_prefix(src, pos, end_pos, &s_rdl[0], 3) then
+				mask = mask | 64
+				pos = pos + 3
+				ntok = ntok + 1
+			else
+				return false
+			end
+		else
+			return false
+		end
+	end
+	return ntok > 0
+end
+
 function _cmd_set_logic(p: *PState): bool
 	local tk: abi.Token
 	if not _expect_kind(p, abi.TOK_SYMBOL, &tk) then
@@ -5464,100 +5566,15 @@ function _cmd_set_logic(p: *PState): bool
 	local lo = tk.offset as usize
 	local ll = tk.length as usize
 	local s_all = "ALL"
-	local s_qfb = "QF_BOOL"
-	local s_qfuf = "QF_UF"
-	local s_qfbv = "QF_BV"
-	local s_qfabv = "QF_ABV"
-	local s_qfax = "QF_AX"
-	local s_qflra = "QF_LRA"
-	local s_qflia = "QF_LIA"
-	local s_qfidl = "QF_IDL"
-	local s_qfrdl = "QF_RDL"
-	local s_qfauflia = "QF_AUFLIA"
-	local s_qfauflira = "QF_AUFLIRA"
-	local s_qfnra = "QF_NRA"
-	local s_qfnia = "QF_NIA"
-	local s_qffp = "QF_FP"
-	local s_qffpbv = "QF_FPBV"
-	local s_qfs = "QF_S"
-	local s_qfslia = "QF_SLIA"
-	local s_qfdt = "QF_DT"
-	local s_qfufdt = "QF_UFDT"
-	local s_auflia = "AUFLIA"
-	local s_bv = "BV"
-	local s_qfl = "QF_UFBV"
-	local s_qfl2 = "QF_AUFBV"
-	local s_qfl3 = "QF_UFLIA"
-	local s_qfl4 = "QF_UFLRA"
-	local s_qfl5 = "QF_UFNIA"
-	local s_qfl6 = "QF_UFNRA"
-	local s_qflira = "QF_LIRA"
-	local s_qfabvfp = "QF_ABVFP"
-	local s_qfbvfp = "QF_BVFP"
-	local s_lia = "LIA"
-	local s_lra = "LRA"
-	local s_nia = "NIA"
-	local s_nra = "NRA"
-	local s_uf = "UF"
-	local s_abv = "ABV"
-	local s_lira = "LIRA"
-	local s_auflira = "AUFLIRA"
-	local s_uflia = "UFLIA"
-	local s_uflra = "UFLRA"
-	local s_ufnia = "UFNIA"
 	local s_horn = "HORN"
 	local lg: u64 = 0
-	local valid = true
 	if _tok_eq_cstr(p, lo, ll, &s_all[0]) then
 		lg = 0
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfb[0]) then
-		lg = 1
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfuf[0]) then
-		lg = 2
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfbv[0]) then
-		lg = 3
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfabv[0]) then
-		lg = 4
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfax[0]) then
-		lg = 5
-	elseif _tok_eq_cstr(p, lo, ll, &s_qflra[0]) then
-		lg = 6
-	elseif _tok_eq_cstr(p, lo, ll, &s_qflia[0]) then
-		lg = 7
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfidl[0]) then
-		lg = 8
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfrdl[0]) then
-		lg = 9
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfauflia[0]) then
-		lg = 10
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfauflira[0]) then
-		lg = 11
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfnra[0]) then
-		lg = 12
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfnia[0]) then
-		lg = 13
-	elseif _tok_eq_cstr(p, lo, ll, &s_qffp[0]) then
-		lg = 14
-	elseif _tok_eq_cstr(p, lo, ll, &s_qffpbv[0]) then
-		lg = 15
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfs[0]) then
-		lg = 16
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfslia[0]) then
-		lg = 17
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfdt[0]) or _tok_eq_cstr(p, lo, ll, &s_qfufdt[0]) then
-		lg = 18
-	elseif _tok_eq_cstr(p, lo, ll, &s_auflia[0]) then
-		lg = 19
-	elseif _tok_eq_cstr(p, lo, ll, &s_bv[0]) then
-		lg = 20
 	elseif _tok_eq_cstr(p, lo, ll, &s_horn[0]) then
 		lg = 21
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfl[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl2[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl3[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl4[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl5[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl6[0]) or _tok_eq_cstr(p, lo, ll, &s_qflira[0]) or _tok_eq_cstr(p, lo, ll, &s_qfabvfp[0]) or _tok_eq_cstr(p, lo, ll, &s_qfbvfp[0]) or _tok_eq_cstr(p, lo, ll, &s_lia[0]) or _tok_eq_cstr(p, lo, ll, &s_lra[0]) or _tok_eq_cstr(p, lo, ll, &s_nia[0]) or _tok_eq_cstr(p, lo, ll, &s_nra[0]) or _tok_eq_cstr(p, lo, ll, &s_uf[0]) or _tok_eq_cstr(p, lo, ll, &s_abv[0]) or _tok_eq_cstr(p, lo, ll, &s_lira[0]) or _tok_eq_cstr(p, lo, ll, &s_auflira[0]) or _tok_eq_cstr(p, lo, ll, &s_uflia[0]) or _tok_eq_cstr(p, lo, ll, &s_uflra[0]) or _tok_eq_cstr(p, lo, ll, &s_ufnia[0]) then
+	elseif _is_valid_smtlib_logic(p, lo, ll) then
 		lg = 0
 	else
-		valid = false
-	end
-	if not valid then
 		return _fail(p, ERR_UNKNOWN_SYMBOL)
 	end
 	session.*.logic = lg

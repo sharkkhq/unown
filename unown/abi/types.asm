@@ -1548,7 +1548,8 @@ STR_OP_RE_OPT     = 628
 STR_OP_RE_RANGE   = 629
 STR_OP_RE_POWER   = 630
 STR_OP_RE_LOOP    = 631
-STR_OP_MAX        = 631
+STR_OP_REPLACE_ALL = 632
+STR_OP_MAX        = 632
 
 // Concrete String model entry (16 bytes): codepoints in StrState.model_chars[off..off+len-1]
 struct StrModelEntry, layout=c

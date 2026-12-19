@@ -613,19 +613,33 @@ function _vec_uge_const(bv: *abi.BvState, b: *const u32, w: u32, k_const: u32): 
 end
 
 function _vec_mul(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, out: *u32): bool
+	local nz_a: u32 = 0
+	local nz_b: u32 = 0
 	local i: u32 = 0
 	while i < w do
 		out[i] = LIT_FALSE
+		if a[i] ~= LIT_FALSE then
+			nz_a = nz_a + 1
+		end
+		if b[i] ~= LIT_FALSE then
+			nz_b = nz_b + 1
+		end
 		i = i + 1
+	end
+	local ma = a
+	local mb = b
+	if nz_a < nz_b then
+		ma = b
+		mb = a
 	end
 	local j: u32 = 0
 	while j < w do
-		local bj = b[j]
+		local bj = mb[j]
 		if bj ~= LIT_FALSE then
 			local c: u32 = LIT_FALSE
 			local k = j
 			while k < w do
-				local pp = _mk_and(bv, a[k - j], bj)
+				local pp = _mk_and(bv, ma[k - j], bj)
 				if pp == abi.LIT_NONE then
 					return false
 				end
@@ -1750,6 +1764,14 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 		end
 		return _commit_bits(bv, tid, out, w)
 	elseif op == abi.BV_OP_XNOR then
+		if a_tid == b_tid then
+			local i: u32 = 0
+			while i < w do
+				out[i] = LIT_TRUE
+				i = i + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		end
 		local i: u32 = 0
 		while i < w do
 			local r = _mk_xor(bv, ap[i], bp[i])
@@ -1766,6 +1788,14 @@ export function blast_op(bv: *abi.BvState, tid: u32): bool
 		end
 		return _commit_bits(bv, tid, out, w)
 	elseif op == abi.BV_OP_SUB then
+		if a_tid == b_tid then
+			local i: u32 = 0
+			while i < w do
+				out[i] = LIT_FALSE
+				i = i + 1
+			end
+			return _commit_bits(bv, tid, out, w)
+		end
 		if _vec_sub(bv, ap, bp, w, out) == abi.LIT_NONE then
 			return false
 		end

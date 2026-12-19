@@ -580,6 +580,9 @@ function _str_name(op: u32): *const u8
 	elseif op == abi.STR_OP_REPLACE then
 		local s = "str.replace"
 		return &s[0]
+	elseif op == abi.STR_OP_REPLACE_ALL then
+		local s = "str.replace_all"
+		return &s[0]
 	elseif op == abi.STR_OP_LT then
 		local s = "str.<"
 		return &s[0]

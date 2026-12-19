@@ -2392,6 +2392,75 @@ function _se_eval_str_op(st: *StrEvalState, tid: u32, op: u32, args_off: u32, ar
 		vp.len = total as u32
 		vp.cap = total as u32
 		return true
+	elseif op == abi.STR_OP_REPLACE_ALL then
+		if sk ~= abi.SORT_STRING then
+			return false
+		end
+		if args_len ~= 3 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		local tp: u64 = 0
+		local tl: u32 = 0
+		local up: u64 = 0
+		local ul: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		if not _se_child_str(st, argp[(args_off + 1) as usize], &tp, &tl) then
+			return false
+		end
+		if not _se_child_str(st, argp[(args_off + 2) as usize], &up, &ul) then
+			return false
+		end
+		if tl == 0 then
+			return _se_put_str(st, tid, sp as *const u32, sl)
+		end
+		local out_ptr: u64 = 0
+		local out_len: u32 = 0
+		local out_cap: u32 = 0
+		local ss = sp as *const u32
+		local tt = tp as *const u32
+		local uu = up as *const u32
+		local i: u32 = 0
+		local ok = true
+		while (i < sl) and ok do
+			local hit = false
+			if (sl - i) >= tl then
+				hit = true
+				local j: u32 = 0
+				while j < tl do
+					if ss[(i + j) as usize] ~= tt[j as usize] then
+						hit = false
+						break
+					end
+					j = j + 1
+				end
+			end
+			if hit then
+				local j: u32 = 0
+				while (j < ul) and ok do
+					ok = _se_cp_push(&out_ptr, &out_len, &out_cap, uu[j as usize], alloc)
+					j = j + 1
+				end
+				i = i + tl
+			else
+				ok = _se_cp_push(&out_ptr, &out_len, &out_cap, ss[i as usize], alloc)
+				i = i + 1
+			end
+		end
+		if not ok then
+			if out_ptr ~= 0 then
+				seg.seg_free(alloc, out_ptr as *u8)
+			end
+			return false
+		end
+		local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+		vp.ptr = out_ptr
+		vp.len = out_len
+		vp.cap = out_cap
+		return true
 	elseif (op == abi.STR_OP_LT) or (op == abi.STR_OP_LE) then
 		if sk ~= abi.SORT_BOOL then
 			return false
