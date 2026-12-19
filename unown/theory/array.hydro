@@ -1,0 +1,1973 @@
+// unown/theory/array.hydro — Layer 1: Freestanding QF_ABV Extensional Array CEGAR Solver
+// Implements Christ-Hoenicke weak-equivalence graph lemmas-on-demand + lazy Skolem
+// extensionality + static affine read-over-write simplification + exact finite model
+// construction for independent model_check verification.
+// Zero OS syscalls, zero global mutable state, zero artificial caps, zero deep recursion.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "std/fmt.asm" as sfmt
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/ast.asm" as ast
+import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/proof/drat.asm" as drat
+import "build/asm/unown/theory/bv_blast.asm" as bvb
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const LIT_TRUE: u32 = 0
+const LIT_FALSE: u32 = 1
+
+const EDGE_LIT: u32 = 0
+const EDGE_STORE: u32 = 1
+
+// Local transient structs for Condition B/C/D graph passes
+struct GraphEdge
+	to:   u32
+	kind: u32
+	data: u32 // EDGE_LIT: sat guard lit; EDGE_STORE: store index TermId
+	next: u32
+end
+
+struct GraphBuf
+	al:        u64
+	head:      u64
+	edges_ptr: u64
+	edges_len: u32
+	edges_cap: u32
+end
+
+struct IdxBucket
+	arr_sort:  u32
+	idx_w:     u32
+	val_w:     u32
+	idx_off:   u32 // offset in tmp_limbs
+	rep_idx:   u32 // representative index TermId with M(rep_idx) == k
+	hash:      u64
+	next_ht:   u32
+end
+
+struct ValConstraint
+	node_id: u32
+	val_tid: u32
+	idx_tid: u32 // ID_NONE for ARR_NODE_CONST
+	val_off: u32 // offset in tmp_limbs
+end
+
+struct PendingExc
+	base_node: u32
+	idx_off:   u32
+	val_off:   u32
+	idx_w:     u32
+	val_w:     u32
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_bytes(a: *seg.SegAlloc, old: *u8, old_cap: u32, req: u32, elem_sz: usize): (*u8, u32)
+	if req <= old_cap then
+		return old, old_cap
+	end
+	if req > MAX_ITEMS then
+		return 0 as *u8, old_cap
+	end
+	local ncap = old_cap
+	if ncap < 16 then
+		ncap = 16
+	end
+	while ncap < req do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = req
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, old, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return 0 as *u8, old_cap
+	end
+	return np, ncap
+end
+
+// ============================================================================
+// Lifecycle & Incremental Push/Pop/Reset
+// ============================================================================
+
+export function init(st: *abi.ArrState, alloc: *seg.SegAlloc, actx: *const abi.AstContext, sctx: *abi.SatSolver, bv: *abi.BvState): bool
+	_zero(st as *u8, sizeof(abi.ArrState))
+	st.*.alloc = alloc as u64
+	st.*.ast = actx as u64
+	st.*.sat = sctx as u64
+	st.*.bv = bv as u64
+	return true
+end
+
+export function destroy(st: *abi.ArrState)
+	if (st as u64) == 0 then
+		return
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	seg.seg_free(a, st.*.nodes as *u8)
+	seg.seg_free(a, st.*.term_to_node as *u8)
+	seg.seg_free(a, st.*.selects as *u8)
+	seg.seg_free(a, st.*.sel_seen as *u8)
+	seg.seg_free(a, st.*.eqs as *u8)
+	seg.seg_free(a, st.*.eq_seen as *u8)
+	seg.seg_free(a, st.*.eq_cache as *u8)
+	seg.seg_free(a, st.*.eq_ht as *u8)
+	seg.seg_free(a, st.*.witness_trail as *u8)
+	seg.seg_free(a, st.*.scopes as *u8)
+	seg.seg_free(a, st.*.model_entries as *u8)
+	seg.seg_free(a, st.*.model_excs as *u8)
+	seg.seg_free(a, st.*.model_limbs as *u8)
+	_zero(st as *u8, sizeof(abi.ArrState))
+end
+
+export function set_drat_log(st: *abi.ArrState, log: *abi.ClauseLog)
+	st.*.drat_log = log as u64
+end
+
+function _rebuild_eq_ht(st: *abi.ArrState): bool
+	if st.*.eq_ht_cap == 0 then
+		return true
+	end
+	local ht = st.*.eq_ht as *u32
+	_zero(ht as *u8, (st.*.eq_ht_cap as usize) * 4)
+	local mask = st.*.eq_ht_cap - 1
+	local ents = st.*.eq_cache as *const abi.ArrEqCacheEnt
+	local i: u32 = 0
+	while i < st.*.eq_cache_len do
+		local h = hsh.combine(ents[i].t1 as u64, ents[i].t2 as u64)
+		local slot = (h as u32) & mask
+		while ht[slot] ~= 0 do
+			slot = (slot + 1) & mask
+		end
+		ht[slot] = i + 1
+		i = i + 1
+	end
+	return true
+end
+
+export function push(st: *abi.ArrState): bool
+	if st.*.oom ~= 0 then
+		return false
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	local np, nc = _grow_bytes(a, st.*.scopes as *u8, st.*.scopes_cap, st.*.scopes_len + 1, sizeof(abi.ArrScope))
+	if (np as u64) == 0 then
+		st.*.oom = 1
+		return false
+	end
+	st.*.scopes = np as u64
+	st.*.scopes_cap = nc
+	local sc = np as *abi.ArrScope
+	local idx = st.*.scopes_len
+	sc[idx].nodes_len = st.*.nodes_len
+	sc[idx].selects_len = st.*.selects_len
+	sc[idx].eqs_len = st.*.eqs_len
+	sc[idx].eq_cache_len = st.*.eq_cache_len
+	sc[idx].witness_trail_len = st.*.witness_trail_len
+	sc[idx]._pad = 0
+	st.*.scopes_len = idx + 1
+	return true
+end
+
+export function pop(st: *abi.ArrState)
+	if st.*.scopes_len == 0 then
+		return
+	end
+	st.*.scopes_len = st.*.scopes_len - 1
+	local sc = (st.*.scopes as *const abi.ArrScope)[st.*.scopes_len]
+
+	local t2n = st.*.term_to_node as *u32
+	local nodes = st.*.nodes as *const abi.ArrNodeRec
+	while st.*.nodes_len > sc.nodes_len do
+		st.*.nodes_len = st.*.nodes_len - 1
+		local tid = nodes[st.*.nodes_len].term_id
+		if tid < st.*.term_to_node_c then
+			t2n[tid] = abi.ID_NONE
+		end
+	end
+
+	local sseen = st.*.sel_seen as *u8
+	local sels = st.*.selects as *const abi.ArrSelectAtom
+	while st.*.selects_len > sc.selects_len do
+		st.*.selects_len = st.*.selects_len - 1
+		local tid = sels[st.*.selects_len].term_id
+		if tid < st.*.sel_seen_c then
+			sseen[tid] = 0
+		end
+	end
+
+	local eqs = st.*.eqs as *abi.ArrEqAtom
+	local wtrail = st.*.witness_trail as *const u32
+	while st.*.witness_trail_len > sc.witness_trail_len do
+		st.*.witness_trail_len = st.*.witness_trail_len - 1
+		local eidx = wtrail[st.*.witness_trail_len]
+		if eidx < st.*.eqs_len then
+			eqs[eidx].witness = abi.ID_NONE
+			eqs[eidx].sel_lhs = abi.ID_NONE
+			eqs[eidx].sel_rhs = abi.ID_NONE
+		end
+	end
+
+	local eseen = st.*.eq_seen as *u32
+	while st.*.eqs_len > sc.eqs_len do
+		st.*.eqs_len = st.*.eqs_len - 1
+		local tid = eqs[st.*.eqs_len].term_id
+		if tid < st.*.eq_seen_c then
+			eseen[tid] = 0
+		end
+	end
+
+	if st.*.eq_cache_len > sc.eq_cache_len then
+		st.*.eq_cache_len = sc.eq_cache_len
+		local _ = _rebuild_eq_ht(st)
+	end
+	st.*.model_valid = 0
+	st.*.model_ent_len = 0
+	st.*.model_exc_len = 0
+	st.*.model_lmb_len = 0
+end
+
+export function reset(st: *abi.ArrState)
+	if st.*.term_to_node_c > 0 then
+		local t2n = st.*.term_to_node as *u32
+		local i: u32 = 0
+		while i < st.*.term_to_node_c do
+			t2n[i] = abi.ID_NONE
+			i = i + 1
+		end
+	end
+	if st.*.sel_seen_c > 0 then
+		_zero(st.*.sel_seen as *u8, st.*.sel_seen_c as usize)
+	end
+	if st.*.eq_seen_c > 0 then
+		_zero(st.*.eq_seen as *u8, (st.*.eq_seen_c as usize) * 4)
+	end
+	if st.*.eq_ht_cap > 0 then
+		_zero(st.*.eq_ht as *u8, (st.*.eq_ht_cap as usize) * 4)
+	end
+	st.*.nodes_len = 0
+	st.*.selects_len = 0
+	st.*.eqs_len = 0
+	st.*.eq_cache_len = 0
+	st.*.witness_trail_len = 0
+	st.*.scopes_len = 0
+	st.*.model_valid = 0
+	st.*.model_ent_len = 0
+	st.*.model_exc_len = 0
+	st.*.model_lmb_len = 0
+	st.*.oom = 0
+end
+
+// ============================================================================
+// Registration & Static Affine Read-over-Write Simplification
+// ============================================================================
+
+function _ensure_t2n(st: *abi.ArrState, tid: u32): bool
+	if tid < st.*.term_to_node_c then
+		return true
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	local old_c = st.*.term_to_node_c
+	local np, nc = _grow_bytes(a, st.*.term_to_node as *u8, old_c, tid + 1, 4)
+	if (np as u64) == 0 then
+		st.*.oom = 1
+		return false
+	end
+	local arr = np as *u32
+	local i = old_c
+	while i < nc do
+		arr[i] = abi.ID_NONE
+		i = i + 1
+	end
+	st.*.term_to_node = np as u64
+	st.*.term_to_node_c = nc
+	return true
+end
+
+// Walk static store/const chains using exact affine base+offset comparison.
+// Returns (resolved_val_tid, simplified_arr_tid):
+//   - If resolved_val_tid ~= ID_NONE: select(arr_tid, idx_tid) == resolved_val_tid unconditionally!
+//   - Otherwise: select(arr_tid, idx_tid) == select(simplified_arr_tid, idx_tid) unconditionally!
+export function try_static_select(st: *const abi.ArrState, arr_tid: u32, idx_tid: u32): (u32, u32)
+	local actx = st.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local idx_s = ast.sort_of(actx, idx_tid)
+	local idx_w = ast.sort_bv_width(actx, idx_s)
+	local cur = arr_tid
+	while cur < actx.*.terms_len do
+		local nd = terms[cur]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_STORE) and (nd.args_len == 3) then
+			local base_a = targs[nd.args_off]
+			local si = targs[nd.args_off + 1]
+			local sv = targs[nd.args_off + 2]
+			if si == idx_tid then
+				return sv, abi.ID_NONE
+			end
+			if (idx_w >= 1) and (idx_w <= 64) then
+				local cmp = bvb.bv_affine_cmp(actx, si, idx_tid, idx_w)
+				if cmp == 1 then
+					return sv, abi.ID_NONE
+				elseif cmp == 2 then
+					cur = base_a
+					continue
+				end
+			elseif idx_s == actx.*.bool_sort then
+				if ((si == actx.*.true_term) and (idx_tid == actx.*.false_term)) or ((si == actx.*.false_term) and (idx_tid == actx.*.true_term)) then
+					cur = base_a
+					continue
+				end
+			end
+			break
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_CONST) and (nd.args_len == 1) then
+			return targs[nd.args_off], abi.ID_NONE
+		else
+			break
+		end
+	end
+	return abi.ID_NONE, cur
+end
+
+export function register_arr_term(st: *abi.ArrState, tid: u32, cond_lit: u32): bool
+	if st.*.oom ~= 0 then
+		return false
+	end
+	local actx = st.*.ast as *const abi.AstContext
+	if tid >= actx.*.terms_len then
+		return false
+	end
+	if not _ensure_t2n(st, tid) then
+		return false
+	end
+	local t2n = st.*.term_to_node as *u32
+	if t2n[tid] ~= abi.ID_NONE then
+		return true
+	end
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if not ast.sort_is_abv_array(actx, nd.sort) then
+		return false
+	end
+	local targs = actx.*.term_args as *const u32
+	local rec: abi.ArrNodeRec
+	rec.term_id = tid
+	rec.arr_sort = nd.sort
+	rec.child0 = abi.ID_NONE
+	rec.child1 = abi.ID_NONE
+	rec.child2 = abi.ID_NONE
+	if nd.kind == abi.EXPR_CONST then
+		rec.kind = abi.ARR_NODE_BASE
+	elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_STORE) and (nd.args_len == 3) then
+		rec.kind = abi.ARR_NODE_STORE
+		rec.child0 = targs[nd.args_off]
+		rec.child1 = targs[nd.args_off + 1]
+		rec.child2 = targs[nd.args_off + 2]
+	elseif (nd.kind == abi.EXPR_ITE) and (nd.args_len == 3) then
+		rec.kind = abi.ARR_NODE_ITE
+		rec.child0 = targs[nd.args_off + 1]
+		rec.child1 = targs[nd.args_off + 2]
+		rec.child2 = cond_lit
+	elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_CONST) and (nd.args_len == 1) then
+		rec.kind = abi.ARR_NODE_CONST
+		rec.child0 = targs[nd.args_off]
+	else
+		return false
+	end
+
+	local a = st.*.alloc as *seg.SegAlloc
+	local np, nc = _grow_bytes(a, st.*.nodes as *u8, st.*.nodes_cap, st.*.nodes_len + 1, sizeof(abi.ArrNodeRec))
+	if (np as u64) == 0 then
+		st.*.oom = 1
+		return false
+	end
+	st.*.nodes = np as u64
+	st.*.nodes_cap = nc
+	local nid = st.*.nodes_len
+	local narr = np as *abi.ArrNodeRec
+	narr[nid] = rec
+	st.*.nodes_len = nid + 1
+	t2n = st.*.term_to_node as *u32
+	t2n[tid] = nid
+	return true
+end
+
+export function register_select(st: *abi.ArrState, sel_tid: u32, arr_tid: u32, idx_tid: u32): bool
+	if st.*.oom ~= 0 then
+		return false
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	if sel_tid >= st.*.sel_seen_c then
+		local old_c = st.*.sel_seen_c
+		local np, nc = _grow_bytes(a, st.*.sel_seen as *u8, old_c, sel_tid + 1, 1)
+		if (np as u64) == 0 then
+			st.*.oom = 1
+			return false
+		end
+		_zero(&np[old_c as usize], (nc - old_c) as usize)
+		st.*.sel_seen = np as u64
+		st.*.sel_seen_c = nc
+	end
+	local seen = st.*.sel_seen as *u8
+	if seen[sel_tid] ~= 0 then
+		return true
+	end
+	local actx = st.*.ast as *const abi.AstContext
+	local ks, vs = ast.sort_array_parts(actx, ast.sort_of(actx, arr_tid))
+	if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+		return false
+	end
+	local np, nc = _grow_bytes(a, st.*.selects as *u8, st.*.selects_cap, st.*.selects_len + 1, sizeof(abi.ArrSelectAtom))
+	if (np as u64) == 0 then
+		st.*.oom = 1
+		return false
+	end
+	st.*.selects = np as u64
+	st.*.selects_cap = nc
+	local sels = np as *abi.ArrSelectAtom
+	local si = st.*.selects_len
+	sels[si].term_id = sel_tid
+	sels[si].arr_tid = arr_tid
+	sels[si].idx_tid = idx_tid
+	if vs == actx.*.bool_sort then
+		sels[si].val_is_b = 1
+	else
+		sels[si].val_is_b = 0
+	end
+	if ks == actx.*.bool_sort then
+		sels[si].idx_is_b = 1
+	else
+		sels[si].idx_is_b = 0
+	end
+	sels[si]._pad = 0
+	st.*.selects_len = si + 1
+	seen = st.*.sel_seen as *u8
+	seen[sel_tid] = 1
+	return true
+end
+
+export function has_node(st: *const abi.ArrState, tid: u32): bool
+	if (tid >= st.*.term_to_node_c) or (st.*.term_to_node == 0) then
+		return false
+	end
+	return (st.*.term_to_node as *const u32)[tid] ~= abi.ID_NONE
+end
+
+export function get_arr_eq_lit(st: *abi.ArrState, a_in: u32, b_in: u32): u32
+	if st.*.oom ~= 0 then
+		return abi.LIT_NONE
+	end
+	if a_in == b_in then
+		return LIT_TRUE
+	end
+	local a = a_in
+	local b = b_in
+	if a > b then
+		a = b_in
+		b = a_in
+	end
+	local actx = st.*.ast as *abi.AstContext
+	local eq_tid = ast.mk_eq(actx, a, b)
+	if eq_tid == abi.ID_NONE then
+		st.*.oom = 1
+		return abi.LIT_NONE
+	end
+	if (eq_tid < st.*.eq_seen_c) and (st.*.eq_seen ~= 0) then
+		local idx1 = (st.*.eq_seen as *const u32)[eq_tid]
+		if idx1 ~= 0 then
+			return (st.*.eqs as *const abi.ArrEqAtom)[idx1 - 1].sat_lit
+		end
+	end
+	local sctx = st.*.sat as *abi.SatSolver
+	local v = sat.new_var(sctx)
+	if v == abi.LIT_NONE then
+		st.*.oom = 1
+		return abi.LIT_NONE
+	end
+	local lit = v << 1
+	if not register_arr_eq(st, eq_tid, a, b, lit) then
+		return abi.LIT_NONE
+	end
+	return lit
+end
+
+export function register_arr_eq(st: *abi.ArrState, eq_tid: u32, lhs: u32, rhs: u32, sat_lit: u32): bool
+	if st.*.oom ~= 0 then
+		return false
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	if eq_tid >= st.*.eq_seen_c then
+		local old_c = st.*.eq_seen_c
+		local np, nc = _grow_bytes(a, st.*.eq_seen as *u8, old_c, eq_tid + 1, 4)
+		if (np as u64) == 0 then
+			st.*.oom = 1
+			return false
+		end
+		_zero(&np[(old_c as usize) * 4], ((nc - old_c) as usize) * 4)
+		st.*.eq_seen = np as u64
+		st.*.eq_seen_c = nc
+	end
+	local seen = st.*.eq_seen as *u32
+	if seen[eq_tid] ~= 0 then
+		return true
+	end
+	local np, nc = _grow_bytes(a, st.*.eqs as *u8, st.*.eqs_cap, st.*.eqs_len + 1, sizeof(abi.ArrEqAtom))
+	if (np as u64) == 0 then
+		st.*.oom = 1
+		return false
+	end
+	st.*.eqs = np as u64
+	st.*.eqs_cap = nc
+	local eqs = np as *abi.ArrEqAtom
+	local ei = st.*.eqs_len
+	eqs[ei].term_id = eq_tid
+	eqs[ei].lhs = lhs
+	eqs[ei].rhs = rhs
+	eqs[ei].sat_lit = sat_lit
+	eqs[ei].witness = abi.ID_NONE
+	eqs[ei].sel_lhs = abi.ID_NONE
+	eqs[ei].sel_rhs = abi.ID_NONE
+	eqs[ei]._pad = 0
+	st.*.eqs_len = ei + 1
+	seen = st.*.eq_seen as *u32
+	seen[eq_tid] = ei + 1
+	return true
+end
+
+// ============================================================================
+// SAT Clause Emission, Literal Evaluation & Memoized Value/Index Equalities
+// ============================================================================
+
+function _add_clause(st: *abi.ArrState, lits: *const u32, len: u32): bool
+	local sctx = st.*.sat as *abi.SatSolver
+	if (st.*.drat_log ~= 0) and (st.*.scopes_len == 0) then
+		local log = st.*.drat_log as *abi.ClauseLog
+		if not drat.log_add_clause(log, lits, len) then
+			st.*.oom = 1
+			return false
+		end
+	end
+	local _ = sat.add_clause(sctx, lits, len)
+	if sctx.*.oom ~= 0 then
+		st.*.oom = 1
+		return false
+	end
+	st.*.lemmas_added = st.*.lemmas_added + 1
+	return true
+end
+
+function _eval_lit(sctx: *const abi.SatSolver, lit: u32): u32
+	if lit == LIT_TRUE then
+		return 1
+	elseif lit == LIT_FALSE then
+		return 0
+	end
+	local v = lit >> 1
+	if v >= sctx.*.num_vars then
+		return 0
+	end
+	local vals = sat.model_ptr(sctx)
+	local bit: u32 = 0
+	if vals[v] == abi.VAL_TRUE then
+		bit = 1
+	end
+	return bit ^ (lit & 1)
+end
+
+function _get_bool_lit(st: *const abi.ArrState, tid: u32): u32
+	local actx = st.*.ast as *const abi.AstContext
+	if tid == actx.*.true_term then
+		return LIT_TRUE
+	elseif tid == actx.*.false_term then
+		return LIT_FALSE
+	end
+	if (tid < st.*.term_to_lit_c) and (st.*.term_to_lit ~= 0) then
+		local lit = (st.*.term_to_lit as *const u32)[tid]
+		if lit ~= abi.LIT_NONE then
+			return lit
+		end
+	end
+	local bv = st.*.bv as *const abi.BvState
+	local bp = bvb.term_bits_ptr(bv, tid)
+	if (bp as u64) ~= 0 then
+		return bp[0]
+	end
+	return abi.LIT_NONE
+end
+
+function _sort_bit_width(actx: *const abi.AstContext, sid: u32): u32
+	if sid == actx.*.bool_sort then
+		return 1
+	end
+	return ast.sort_bv_width(actx, sid)
+end
+
+// Evaluate a BV or Bool term under the current SAT model into `out[0..nlimbs-1]`.
+function _eval_term_limbs(st: *const abi.ArrState, tid: u32, sid: u32, out: *u64, nlimbs: u32): bool
+	local actx = st.*.ast as *const abi.AstContext
+	local sctx = st.*.sat as *const abi.SatSolver
+	local li: u32 = 0
+	while li < nlimbs do
+		out[li] = 0
+		li = li + 1
+	end
+	if sid == actx.*.bool_sort then
+		local lit = _get_bool_lit(st, tid)
+		if lit == abi.LIT_NONE then
+			return false
+		end
+		out[0] = _eval_lit(sctx, lit) as u64
+		return true
+	end
+	local w = ast.sort_bv_width(actx, sid)
+	if w == 0 then
+		return false
+	end
+	local bv = st.*.bv as *const abi.BvState
+	local bp = bvb.term_bits_ptr(bv, tid)
+	if (bp as u64) == 0 then
+		return false
+	end
+	local i: u32 = 0
+	while i < w do
+		if _eval_lit(sctx, bp[i]) ~= 0 then
+			out[i >> 6] = out[i >> 6] | ((1 as u64) << ((i & 63) as u64))
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _limbs_eq(a: *const u64, b: *const u64, n: u32): bool
+	local i: u32 = 0
+	while i < n do
+		if a[i] ~= b[i] then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _limbs_hash(arr_sort: u32, limbs: *const u64, n: u32): u64
+	local h = hsh.mix_u64(arr_sort as u64)
+	local i: u32 = 0
+	while i < n do
+		h = hsh.combine(h, limbs[i])
+		i = i + 1
+	end
+	return h
+end
+
+function _mk_bool_iff(st: *abi.ArrState, a: u32, b: u32): u32
+	if a == b then
+		return LIT_TRUE
+	end
+	if (a ^ 1) == b then
+		return LIT_FALSE
+	end
+	if a == LIT_TRUE then
+		return b
+	end
+	if a == LIT_FALSE then
+		return b ^ 1
+	end
+	if b == LIT_TRUE then
+		return a
+	end
+	if b == LIT_FALSE then
+		return a ^ 1
+	end
+	local sctx = st.*.sat as *abi.SatSolver
+	local v = sat.new_var(sctx)
+	if v == abi.LIT_NONE then
+		st.*.oom = 1
+		return abi.LIT_NONE
+	end
+	local y = v << 1
+	// y <-> (a <-> b):
+	//   (~y | ~a | b), (~y | a | ~b), (y | ~a | ~b), (y | a | b)
+	local c: [3]u32
+	c[0] = y ^ 1
+	c[1] = a ^ 1
+	c[2] = b
+	if not _add_clause(st, &c[0], 3) then
+		return abi.LIT_NONE
+	end
+	c[0] = y ^ 1
+	c[1] = a
+	c[2] = b ^ 1
+	if not _add_clause(st, &c[0], 3) then
+		return abi.LIT_NONE
+	end
+	c[0] = y
+	c[1] = a ^ 1
+	c[2] = b ^ 1
+	if not _add_clause(st, &c[0], 3) then
+		return abi.LIT_NONE
+	end
+	c[0] = y
+	c[1] = a
+	c[2] = b
+	if not _add_clause(st, &c[0], 3) then
+		return abi.LIT_NONE
+	end
+	return y
+end
+
+function _get_val_eq_lit(st: *abi.ArrState, t1: u32, t2: u32, sid: u32): u32
+	if t1 == t2 then
+		return LIT_TRUE
+	end
+	local a = t1
+	local b = t2
+	if a > b then
+		a = t2
+		b = t1
+	end
+	local actx = st.*.ast as *const abi.AstContext
+	if sid ~= actx.*.bool_sort then
+		local w = ast.sort_bv_width(actx, sid)
+		local ac = bvb.bv_affine_cmp(actx, a, b, w)
+		if ac == 1 then
+			return LIT_TRUE
+		elseif ac == 2 then
+			return LIT_FALSE
+		end
+	end
+
+	// Check memoized cache
+	local h = hsh.combine(a as u64, b as u64)
+	if st.*.eq_ht_cap > 0 then
+		local ht = st.*.eq_ht as *const u32
+		local ents = st.*.eq_cache as *const abi.ArrEqCacheEnt
+		local mask = st.*.eq_ht_cap - 1
+		local slot = (h as u32) & mask
+		while true do
+			local ent = ht[slot]
+			if ent == 0 then
+				break
+			end
+			local rec = ents[ent - 1]
+			if (rec.t1 == a) and (rec.t2 == b) then
+				return rec.lit
+			end
+			slot = (slot + 1) & mask
+		end
+	end
+
+	// Compute equality literal
+	local lit: u32 = abi.LIT_NONE
+	if sid == actx.*.bool_sort then
+		local la = _get_bool_lit(st, a)
+		local lb = _get_bool_lit(st, b)
+		if (la == abi.LIT_NONE) or (lb == abi.LIT_NONE) then
+			return abi.LIT_NONE
+		end
+		lit = _mk_bool_iff(st, la, lb)
+	else
+		local w = ast.sort_bv_width(actx, sid)
+		local bv = st.*.bv as *abi.BvState
+		lit = bvb.blast_eq(bv, a, b, w)
+		if bv.*.oom ~= 0 then
+			st.*.oom = 1
+		end
+	end
+	if lit == abi.LIT_NONE then
+		return abi.LIT_NONE
+	end
+
+	// Insert into memoized cache
+	local al = st.*.alloc as *seg.SegAlloc
+	if (st.*.eq_ht_cap == 0) or ((((st.*.eq_cache_len as u64) + 1) * 4) >= ((st.*.eq_ht_cap as u64) * 3)) then
+		local ncap = st.*.eq_ht_cap * 2
+		if ncap < 64 then
+			ncap = 64
+		end
+		if ncap > MAX_ITEMS then
+			return lit
+		end
+		local nht = seg.seg_alloc(al, (ncap as usize) * 4)
+		if (nht as u64) == 0 then
+			st.*.oom = 1
+			return abi.LIT_NONE
+		end
+		seg.seg_free(al, st.*.eq_ht as *u8)
+		st.*.eq_ht = nht as u64
+		st.*.eq_ht_cap = ncap
+		local _ = _rebuild_eq_ht(st)
+	end
+	local np, nc = _grow_bytes(al, st.*.eq_cache as *u8, st.*.eq_cache_cap, st.*.eq_cache_len + 1, sizeof(abi.ArrEqCacheEnt))
+	if (np as u64) == 0 then
+		st.*.oom = 1
+		return abi.LIT_NONE
+	end
+	st.*.eq_cache = np as u64
+	st.*.eq_cache_cap = nc
+	local ents = np as *abi.ArrEqCacheEnt
+	local idx = st.*.eq_cache_len
+	ents[idx].t1 = a
+	ents[idx].t2 = b
+	ents[idx].lit = lit
+	ents[idx]._pad = 0
+	st.*.eq_cache_len = idx + 1
+
+	local ht = st.*.eq_ht as *u32
+	local mask = st.*.eq_ht_cap - 1
+	local slot = (h as u32) & mask
+	while ht[slot] ~= 0 do
+		slot = (slot + 1) & mask
+	end
+	ht[slot] = idx + 1
+	return lit
+end
+
+// Create a guaranteed-fresh internal witness symbol `unown!arr_w!<seq>`
+// Loops until ast.intern_sym creates a brand-new SymId (collision-proof against user symbols!).
+function _mk_witness_const(st: *abi.ArrState, k_sort: u32): u32
+	local actx = st.*.ast as *abi.AstContext
+	local name_buf: [48]u8
+	local pfx = "unown!arr_w!"
+	local i: usize = 0
+	while i < 12 do
+		name_buf[i] = pfx[i]
+		i = i + 1
+	end
+	while true do
+		local seq = st.*.witness_seq
+		st.*.witness_seq = seq + 1
+		local dlen, dok = sfmt.u64_dec(&name_buf[12], 32, seq as u64)
+		if not dok then
+			st.*.oom = 1
+			return abi.ID_NONE
+		end
+		local prev_syms = actx.*.syms_len
+		local sym = ast.intern_sym(actx, &name_buf[0], 12 + dlen)
+		if sym == abi.ID_NONE then
+			st.*.oom = 1
+			return abi.ID_NONE
+		end
+		if sym >= prev_syms then
+			local w_tid = ast.mk_const(actx, sym, k_sort)
+			if w_tid == abi.ID_NONE then
+				st.*.oom = 1
+				return abi.ID_NONE
+			end
+			return w_tid
+		end
+	end
+	return abi.ID_NONE
+end
+
+// Create a constant AST term for small finite index `val` of sort `k_sort` (idx_w <= 31).
+function _mk_const_idx_term(st: *abi.ArrState, k_sort: u32, idx_w: u32, val: u64): u32
+	local actx = st.*.ast as *abi.AstContext
+	if k_sort == actx.*.bool_sort then
+		if val ~= 0 then
+			return actx.*.true_term
+		end
+		return actx.*.false_term
+	end
+	local buf: [40]u8
+	buf[0] = 35 // '#'
+	buf[1] = 98 // 'b'
+	local i: u32 = 0
+	while i < idx_w do
+		local bit = (val >> ((idx_w - 1 - i) as u64)) & 1
+		if bit ~= 0 then
+			buf[2 + (i as usize)] = 49 // '1'
+		else
+			buf[2 + (i as usize)] = 48 // '0'
+		end
+		i = i + 1
+	end
+	local sym = ast.intern_sym(actx, &buf[0], 2 + (idx_w as usize))
+	if sym == abi.ID_NONE then
+		st.*.oom = 1
+		return abi.ID_NONE
+	end
+	local tid = ast.mk_term(actx, abi.EXPR_BV_LIT, k_sort, sym, 0 as *const u32, 0)
+	if tid == abi.ID_NONE then
+		st.*.oom = 1
+		return abi.ID_NONE
+	end
+	local bv = st.*.bv as *abi.BvState
+	if not bvb.blast_lit(bv, tid, idx_w) then
+		if bv.*.oom ~= 0 then
+			st.*.oom = 1
+		end
+		return abi.ID_NONE
+	end
+	return tid
+end
+
+// Materialize and blast `select(arr_tid, w_tid)` for a lazily allocated extensionality witness.
+function _materialize_witness_select(st: *abi.ArrState, arr_tid: u32, w_tid: u32, v_sort: u32): u32
+	local actx = st.*.ast as *abi.AstContext
+	local bv = st.*.bv as *abi.BvState
+	local resolved, simp_arr = try_static_select(st, arr_tid, w_tid)
+	if resolved ~= abi.ID_NONE then
+		return resolved
+	end
+	local pair: [2]u32
+	pair[0] = simp_arr
+	pair[1] = w_tid
+	local sel_tid = ast.mk_arr_apply(actx, abi.ARR_OP_SELECT, v_sort, &pair[0], 2)
+	if sel_tid == abi.ID_NONE then
+		st.*.oom = 1
+		return abi.ID_NONE
+	end
+	local vw = _sort_bit_width(actx, v_sort)
+	local need_blast = not bvb.has_term(bv, sel_tid)
+	if need_blast and (v_sort == actx.*.bool_sort) and (_get_bool_lit(st, sel_tid) ~= abi.LIT_NONE) then
+		need_blast = false
+	end
+	if need_blast then
+		if not bvb.blast_const(bv, sel_tid, vw) then
+			if bv.*.oom ~= 0 then
+				st.*.oom = 1
+			end
+			return abi.ID_NONE
+		end
+	end
+	if not register_select(st, sel_tid, simp_arr, w_tid) then
+		return abi.ID_NONE
+	end
+	return sel_tid
+end
+
+// ============================================================================
+// Graph Helpers for Conditions B, C & D
+// ============================================================================
+
+function _push_edge(g: *GraphBuf, u: u32, v: u32, kind: u32, data: u32): bool
+	local al = g.*.al as *seg.SegAlloc
+	local req = g.*.edges_len + 2
+	local np, nc = _grow_bytes(al, g.*.edges_ptr as *u8, g.*.edges_cap, req, sizeof(GraphEdge))
+	if (np as u64) == 0 then
+		return false
+	end
+	g.*.edges_ptr = np as u64
+	g.*.edges_cap = nc
+	local head = g.*.head as *u32
+	local edges = np as *GraphEdge
+	local e0 = g.*.edges_len
+	edges[e0].to = v
+	edges[e0].kind = kind
+	edges[e0].data = data
+	edges[e0].next = head[u]
+	head[u] = e0
+
+	local e1 = e0 + 1
+	edges[e1].to = u
+	edges[e1].kind = kind
+	edges[e1].data = data
+	edges[e1].next = head[v]
+	head[v] = e1
+	g.*.edges_len = e0 + 2
+	return true
+end
+
+function _push_tmp_limbs(al: *seg.SegAlloc, ptr: **u8, len: *u32, cap: *u32, n: u32): (u32, bool)
+	if n > (MAX_ITEMS - len.*) then
+		return 0, false
+	end
+	local req = len.* + n
+	local np, nc = _grow_bytes(al, ptr.*, cap.*, req, 8)
+	if (np as u64) == 0 then
+		return 0, false
+	end
+	ptr.* = np
+	cap.* = nc
+	local off = len.*
+	len.* = req
+	return off, true
+end
+
+function _push_clause_lit(al: *seg.SegAlloc, cl_ptr: **u8, cl_len: *u32, cl_cap: *u32, lit: u32): bool
+	// Skip duplicate literal in clause
+	local cl = cl_ptr.* as *const u32
+	local i: u32 = 0
+	while i < cl_len.* do
+		if cl[i] == lit then
+			return true
+		end
+		i = i + 1
+	end
+	local np, nc = _grow_bytes(al, cl_ptr.*, cl_cap.*, cl_len.* + 1, 4)
+	if (np as u64) == 0 then
+		return false
+	end
+	cl_ptr.* = np
+	cl_cap.* = nc
+	local wcl = np as *u32
+	wcl[cl_len.*] = lit
+	cl_len.* = cl_len.* + 1
+	return true
+end
+
+// ============================================================================
+// Main CEGAR Consistency Checker & Exact Finite Model Builder
+// ============================================================================
+
+export function check_and_refine(st: *abi.ArrState, term_to_lit: *const u32, term_to_lit_cap: u32): u32
+	if st.*.oom ~= 0 then
+		return abi.ARR_ERR
+	end
+	st.*.term_to_lit = term_to_lit as u64
+	st.*.term_to_lit_c = term_to_lit_cap
+	st.*.checks_run = st.*.checks_run + 1
+	st.*.model_valid = 0
+	st.*.model_ent_len = 0
+	st.*.model_exc_len = 0
+	st.*.model_lmb_len = 0
+
+	local actx = st.*.ast as *const abi.AstContext
+	local sctx = st.*.sat as *const abi.SatSolver
+	local bv = st.*.bv as *abi.BvState
+	local al = st.*.alloc as *seg.SegAlloc
+	local lemmas_this_round: u32 = 0
+	local n_sels = st.*.selects_len
+
+	// ------------------------------------------------------------------------
+	// Condition A: False Array Equalities -> Lazy Skolem Extensionality Witness
+	// ------------------------------------------------------------------------
+	local ei: u32 = 0
+	while ei < st.*.eqs_len do
+		local eqs = st.*.eqs as *abi.ArrEqAtom
+		local eq_lit = eqs[ei].sat_lit
+		if (_eval_lit(sctx, eq_lit) == 0) and (eqs[ei].witness == abi.ID_NONE) then
+			local lhs = eqs[ei].lhs
+			local rhs = eqs[ei].rhs
+			local ks, vs = ast.sort_array_parts(actx, ast.sort_of(actx, lhs))
+			if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+				return abi.ARR_ERR
+			end
+			local w_tid = _mk_witness_const(st, ks)
+			if w_tid == abi.ID_NONE then
+				return abi.ARR_ERR
+			end
+			local kw = _sort_bit_width(actx, ks)
+			if not bvb.blast_const(bv, w_tid, kw) then
+				if bv.*.oom ~= 0 then
+					st.*.oom = 1
+				end
+				return abi.ARR_ERR
+			end
+			local s_lhs = _materialize_witness_select(st, lhs, w_tid, vs)
+			local s_rhs = _materialize_witness_select(st, rhs, w_tid, vs)
+			if (s_lhs == abi.ID_NONE) or (s_rhs == abi.ID_NONE) then
+				return abi.ARR_ERR
+			end
+			// Re-fetch eqs pointer (selects/nodes may have grown, eqs did not, but safe)
+			eqs = st.*.eqs as *abi.ArrEqAtom
+			eqs[ei].witness = w_tid
+			eqs[ei].sel_lhs = s_lhs
+			eqs[ei].sel_rhs = s_rhs
+
+			// Trail witness allocation for exact pop() rollback
+			local wp, wc = _grow_bytes(al, st.*.witness_trail as *u8, st.*.witness_trail_cap, st.*.witness_trail_len + 1, 4)
+			if (wp as u64) == 0 then
+				st.*.oom = 1
+				return abi.ARR_ERR
+			end
+			st.*.witness_trail = wp as u64
+			st.*.witness_trail_cap = wc
+			local wt = wp as *u32
+			wt[st.*.witness_trail_len] = ei
+			st.*.witness_trail_len = st.*.witness_trail_len + 1
+
+			// Emit extensionality clause: eq_lit \/ (s_lhs != s_rhs)
+			local val_eq = _get_val_eq_lit(st, s_lhs, s_rhs, vs)
+			if val_eq == abi.LIT_NONE then
+				return abi.ARR_ERR
+			end
+			if val_eq == LIT_FALSE then
+				// Already trivially distinct — no clause needed, satisfied!
+			elseif val_eq == LIT_TRUE then
+				// s_lhs == s_rhs unconditionally => eq_lit MUST be true!
+				local ucl: [1]u32
+				ucl[0] = eq_lit
+				if not _add_clause(st, &ucl[0], 1) then
+					return abi.ARR_ERR
+				end
+				lemmas_this_round = lemmas_this_round + 1
+			else
+				local cl2: [2]u32
+				cl2[0] = eq_lit
+				cl2[1] = val_eq ^ 1
+				if not _add_clause(st, &cl2[0], 2) then
+					return abi.ARR_ERR
+				end
+				lemmas_this_round = lemmas_this_round + 1
+			end
+		end
+		ei = ei + 1
+	end
+
+	local n_nodes = st.*.nodes_len
+	if n_nodes == 0 then
+		if lemmas_this_round > 0 then
+			return abi.ARR_REFINED
+		end
+		st.*.model_valid = 1
+		return abi.ARR_SAT
+	end
+
+	// ------------------------------------------------------------------------
+	// Precompute concrete index/value limbs for all active selects & nodes
+	// ------------------------------------------------------------------------
+	local tmp_limbs_ptr: *u8 = 0 as *u8
+	local tmp_limbs_len: u32 = 0
+	local tmp_limbs_cap: u32 = 0
+	defer seg.seg_free(al, tmp_limbs_ptr)
+
+	local sel_idx_off_ptr = seg.seg_alloc(al, ((n_sels + 1) as usize) * 4)
+	local sel_val_off_ptr = seg.seg_alloc(al, ((n_sels + 1) as usize) * 4)
+	local node_idx_off_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	local node_val_off_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	if ((sel_idx_off_ptr as u64) == 0) or ((sel_val_off_ptr as u64) == 0) or ((node_idx_off_ptr as u64) == 0) or ((node_val_off_ptr as u64) == 0) then
+		seg.seg_free(al, sel_idx_off_ptr)
+		seg.seg_free(al, sel_val_off_ptr)
+		seg.seg_free(al, node_idx_off_ptr)
+		seg.seg_free(al, node_val_off_ptr)
+		st.*.oom = 1
+		return abi.ARR_ERR
+	end
+	defer seg.seg_free(al, sel_idx_off_ptr)
+	defer seg.seg_free(al, sel_val_off_ptr)
+	defer seg.seg_free(al, node_idx_off_ptr)
+	defer seg.seg_free(al, node_val_off_ptr)
+	local sel_idx_off = sel_idx_off_ptr as *u32
+	local sel_val_off = sel_val_off_ptr as *u32
+	local node_idx_off = node_idx_off_ptr as *u32
+	local node_val_off = node_val_off_ptr as *u32
+
+	// Index bucket hash table (keyed by (arr_sort, k_limbs))
+	local bkt_ptr: *u8 = 0 as *u8
+	local bkt_len: u32 = 0
+	local bkt_cap: u32 = 0
+	defer seg.seg_free(al, bkt_ptr)
+
+	local bkt_ht_cap: u32 = 64
+	while bkt_ht_cap < ((n_nodes + n_sels + 8) * 2) do
+		if bkt_ht_cap > (MAX_ITEMS >> 1) then
+			break
+		end
+		bkt_ht_cap = bkt_ht_cap * 2
+	end
+	local bkt_ht_ptr = seg.seg_alloc(al, (bkt_ht_cap as usize) * 4)
+	if (bkt_ht_ptr as u64) == 0 then
+		st.*.oom = 1
+		return abi.ARR_ERR
+	end
+	defer seg.seg_free(al, bkt_ht_ptr)
+	_zero(bkt_ht_ptr, (bkt_ht_cap as usize) * 4)
+	local bkt_ht = bkt_ht_ptr as *u32
+	local bkt_mask = bkt_ht_cap - 1
+
+	// Helper loop: register every active select's (index, value) limbs & index bucket
+	local sels = st.*.selects as *const abi.ArrSelectAtom
+	local si: u32 = 0
+	while si < n_sels do
+		local arr_s = ast.sort_of(actx, sels[si].arr_tid)
+		local ks, vs = ast.sort_array_parts(actx, arr_s)
+		local iw = _sort_bit_width(actx, ks)
+		local vw = _sort_bit_width(actx, vs)
+		local nlk = (iw + 63) >> 6
+		local nlv = (vw + 63) >> 6
+		local ioff, ok1 = _push_tmp_limbs(al, &tmp_limbs_ptr, &tmp_limbs_len, &tmp_limbs_cap, nlk)
+		local voff, ok2 = _push_tmp_limbs(al, &tmp_limbs_ptr, &tmp_limbs_len, &tmp_limbs_cap, nlv)
+		if (not ok1) or (not ok2) then
+			st.*.oom = 1
+			return abi.ARR_ERR
+		end
+		local tl = tmp_limbs_ptr as *u64
+		if (not _eval_term_limbs(st, sels[si].idx_tid, ks, &tl[ioff], nlk)) or (not _eval_term_limbs(st, sels[si].term_id, vs, &tl[voff], nlv)) then
+			return abi.ARR_ERR
+		end
+		sel_idx_off[si] = ioff
+		sel_val_off[si] = voff
+
+		// Intern index bucket (arr_s, k_limbs)
+		local h = _limbs_hash(arr_s, &tl[ioff], nlk)
+		local slot = (h as u32) & bkt_mask
+		local found_b: u32 = abi.ID_NONE
+		local bkts = bkt_ptr as *const IdxBucket
+		local cur_b = bkt_ht[slot]
+		while cur_b ~= 0 do
+			local bi = cur_b - 1
+			if (bkts[bi].hash == h) and (bkts[bi].arr_sort == arr_s) and _limbs_eq(&tl[bkts[bi].idx_off], &tl[ioff], nlk) then
+				found_b = bi
+				break
+			end
+			cur_b = bkts[bi].next_ht
+		end
+		if found_b == abi.ID_NONE then
+			local nbp, nbc = _grow_bytes(al, bkt_ptr, bkt_cap, bkt_len + 1, sizeof(IdxBucket))
+			if (nbp as u64) == 0 then
+				st.*.oom = 1
+				return abi.ARR_ERR
+			end
+			bkt_ptr = nbp
+			bkt_cap = nbc
+			local wb = nbp as *IdxBucket
+			local bi = bkt_len
+			wb[bi].arr_sort = arr_s
+			wb[bi].idx_w = iw
+			wb[bi].val_w = vw
+			wb[bi].idx_off = ioff
+			wb[bi].rep_idx = sels[si].idx_tid
+			wb[bi].hash = h
+			wb[bi].next_ht = bkt_ht[slot]
+			bkt_ht[slot] = bi + 1
+			bkt_len = bi + 1
+		end
+		si = si + 1
+	end
+
+	// Evaluate every STORE node's (index, value) and CONST_ARR node's (value) limbs & intern store buckets
+	local nodes = st.*.nodes as *const abi.ArrNodeRec
+	local ni: u32 = 0
+	while ni < n_nodes do
+		node_idx_off[ni] = abi.ID_NONE
+		node_val_off[ni] = abi.ID_NONE
+		local nd = nodes[ni]
+		if nd.kind == abi.ARR_NODE_STORE then
+			local ks, vs = ast.sort_array_parts(actx, nd.arr_sort)
+			local iw = _sort_bit_width(actx, ks)
+			local vw = _sort_bit_width(actx, vs)
+			local nlk = (iw + 63) >> 6
+			local nlv = (vw + 63) >> 6
+			local ioff, ok1 = _push_tmp_limbs(al, &tmp_limbs_ptr, &tmp_limbs_len, &tmp_limbs_cap, nlk)
+			local voff, ok2 = _push_tmp_limbs(al, &tmp_limbs_ptr, &tmp_limbs_len, &tmp_limbs_cap, nlv)
+			if (not ok1) or (not ok2) then
+				st.*.oom = 1
+				return abi.ARR_ERR
+			end
+			local tl = tmp_limbs_ptr as *u64
+			if (not _eval_term_limbs(st, nd.child1, ks, &tl[ioff], nlk)) or (not _eval_term_limbs(st, nd.child2, vs, &tl[voff], nlv)) then
+				return abi.ARR_ERR
+			end
+			node_idx_off[ni] = ioff
+			node_val_off[ni] = voff
+
+			// Intern store index bucket too!
+			local h = _limbs_hash(nd.arr_sort, &tl[ioff], nlk)
+			local slot = (h as u32) & bkt_mask
+			local found_b: u32 = abi.ID_NONE
+			local bkts = bkt_ptr as *const IdxBucket
+			local cur_b = bkt_ht[slot]
+			while cur_b ~= 0 do
+				local bi = cur_b - 1
+				if (bkts[bi].hash == h) and (bkts[bi].arr_sort == nd.arr_sort) and _limbs_eq(&tl[bkts[bi].idx_off], &tl[ioff], nlk) then
+					found_b = bi
+					break
+				end
+				cur_b = bkts[bi].next_ht
+			end
+			if found_b == abi.ID_NONE then
+				local nbp, nbc = _grow_bytes(al, bkt_ptr, bkt_cap, bkt_len + 1, sizeof(IdxBucket))
+				if (nbp as u64) == 0 then
+					st.*.oom = 1
+					return abi.ARR_ERR
+				end
+				bkt_ptr = nbp
+				bkt_cap = nbc
+				local wb = nbp as *IdxBucket
+				local bi = bkt_len
+				wb[bi].arr_sort = nd.arr_sort
+				wb[bi].idx_w = iw
+				wb[bi].val_w = vw
+				wb[bi].idx_off = ioff
+				wb[bi].rep_idx = nd.child1
+				wb[bi].hash = h
+				wb[bi].next_ht = bkt_ht[slot]
+				bkt_ht[slot] = bi + 1
+				bkt_len = bi + 1
+			end
+		elseif nd.kind == abi.ARR_NODE_CONST then
+			local _, vs = ast.sort_array_parts(actx, nd.arr_sort)
+			local vw = _sort_bit_width(actx, vs)
+			local nlv = (vw + 63) >> 6
+			local voff, ok2 = _push_tmp_limbs(al, &tmp_limbs_ptr, &tmp_limbs_len, &tmp_limbs_cap, nlv)
+			if not ok2 then
+				st.*.oom = 1
+				return abi.ARR_ERR
+			end
+			local tl = tmp_limbs_ptr as *u64
+			if not _eval_term_limbs(st, nd.child0, vs, &tl[voff], nlv) then
+				return abi.ARR_ERR
+			end
+			node_val_off[ni] = voff
+		end
+		ni = ni + 1
+	end
+
+	// ------------------------------------------------------------------------
+	// Shared reusable graph/BFS buffers across all buckets & weak pass
+	// ------------------------------------------------------------------------
+	local head_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	local vis_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	local par_node_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	local par_edge_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	local bfs_q_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	local comp_rep_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	if ((head_ptr as u64) == 0) or ((vis_ptr as u64) == 0) or ((par_node_ptr as u64) == 0) or ((par_edge_ptr as u64) == 0) or ((bfs_q_ptr as u64) == 0) or ((comp_rep_ptr as u64) == 0) then
+		seg.seg_free(al, head_ptr)
+		seg.seg_free(al, vis_ptr)
+		seg.seg_free(al, par_node_ptr)
+		seg.seg_free(al, par_edge_ptr)
+		seg.seg_free(al, bfs_q_ptr)
+		seg.seg_free(al, comp_rep_ptr)
+		st.*.oom = 1
+		return abi.ARR_ERR
+	end
+	defer seg.seg_free(al, head_ptr)
+	defer seg.seg_free(al, vis_ptr)
+	defer seg.seg_free(al, par_node_ptr)
+	defer seg.seg_free(al, par_edge_ptr)
+	defer seg.seg_free(al, bfs_q_ptr)
+	defer seg.seg_free(al, comp_rep_ptr)
+	local head = head_ptr as *u32
+	local vis = vis_ptr as *u32
+	local par_node = par_node_ptr as *u32
+	local par_edge = par_edge_ptr as *u32
+	local bfs_q = bfs_q_ptr as *u32
+	local comp_rep = comp_rep_ptr as *u32
+
+	local gbuf: GraphBuf
+	gbuf.al = al as u64
+	gbuf.head = head as u64
+	gbuf.edges_ptr = 0
+	gbuf.edges_len = 0
+	gbuf.edges_cap = 0
+	defer seg.seg_free(al, gbuf.edges_ptr as *u8)
+
+	local cons_ptr: *u8 = 0 as *u8
+	local cons_cap: u32 = 0
+	defer seg.seg_free(al, cons_ptr)
+
+	local cl_ptr: *u8 = 0 as *u8
+	local cl_cap: u32 = 0
+	defer seg.seg_free(al, cl_ptr)
+
+	// Pending per-base-node model exceptions collected during Condition B (used in Condition D if 0 lemmas!)
+	local pexc_ptr: *u8 = 0 as *u8
+	local pexc_len: u32 = 0
+	local pexc_cap: u32 = 0
+	defer seg.seg_free(al, pexc_ptr)
+
+	local t2n = st.*.term_to_node as *const u32
+	local eqs_ro = st.*.eqs as *const abi.ArrEqAtom
+
+	// ------------------------------------------------------------------------
+	// Condition B: Index-k Equivalence Graph G_M^(k) for Every Active Index Bucket
+	// ------------------------------------------------------------------------
+	local bi: u32 = 0
+	while bi < bkt_len do
+		local bkt = (bkt_ptr as *const IdxBucket)[bi]
+		local arr_s = bkt.arr_sort
+		local ks, vs = ast.sort_array_parts(actx, arr_s)
+		local nlk = (bkt.idx_w + 63) >> 6
+		local nlv = (bkt.val_w + 63) >> 6
+		local tl = tmp_limbs_ptr as *const u64
+		local k_ptr = &tl[bkt.idx_off]
+
+		// Reset adjacency & visited
+		local u: u32 = 0
+		while u < n_nodes do
+			head[u] = abi.ID_NONE
+			vis[u] = 0
+			comp_rep[u] = abi.ID_NONE
+			u = u + 1
+		end
+		gbuf.edges_len = 0
+
+		// 1. Add active ITE edges and non-matching STORE edges for arr_s
+		u = 0
+		while u < n_nodes do
+			local nd = nodes[u]
+			if nd.arr_sort == arr_s then
+				if nd.kind == abi.ARR_NODE_ITE then
+					local clit = nd.child2
+					if _eval_lit(sctx, clit) ~= 0 then
+						local v_tid = nd.child0
+						if (v_tid < st.*.term_to_node_c) and (t2n[v_tid] ~= abi.ID_NONE) then
+							if not _push_edge(&gbuf, u, t2n[v_tid], EDGE_LIT, clit) then
+								st.*.oom = 1
+								return abi.ARR_ERR
+							end
+						end
+					else
+						local v_tid = nd.child1
+						if (v_tid < st.*.term_to_node_c) and (t2n[v_tid] ~= abi.ID_NONE) then
+							if not _push_edge(&gbuf, u, t2n[v_tid], EDGE_LIT, clit ^ 1) then
+								st.*.oom = 1
+								return abi.ARR_ERR
+							end
+						end
+					end
+				elseif nd.kind == abi.ARR_NODE_STORE then
+					if not _limbs_eq(&tl[node_idx_off[u]], k_ptr, nlk) then
+						local v_tid = nd.child0
+						if (v_tid < st.*.term_to_node_c) and (t2n[v_tid] ~= abi.ID_NONE) then
+							if not _push_edge(&gbuf, u, t2n[v_tid], EDGE_STORE, nd.child1) then
+								st.*.oom = 1
+								return abi.ARR_ERR
+							end
+						end
+					end
+				end
+			end
+			u = u + 1
+		end
+
+		// 2. Add true array equality edges (= lhs rhs) for arr_s
+		local eqi: u32 = 0
+		while eqi < st.*.eqs_len do
+			local eq_rec = eqs_ro[eqi]
+			if (_eval_lit(sctx, eq_rec.sat_lit) ~= 0) and (eq_rec.lhs < st.*.term_to_node_c) and (eq_rec.rhs < st.*.term_to_node_c) then
+				local nu = t2n[eq_rec.lhs]
+				local nv = t2n[eq_rec.rhs]
+				if (nu ~= abi.ID_NONE) and (nv ~= abi.ID_NONE) and (nodes[nu].arr_sort == arr_s) then
+					if not _push_edge(&gbuf, nu, nv, EDGE_LIT, eq_rec.sat_lit) then
+						st.*.oom = 1
+						return abi.ARR_ERR
+					end
+				end
+			end
+			eqi = eqi + 1
+		end
+
+		// 3. Gather all value constraints at (arr_s, k)
+		local cons_len: u32 = 0
+		si = 0
+		while si < n_sels do
+			local a_tid = sels[si].arr_tid
+			if (a_tid < st.*.term_to_node_c) and (t2n[a_tid] ~= abi.ID_NONE) then
+				local anu = t2n[a_tid]
+				if (nodes[anu].arr_sort == arr_s) and _limbs_eq(&tl[sel_idx_off[si]], k_ptr, nlk) then
+					local ncp, ncc = _grow_bytes(al, cons_ptr, cons_cap, cons_len + 1, sizeof(ValConstraint))
+					if (ncp as u64) == 0 then
+						st.*.oom = 1
+						return abi.ARR_ERR
+					end
+					cons_ptr = ncp
+					cons_cap = ncc
+					local wc = ncp as *ValConstraint
+					wc[cons_len].node_id = anu
+					wc[cons_len].val_tid = sels[si].term_id
+					wc[cons_len].idx_tid = sels[si].idx_tid
+					wc[cons_len].val_off = sel_val_off[si]
+					cons_len = cons_len + 1
+				end
+			end
+			si = si + 1
+		end
+		u = 0
+		while u < n_nodes do
+			local nd = nodes[u]
+			if nd.arr_sort == arr_s then
+				if (nd.kind == abi.ARR_NODE_STORE) and _limbs_eq(&tl[node_idx_off[u]], k_ptr, nlk) then
+					local ncp, ncc = _grow_bytes(al, cons_ptr, cons_cap, cons_len + 1, sizeof(ValConstraint))
+					if (ncp as u64) == 0 then
+						st.*.oom = 1
+						return abi.ARR_ERR
+					end
+					cons_ptr = ncp
+					cons_cap = ncc
+					local wc = ncp as *ValConstraint
+					wc[cons_len].node_id = u
+					wc[cons_len].val_tid = nd.child2
+					wc[cons_len].idx_tid = nd.child1
+					wc[cons_len].val_off = node_val_off[u]
+					cons_len = cons_len + 1
+				elseif nd.kind == abi.ARR_NODE_CONST then
+					local ncp, ncc = _grow_bytes(al, cons_ptr, cons_cap, cons_len + 1, sizeof(ValConstraint))
+					if (ncp as u64) == 0 then
+						st.*.oom = 1
+						return abi.ARR_ERR
+					end
+					cons_ptr = ncp
+					cons_cap = ncc
+					local wc = ncp as *ValConstraint
+					wc[cons_len].node_id = u
+					wc[cons_len].val_tid = nd.child0
+					wc[cons_len].idx_tid = abi.ID_NONE
+					wc[cons_len].val_off = node_val_off[u]
+					cons_len = cons_len + 1
+				end
+			end
+			u = u + 1
+		end
+
+		// 4. BFS from each unvisited constraint's node; detect value mismatches & record model exceptions!
+		local cons = cons_ptr as *const ValConstraint
+		local edges = gbuf.edges_ptr as *const GraphEdge
+		local ci: u32 = 0
+		while ci < cons_len do
+			local c_rec = cons[ci]
+			local cn = c_rec.node_id
+			if vis[cn] == 0 then
+				// Start BFS rooted at cn with representative constraint ci
+				vis[cn] = 1
+				par_node[cn] = abi.ID_NONE
+				par_edge[cn] = abi.ID_NONE
+				comp_rep[cn] = ci
+				local qh: u32 = 0
+				local qt: u32 = 1
+				bfs_q[0] = cn
+				while qh < qt do
+					local cur = bfs_q[qh]
+					qh = qh + 1
+					if (lemmas_this_round == 0) and (nodes[cur].kind == abi.ARR_NODE_BASE) then
+						local npp, npc = _grow_bytes(al, pexc_ptr, pexc_cap, pexc_len + 1, sizeof(PendingExc))
+						if (npp as u64) == 0 then
+							st.*.oom = 1
+							return abi.ARR_ERR
+						end
+						pexc_ptr = npp
+						pexc_cap = npc
+						local wp = npp as *PendingExc
+						wp[pexc_len].base_node = cur
+						wp[pexc_len].idx_off = bkt.idx_off
+						wp[pexc_len].val_off = c_rec.val_off
+						wp[pexc_len].idx_w = bkt.idx_w
+						wp[pexc_len].val_w = bkt.val_w
+						pexc_len = pexc_len + 1
+					end
+					local e = head[cur]
+					while e ~= abi.ID_NONE do
+						local nxt = edges[e].to
+						if vis[nxt] == 0 then
+							vis[nxt] = 1
+							par_node[nxt] = cur
+							par_edge[nxt] = e
+							comp_rep[nxt] = ci
+							bfs_q[qt] = nxt
+							qt = qt + 1
+						end
+						e = edges[e].next
+					end
+				end
+			else
+				// Already visited in some component -> compare value with component rep!
+				local rep_i = comp_rep[cn]
+				local rep_c = cons[rep_i]
+				if not _limbs_eq(&tl[c_rec.val_off], &tl[rep_c.val_off], nlv) then
+					// Sound conflict! Build guarded clause along shortest path cn -> rep_c.node_id
+					local idx_ref = c_rec.idx_tid
+					if idx_ref == abi.ID_NONE then
+						idx_ref = rep_c.idx_tid
+					end
+					if idx_ref == abi.ID_NONE then
+						idx_ref = bkt.rep_idx
+					end
+					local cl_len: u32 = 0
+					local cur = cn
+					while par_node[cur] ~= abi.ID_NONE do
+						local pe = edges[par_edge[cur]]
+						if pe.kind == EDGE_LIT then
+							if pe.data ~= LIT_TRUE then
+								if not _push_clause_lit(al, &cl_ptr, &cl_len, &cl_cap, pe.data ^ 1) then
+									st.*.oom = 1
+									return abi.ARR_ERR
+								end
+							end
+						else
+							// Skipped store at pe.data: guard is (pe.data != idx_ref), negated is (pe.data == idx_ref)
+							local eq_si = _get_val_eq_lit(st, pe.data, idx_ref, ks)
+							if eq_si == abi.LIT_NONE then
+								return abi.ARR_ERR
+							end
+							if eq_si ~= LIT_FALSE then
+								if not _push_clause_lit(al, &cl_ptr, &cl_len, &cl_cap, eq_si) then
+									st.*.oom = 1
+									return abi.ARR_ERR
+								end
+							end
+						end
+						cur = par_node[cur]
+					end
+					// If both constraints carry index terms and differ syntactically, require c_idx == rep_idx
+					if (c_rec.idx_tid ~= abi.ID_NONE) and (rep_c.idx_tid ~= abi.ID_NONE) and (c_rec.idx_tid ~= rep_c.idx_tid) then
+						local eq_idx = _get_val_eq_lit(st, c_rec.idx_tid, rep_c.idx_tid, ks)
+						if eq_idx == abi.LIT_NONE then
+							return abi.ARR_ERR
+						end
+						if eq_idx ~= LIT_TRUE then
+							if not _push_clause_lit(al, &cl_ptr, &cl_len, &cl_cap, eq_idx ^ 1) then
+								st.*.oom = 1
+								return abi.ARR_ERR
+							end
+						end
+					end
+					local eq_val = _get_val_eq_lit(st, c_rec.val_tid, rep_c.val_tid, vs)
+					if eq_val == abi.LIT_NONE then
+						return abi.ARR_ERR
+					end
+					if eq_val ~= LIT_TRUE then
+						if eq_val ~= LIT_FALSE then
+							if not _push_clause_lit(al, &cl_ptr, &cl_len, &cl_cap, eq_val) then
+								st.*.oom = 1
+								return abi.ARR_ERR
+							end
+						end
+						if not _add_clause(st, cl_ptr as *const u32, cl_len) then
+							return abi.ARR_ERR
+						end
+						lemmas_this_round = lemmas_this_round + 1
+					end
+				end
+			end
+			ci = ci + 1
+		end
+		bi = bi + 1
+	end
+
+	// ------------------------------------------------------------------------
+	// Condition C: Full Weak Graph G_M^(weak) for const_array Default Consistency
+	// (Also computes default_val_off[u] for every ARR_NODE_BASE u for Condition D!)
+	// ------------------------------------------------------------------------
+	local base_def_off_ptr = seg.seg_alloc(al, (n_nodes as usize) * 4)
+	if (base_def_off_ptr as u64) == 0 then
+		st.*.oom = 1
+		return abi.ARR_ERR
+	end
+	defer seg.seg_free(al, base_def_off_ptr)
+	local base_def_off = base_def_off_ptr as *u32
+
+	local u: u32 = 0
+	while u < n_nodes do
+		head[u] = abi.ID_NONE
+		vis[u] = 0
+		comp_rep[u] = abi.ID_NONE
+		base_def_off[u] = abi.ID_NONE
+		u = u + 1
+	end
+	gbuf.edges_len = 0
+
+	// Build full weak graph across ALL array nodes (different sorts are naturally disconnected!)
+	u = 0
+	while u < n_nodes do
+		local nd = nodes[u]
+		if nd.kind == abi.ARR_NODE_ITE then
+			local clit = nd.child2
+			if _eval_lit(sctx, clit) ~= 0 then
+				local v_tid = nd.child0
+				if (v_tid < st.*.term_to_node_c) and (t2n[v_tid] ~= abi.ID_NONE) then
+					if not _push_edge(&gbuf, u, t2n[v_tid], EDGE_LIT, clit) then
+						st.*.oom = 1
+						return abi.ARR_ERR
+					end
+				end
+			else
+				local v_tid = nd.child1
+				if (v_tid < st.*.term_to_node_c) and (t2n[v_tid] ~= abi.ID_NONE) then
+					if not _push_edge(&gbuf, u, t2n[v_tid], EDGE_LIT, clit ^ 1) then
+						st.*.oom = 1
+						return abi.ARR_ERR
+					end
+				end
+			end
+		elseif nd.kind == abi.ARR_NODE_STORE then
+			local v_tid = nd.child0
+			if (v_tid < st.*.term_to_node_c) and (t2n[v_tid] ~= abi.ID_NONE) then
+				if not _push_edge(&gbuf, u, t2n[v_tid], EDGE_STORE, nd.child1) then
+					st.*.oom = 1
+					return abi.ARR_ERR
+				end
+			end
+		end
+		u = u + 1
+	end
+	local eqi: u32 = 0
+	while eqi < st.*.eqs_len do
+		local eq_rec = eqs_ro[eqi]
+		if (_eval_lit(sctx, eq_rec.sat_lit) ~= 0) and (eq_rec.lhs < st.*.term_to_node_c) and (eq_rec.rhs < st.*.term_to_node_c) then
+			local nu = t2n[eq_rec.lhs]
+			local nv = t2n[eq_rec.rhs]
+			if (nu ~= abi.ID_NONE) and (nv ~= abi.ID_NONE) then
+				if not _push_edge(&gbuf, nu, nv, EDGE_LIT, eq_rec.sat_lit) then
+					st.*.oom = 1
+					return abi.ARR_ERR
+				end
+			end
+		end
+		eqi = eqi + 1
+	end
+
+	// BFS from every ARR_NODE_CONST node in G_M^(weak)
+	local w_edges = gbuf.edges_ptr as *const GraphEdge
+	local tl_ro = tmp_limbs_ptr as *const u64
+	u = 0
+	while u < n_nodes do
+		if nodes[u].kind == abi.ARR_NODE_CONST then
+			if vis[u] == 0 then
+				vis[u] = 1
+				par_node[u] = abi.ID_NONE
+				par_edge[u] = abi.ID_NONE
+				comp_rep[u] = u
+				local qh: u32 = 0
+				local qt: u32 = 1
+				bfs_q[0] = u
+				while qh < qt do
+					local cur = bfs_q[qh]
+					qh = qh + 1
+					if nodes[cur].kind == abi.ARR_NODE_BASE then
+						base_def_off[cur] = node_val_off[u]
+					end
+					local e = head[cur]
+					while e ~= abi.ID_NONE do
+						local nxt = w_edges[e].to
+						if vis[nxt] == 0 then
+							vis[nxt] = 1
+							par_node[nxt] = cur
+							par_edge[nxt] = e
+							comp_rep[nxt] = u
+							bfs_q[qt] = nxt
+							qt = qt + 1
+						end
+						e = w_edges[e].next
+					end
+				end
+			else
+				// Second ARR_NODE_CONST in same weak component! Check default equality!
+				local rep_u = comp_rep[u]
+				local ks, vs = ast.sort_array_parts(actx, nodes[u].arr_sort)
+				local iw = _sort_bit_width(actx, ks)
+				local vw = _sort_bit_width(actx, vs)
+				local nlv = (vw + 63) >> 6
+				if not _limbs_eq(&tl_ro[node_val_off[u]], &tl_ro[node_val_off[rep_u]], nlv) then
+					// Count store edges on shortest path u -> rep_u
+					local m_stores: u32 = 0
+					local cur = u
+					while par_node[cur] ~= abi.ID_NONE do
+						if w_edges[par_edge[cur]].kind == EDGE_STORE then
+							m_stores = m_stores + 1
+						end
+						cur = par_node[cur]
+					end
+					local pigeonhole = (iw >= 32) or (((1 as u64) << (iw as u64)) > (m_stores as u64))
+					local k_term: u32 = abi.ID_NONE
+					local emit_c = false
+					if pigeonhole then
+						emit_c = true
+					else
+						// Tiny index domain (iw < 32) with m_stores >= 2^iw: scan for an untouched index!
+						local dom_sz: u64 = (1 as u64) << (iw as u64)
+						local cand: u64 = 0
+						while cand < dom_sz do
+							local hit = false
+							cur = u
+							while par_node[cur] ~= abi.ID_NONE do
+								local pe = w_edges[par_edge[cur]]
+								if pe.kind == EDGE_STORE then
+									local sl: [1]u64
+									sl[0] = 0
+									if _eval_term_limbs(st, pe.data, ks, &sl[0], 1) and (sl[0] == cand) then
+										hit = true
+										break
+									end
+								end
+								cur = par_node[cur]
+							end
+							if not hit then
+								k_term = _mk_const_idx_term(st, ks, iw, cand)
+								if k_term == abi.ID_NONE then
+									return abi.ARR_ERR
+								end
+								emit_c = true
+								break
+							end
+							cand = cand + 1
+						end
+					end
+					if emit_c then
+						local cl_len: u32 = 0
+						cur = u
+						while par_node[cur] ~= abi.ID_NONE do
+							local pe = w_edges[par_edge[cur]]
+							if pe.kind == EDGE_LIT then
+								if pe.data ~= LIT_TRUE then
+									if not _push_clause_lit(al, &cl_ptr, &cl_len, &cl_cap, pe.data ^ 1) then
+										st.*.oom = 1
+										return abi.ARR_ERR
+									end
+								end
+							elseif not pigeonhole then
+								local eq_sk = _get_val_eq_lit(st, pe.data, k_term, ks)
+								if eq_sk == abi.LIT_NONE then
+									return abi.ARR_ERR
+								end
+								if eq_sk ~= LIT_FALSE then
+									if not _push_clause_lit(al, &cl_ptr, &cl_len, &cl_cap, eq_sk) then
+										st.*.oom = 1
+										return abi.ARR_ERR
+									end
+								end
+							end
+							cur = par_node[cur]
+						end
+						local eq_v = _get_val_eq_lit(st, nodes[u].child0, nodes[rep_u].child0, vs)
+						if eq_v == abi.LIT_NONE then
+							return abi.ARR_ERR
+						end
+						if eq_v ~= LIT_TRUE then
+							if eq_v ~= LIT_FALSE then
+								if not _push_clause_lit(al, &cl_ptr, &cl_len, &cl_cap, eq_v) then
+									st.*.oom = 1
+									return abi.ARR_ERR
+								end
+							end
+							if not _add_clause(st, cl_ptr as *const u32, cl_len) then
+								return abi.ARR_ERR
+							end
+							lemmas_this_round = lemmas_this_round + 1
+						end
+					end
+				end
+			end
+		end
+		u = u + 1
+	end
+
+	if (lemmas_this_round > 0) or (st.*.selects_len > n_sels) then
+		return abi.ARR_REFINED
+	end
+
+	// ------------------------------------------------------------------------
+	// Condition D: Zero Conflicts! Materialize Explicit Finite ArrModelView
+	// ------------------------------------------------------------------------
+	local pexcs = pexc_ptr as *const PendingExc
+	u = 0
+	while u < n_nodes do
+		if nodes[u].kind == abi.ARR_NODE_BASE then
+			local arr_s = nodes[u].arr_sort
+			local ks, vs = ast.sort_array_parts(actx, arr_s)
+			local iw = _sort_bit_width(actx, ks)
+			local vw = _sort_bit_width(actx, vs)
+			local nlk = (iw + 63) >> 6
+			local nlv = (vw + 63) >> 6
+
+			// Store default limbs into st.*.model_limbs
+			local mp_l, mc_l = _grow_bytes(al, st.*.model_limbs as *u8, st.*.model_lmb_cap, st.*.model_lmb_len + nlv, 8)
+			if (mp_l as u64) == 0 then
+				st.*.oom = 1
+				return abi.ARR_ERR
+			end
+			st.*.model_limbs = mp_l as u64
+			st.*.model_lmb_cap = mc_l
+			local def_off = st.*.model_lmb_len
+			local ml = mp_l as *u64
+			local dsrc = base_def_off[u]
+			local li: u32 = 0
+			while li < nlv do
+				if dsrc ~= abi.ID_NONE then
+					ml[def_off + li] = tl_ro[dsrc + li]
+				else
+					ml[def_off + li] = 0
+				end
+				li = li + 1
+			end
+			st.*.model_lmb_len = def_off + nlv
+
+			// Collect exceptions belonging to base node u (skipping entries equal to default)
+			local exc_start = st.*.model_exc_len
+			local pi: u32 = 0
+			while pi < pexc_len do
+				if pexcs[pi].base_node == u then
+					ml = st.*.model_limbs as *u64
+					if not _limbs_eq(&tl_ro[pexcs[pi].val_off], &ml[def_off], nlv) then
+						local lp2, lc2 = _grow_bytes(al, st.*.model_limbs as *u8, st.*.model_lmb_cap, st.*.model_lmb_len + nlk + nlv, 8)
+						if (lp2 as u64) == 0 then
+							st.*.oom = 1
+							return abi.ARR_ERR
+						end
+						st.*.model_limbs = lp2 as u64
+						st.*.model_lmb_cap = lc2
+						local ml2 = lp2 as *u64
+						local e_ioff = st.*.model_lmb_len
+						local e_voff = e_ioff + nlk
+						li = 0
+						while li < nlk do
+							ml2[e_ioff + li] = tl_ro[pexcs[pi].idx_off + li]
+							li = li + 1
+						end
+						li = 0
+						while li < nlv do
+							ml2[e_voff + li] = tl_ro[pexcs[pi].val_off + li]
+							li = li + 1
+						end
+						st.*.model_lmb_len = e_voff + nlv
+
+						local ep, ec = _grow_bytes(al, st.*.model_excs as *u8, st.*.model_exc_cap, st.*.model_exc_len + 1, sizeof(abi.ArrModelExc))
+						if (ep as u64) == 0 then
+							st.*.oom = 1
+							return abi.ARR_ERR
+						end
+						st.*.model_excs = ep as u64
+						st.*.model_exc_cap = ec
+						local excs = ep as *abi.ArrModelExc
+						local exi = st.*.model_exc_len
+						excs[exi].idx_off = e_ioff
+						excs[exi].val_off = e_voff
+						excs[exi].idx_w = iw
+						excs[exi].val_w = vw
+						st.*.model_exc_len = exi + 1
+					end
+				end
+				pi = pi + 1
+			end
+			local exc_len = st.*.model_exc_len - exc_start
+
+			local mep, mec = _grow_bytes(al, st.*.model_entries as *u8, st.*.model_ent_cap, st.*.model_ent_len + 1, sizeof(abi.ArrModelEntry))
+			if (mep as u64) == 0 then
+				st.*.oom = 1
+				return abi.ARR_ERR
+			end
+			st.*.model_entries = mep as u64
+			st.*.model_ent_cap = mec
+			local ents = mep as *abi.ArrModelEntry
+			local mei = st.*.model_ent_len
+			ents[mei].term_id = nodes[u].term_id
+			ents[mei].arr_sort = arr_s
+			ents[mei].idx_w = iw
+			ents[mei].val_w = vw
+			ents[mei].def_off = def_off
+			ents[mei].exc_off = exc_start
+			ents[mei].exc_len = exc_len
+			ents[mei]._pad = 0
+			st.*.model_ent_len = mei + 1
+		end
+		u = u + 1
+	end
+
+	st.*.model_valid = 1
+	return abi.ARR_SAT
+end
+
+export function fill_model_view(st: *const abi.ArrState, out: *abi.ArrModelView)
+	out.*.entries = st.*.model_entries
+	out.*.excs = st.*.model_excs
+	out.*.limbs = st.*.model_limbs
+	out.*.entries_len = st.*.model_ent_len
+	out.*.excs_len = st.*.model_exc_len
+	out.*.limbs_len = st.*.model_lmb_len
+	out.*.valid = st.*.model_valid
+end
+
+end

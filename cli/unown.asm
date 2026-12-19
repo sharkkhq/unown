@@ -21,6 +21,7 @@ import "build/asm/unown/sat/dimacs.asm" as dimacs
 import "build/asm/unown/theory/euf.asm" as euf
 import "build/asm/unown/theory/bus.asm" as tbus
 import "build/asm/unown/theory/bv_blast.asm" as bvb
+import "build/asm/unown/theory/array.asm" as tarr
 import "build/asm/unown/smt2/session.asm" as smtsess
 import "build/asm/unown/smt2/parser.asm" as smtparse
 import "build/asm/cli/main.asm" as climain
@@ -55,6 +56,8 @@ emit dimacs.text
 emit euf.text
 emit tbus.text
 emit bvb.text
+emit tarr.text
+emit tarr.rodata
 emit smtsess.text
 emit smtsess.rodata
 emit smtparse.text

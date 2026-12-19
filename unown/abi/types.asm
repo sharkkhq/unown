@@ -350,6 +350,7 @@ ID_NONE        = 0xffffffff
 TERM_PURE_BOOL = 1
 TERM_PURE_UF   = 2
 TERM_PURE_BV   = 4
+TERM_PURE_ABV  = 8
 
 // Interned symbol span in AstContext.str_bytes (16 bytes)
 struct SymSpan, layout=c
@@ -482,11 +483,11 @@ struct ScopeFrame, layout=c
 	encoded_trail_len:   u32
 	non_uf_cnt:          u32
 	non_bv_cnt:          u32
-	_pad_sf:             u32
+	non_abv_cnt:         u32
 end
 assert ScopeFrame.SIZE == 40
 
-// Freestanding incremental SMT-LIB 2.6 session (264 bytes)
+// Freestanding incremental SMT-LIB 2.6 session (272 bytes)
 struct SmtSession, layout=c
 	alloc:               u64
 	ast:                 u64
@@ -530,13 +531,14 @@ struct SmtSession, layout=c
 	last_assumps_len:    u32
 	last_assumps_cap:    u32
 	check_drat:          u32
-	_pad_end:            u32
+	non_abv_cnt:         u32
 	drat_log:            u64
 	drat_proof:          u64
 	bus:                 u64
 	bv:                  u64
+	arr:                 u64
 end
-assert SmtSession.SIZE == 264
+assert SmtSession.SIZE == 272
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
@@ -808,3 +810,163 @@ struct BvModelView, layout=c
 	num_sat_vars:  u32
 end
 assert BvModelView.SIZE == 48
+
+// ============================================================================
+// M5: Extensional Arrays (QF_ABV) Opcodes, CEGAR Solver State & Model View
+// ============================================================================
+
+ARR_OP_MIN    = 200
+ARR_OP_SELECT = 200 // advise:ignore enum-opportunity
+ARR_OP_STORE  = 201
+ARR_OP_CONST  = 202
+ARR_OP_MAX    = 202
+
+ARR_SAT     = 0 // advise:ignore enum-opportunity
+ARR_REFINED = 1
+ARR_ERR     = 2
+
+ARR_NODE_BASE  = 0 // advise:ignore enum-opportunity
+ARR_NODE_STORE = 1
+ARR_NODE_ITE   = 2
+ARR_NODE_CONST = 3
+
+// Registered array equality atom: (= lhs rhs) <-> sat_lit (32 bytes)
+struct ArrEqAtom, layout=c
+	term_id: u32
+	lhs:     u32
+	rhs:     u32
+	sat_lit: u32
+	witness: u32
+	sel_lhs: u32
+	sel_rhs: u32
+	_pad:    u32
+end
+assert ArrEqAtom.SIZE == 32
+
+// Registered array select atom: select(arr, idx) (24 bytes)
+struct ArrSelectAtom, layout=c
+	term_id:  u32
+	arr_tid:  u32
+	idx_tid:  u32
+	val_is_b: u32
+	idx_is_b: u32
+	_pad:     u32
+end
+assert ArrSelectAtom.SIZE == 24
+
+// Registered array-sorted term node for active graph G_M (24 bytes)
+struct ArrNodeRec, layout=c
+	term_id:  u32
+	kind:     u32
+	child0:   u32
+	child1:   u32
+	child2:   u32
+	arr_sort: u32
+end
+assert ArrNodeRec.SIZE == 24
+
+// Memoized (t1, t2) -> sat_lit equality cache entry (16 bytes)
+struct ArrEqCacheEnt, layout=c
+	t1:   u32
+	t2:   u32
+	lit:  u32
+	_pad: u32
+end
+assert ArrEqCacheEnt.SIZE == 16
+
+// Incremental push/pop scope watermark for ArrState (24 bytes)
+struct ArrScope, layout=c
+	nodes_len:         u32
+	selects_len:       u32
+	eqs_len:           u32
+	eq_cache_len:      u32
+	witness_trail_len: u32
+	_pad:              u32
+end
+assert ArrScope.SIZE == 24
+
+// Explicit finite model for one base EXPR_CONST array term (32 bytes)
+struct ArrModelEntry, layout=c
+	term_id:  u32
+	arr_sort: u32
+	idx_w:    u32
+	val_w:    u32
+	def_off:  u32
+	exc_off:  u32
+	exc_len:  u32
+	_pad:     u32
+end
+assert ArrModelEntry.SIZE == 32
+
+// Single concrete (index -> value) override in an ArrModelEntry (16 bytes)
+struct ArrModelExc, layout=c
+	idx_off: u32
+	val_off: u32
+	idx_w:   u32
+	val_w:   u32
+end
+assert ArrModelExc.SIZE == 16
+
+// Read-only candidate QF_ABV array model view for independent AST model_check (40 bytes)
+struct ArrModelView, layout=c
+	entries:     u64
+	excs:        u64
+	limbs:       u64
+	entries_len: u32
+	excs_len:    u32
+	limbs_len:   u32
+	valid:       u32
+end
+assert ArrModelView.SIZE == 40
+
+// Freestanding QF_ABV extensional array CEGAR solver state (272 bytes)
+struct ArrState, layout=c
+	alloc:             u64
+	ast:               u64
+	sat:               u64
+	bv:                u64
+	drat_log:          u64
+	term_to_lit:       u64
+	term_to_lit_c:     u32
+	oom:               u32
+	nodes:             u64
+	nodes_len:         u32
+	nodes_cap:         u32
+	term_to_node:      u64
+	term_to_node_c:    u32
+	selects_len:       u32
+	selects:           u64
+	selects_cap:       u32
+	sel_seen_c:        u32
+	sel_seen:          u64
+	eqs:               u64
+	eqs_len:           u32
+	eqs_cap:           u32
+	eq_seen:           u64
+	eq_seen_c:         u32
+	eq_cache_len:      u32
+	eq_cache:          u64
+	eq_cache_cap:      u32
+	eq_ht_cap:         u32
+	eq_ht:             u64
+	witness_trail:     u64
+	witness_trail_len: u32
+	witness_trail_cap: u32
+	scopes:            u64
+	scopes_len:        u32
+	scopes_cap:        u32
+	witness_seq:       u32
+	model_valid:       u32
+	lemmas_added:      u64
+	checks_run:        u64
+	model_entries:     u64
+	model_ent_len:     u32
+	model_ent_cap:     u32
+	model_excs:        u64
+	model_exc_len:     u32
+	model_exc_cap:     u32
+	model_limbs:       u64
+	model_lmb_len:     u32
+	model_lmb_cap:     u32
+end
+assert ArrState.SIZE == 272

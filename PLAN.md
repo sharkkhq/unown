@@ -116,7 +116,7 @@ L3 (Standalone CLI & portfolio)
   - Clean bit-blasting into M1 CDCL core + exact model reconstruction & `model_check` verification (including SMT-LIB total division-by-zero semantics: `bvudiv(x, 0) = ~0`, `bvurem(x, 0) = x`).
 - **VAPOR Gate:** 20,000+ randomized 1/8/16/32/64/128-bit `QF_BV` formulas + SMT-COMP `QF_BV` subset + Sapphire's non-memory `test_prove_*` `.smt2` corpus vs Z3 (`0` disagreements).
 
-### M5 — Arrays (`QF_ABV`, `QF_AX`) + Sapphire In-Process Integration
+### M5 — Arrays (`QF_ABV`, `QF_AX`) + Sapphire In-Process Integration *(Complete)*
 - **Modules:** `unown/theory/array.hydro`.
 - **Features:**
   - Lazy read-over-write (`select (store A i v) j`), congruence (`i == j => select A i == select A j`), weak/strong extensionality (`A != B => select A k != select B k`), constant arrays `((as const (Array K V)) v)`.

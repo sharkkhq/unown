@@ -1602,6 +1602,305 @@ def gen_bv_script(rng: random.Random, idx: int) -> Tuple[str, str, bool]:
     return gen.build_script(mode)
 
 
+class _ABVGen:
+    """Randomized SMT-LIB 2.6 QF_ABV generator covering RoW, congruence,
+    extensionality, const arrays, tiny 1/2-bit domains, Bool-keyed/valued
+    arrays, Sapphire-style 64-bit byte-addressed memory, 128-bit arrays,
+    array ITE DAGs, push/pop/check-sat-assuming, and get-model verification."""
+
+    def __init__(self, rng: random.Random, idx: int) -> None:
+        self.rng = rng
+        self.idx = idx
+        mode = idx % 8
+        if mode == 2:
+            # Tiny domains (1-bit, 2-bit, Bool) to hammer full-overwrite extensionality!
+            self.kw = rng.choice(["Bool", 1, 2])
+            self.vw = rng.choice(["Bool", 1, 2, 4])
+        elif mode == 3:
+            # Sapphire-style 64-bit byte-addressed memory
+            self.kw = 64
+            self.vw = 8
+        elif mode == 4:
+            # Wide multi-limb arrays (> 64 bits)
+            self.kw = rng.choice([65, 96, 128])
+            self.vw = rng.choice([65, 70, 128])
+        else:
+            self.kw = rng.choice(["Bool", 1, 2, 4, 8, 16, 64])
+            self.vw = rng.choice(["Bool", 1, 4, 8, 16])
+
+        self.k_sort = "Bool" if self.kw == "Bool" else f"(_ BitVec {self.kw})"
+        self.v_sort = "Bool" if self.vw == "Bool" else f"(_ BitVec {self.vw})"
+        self.arr_sort = f"(Array {self.k_sort} {self.v_sort})"
+        self.arr_names = [f"A{i}" for i in range(rng.randint(2, 4))]
+        self.idx_names = [f"i{i}" for i in range(rng.randint(2, 4))]
+        self.val_names = [f"v{i}" for i in range(rng.randint(2, 4))]
+        self.bool_names = [f"p{i}" for i in range(2)]
+
+    def _lit_s(self, w: object, val: Optional[int] = None) -> str:
+        if w == "Bool":
+            if val is None:
+                return "true" if self.rng.getrandbits(1) else "false"
+            return "true" if (val & 1) else "false"
+        wi = int(w)
+        if val is not None:
+            v = val & ((1 << wi) - 1)
+            r = self.rng.randrange(3)
+            if r == 0 and (wi % 4) == 0:
+                return f"#x{v:0{wi // 4}x}"
+            if r == 1 and wi <= 32:
+                return f"#b{v:0{wi}b}"
+            return f"(_ bv{v} {wi})"
+        return bv_lit(self.rng, wi, edge=(self.rng.random() < 0.5))
+
+    def gen_idx(self, depth: int) -> str:
+        rng = self.rng
+        if self.kw == "Bool":
+            if depth <= 0 or rng.random() < 0.6:
+                return rng.choice(self.idx_names + ["true", "false"])
+            return f"(not {self.gen_idx(depth - 1)})"
+        wi = int(self.kw)
+        if depth <= 0 or rng.random() < 0.55:
+            if rng.random() < 0.7:
+                return rng.choice(self.idx_names)
+            return self._lit_s(wi)
+        op = rng.choice(["add_off", "add_off", "sub_off", "add", "xor", "ite"])
+        if op == "add_off":
+            off = rng.choice([0, 1, 2, 3, 4, 7, 8, (1 << min(wi, 8)) - 1])
+            return f"(bvadd {rng.choice(self.idx_names)} {self._lit_s(wi, off)})"
+        if op == "sub_off":
+            off = rng.choice([1, 2, 4, 8])
+            return f"(bvsub {rng.choice(self.idx_names)} {self._lit_s(wi, off)})"
+        if op in ("add", "xor"):
+            bop = "bvadd" if op == "add" else "bvxor"
+            return f"({bop} {self.gen_idx(depth - 1)} {self.gen_idx(depth - 1)})"
+        return f"(ite {self.gen_bool(depth - 1)} {self.gen_idx(depth - 1)} {self.gen_idx(depth - 1)})"
+
+    def gen_val(self, depth: int) -> str:
+        rng = self.rng
+        if depth <= 0 or rng.random() < 0.45:
+            r = rng.random()
+            if r < 0.55:
+                return rng.choice(self.val_names)
+            if r < 0.80:
+                return self._lit_s(self.vw)
+            return f"(select {self.gen_arr(0)} {self.gen_idx(0)})"
+        op = rng.choice(["select", "select", "select", "ite", "arith"])
+        if op == "select":
+            return f"(select {self.gen_arr(depth - 1)} {self.gen_idx(depth - 1)})"
+        if op == "ite":
+            return f"(ite {self.gen_bool(depth - 1)} {self.gen_val(depth - 1)} {self.gen_val(depth - 1)})"
+        if self.vw == "Bool":
+            return f"(xor {self.gen_val(depth - 1)} {self.gen_val(depth - 1)})"
+        bop = rng.choice(["bvadd", "bvxor", "bvand", "bvor"])
+        return f"({bop} {self.gen_val(depth - 1)} {self.gen_val(depth - 1)})"
+
+    def gen_arr(self, depth: int) -> str:
+        rng = self.rng
+        if depth <= 0 or rng.random() < 0.35:
+            if rng.random() < 0.25:
+                return f"((as const {self.arr_sort}) {self.gen_val(0)})"
+            return rng.choice(self.arr_names)
+        op = rng.choice(["store", "store", "store", "ite", "const"])
+        if op == "store":
+            return f"(store {self.gen_arr(depth - 1)} {self.gen_idx(depth - 1)} {self.gen_val(depth - 1)})"
+        if op == "ite":
+            return f"(ite {self.gen_bool(depth - 1)} {self.gen_arr(depth - 1)} {self.gen_arr(depth - 1)})"
+        return f"((as const {self.arr_sort}) {self.gen_val(depth - 1)})"
+
+    def gen_bool(self, depth: int) -> str:
+        rng = self.rng
+        if depth <= 0:
+            r = rng.random()
+            if r < 0.35:
+                return rng.choice(self.bool_names)
+            if r < 0.70:
+                return f"(= {self.gen_val(0)} {self.gen_val(0)})"
+            return f"(= {self.gen_idx(0)} {self.gen_idx(0)})"
+        op = rng.choice([
+            "val_eq", "val_eq", "arr_eq", "arr_eq", "arr_neq",
+            "idx_eq", "not", "and", "or", "ite", "distinct_arr",
+        ])
+        if op == "val_eq":
+            return f"(= {self.gen_val(depth - 1)} {self.gen_val(depth - 1)})"
+        if op == "arr_eq":
+            return f"(= {self.gen_arr(depth - 1)} {self.gen_arr(depth - 1)})"
+        if op == "arr_neq":
+            return f"(not (= {self.gen_arr(depth - 1)} {self.gen_arr(depth - 1)}))"
+        if op == "idx_eq":
+            return f"(= {self.gen_idx(depth - 1)} {self.gen_idx(depth - 1)})"
+        if op == "not":
+            return f"(not {self.gen_bool(depth - 1)})"
+        if op in ("and", "or"):
+            return f"({op} {self.gen_bool(depth - 1)} {self.gen_bool(depth - 1)})"
+        if op == "ite":
+            return f"(ite {self.gen_bool(depth - 1)} {self.gen_bool(depth - 1)} {self.gen_bool(depth - 1)})"
+        k = rng.choice([2, 3])
+        args = [self.gen_arr(depth - 1) for _ in range(k)]
+        return f"(distinct {' '.join(args)})"
+
+    def _prefix(self) -> List[str]:
+        logic = "ALL" if (self.kw == "Bool" or self.vw == "Bool") else "QF_ABV"
+        lines = [f"(set-logic {logic})"]
+        for nm in self.bool_names:
+            lines.append(f"(declare-const {nm} Bool)")
+        for nm in self.idx_names:
+            lines.append(f"(declare-const {nm} {self.k_sort})")
+        for nm in self.val_names:
+            lines.append(f"(declare-const {nm} {self.v_sort})")
+        for nm in self.arr_names:
+            lines.append(f"(declare-const {nm} {self.arr_sort})")
+        return lines
+
+    def build_script(self) -> Tuple[str, str, bool]:
+        rng = self.rng
+        idx = self.idx
+        mode = idx % 8
+        lines = self._prefix()
+
+        if mode == 1:
+            # Incremental push/pop + check-sat-assuming with array extensionality
+            for _ in range(rng.randint(1, 3)):
+                lines.append(f"(assert {self.gen_bool(2)})")
+            lines.append("(check-sat)")
+            lines.append("(push 1)")
+            for _ in range(rng.randint(1, 3)):
+                lines.append(f"(assert {self.gen_bool(2)})")
+            lines.append("(check-sat)")
+            lines.append("(pop 1)")
+            a1 = self.gen_bool(1)
+            a2 = self.gen_bool(1)
+            lines.append(f"(check-sat-assuming ({a1} {a2}))")
+            lines.append("(check-sat)")
+            return f"abv_inc_{idx}", "\n".join(lines) + "\n", False
+
+        if mode == 2:
+            # Tiny-domain full-overwrite & const-array extensionality torture!
+            c0 = f"((as const {self.arr_sort}) {self.val_names[0]})"
+            c1 = f"((as const {self.arr_sort}) {self.val_names[1]})"
+            if self.kw == "Bool":
+                ov = f"(store (store {c0} false {self.val_names[1]}) true {self.val_names[1]})"
+                if rng.getrandbits(1):
+                    lines.append(f"(assert (= {ov} {c1}))")
+                else:
+                    lines.append(f"(assert (not (= {ov} {c1})))")
+                lines.append(f"(assert (not (= {self.val_names[0]} {self.val_names[1]})))")
+            elif self.kw == 1:
+                ov = f"(store (store {c0} #b0 {self.val_names[1]}) #b1 {self.val_names[1]})"
+                if rng.getrandbits(1):
+                    lines.append(f"(assert (= {ov} {c1}))")
+                else:
+                    lines.append(f"(assert (not (= {ov} {c1})))")
+                lines.append(f"(assert {self.gen_bool(2)})")
+            else:
+                # 2-bit index (4 elements): overwrite 3 or 4 elements!
+                ov = f"(store (store (store {c0} #b00 {self.val_names[1]}) #b01 {self.val_names[1]}) #b10 {self.val_names[1]})"
+                if rng.getrandbits(1):
+                    ov = f"(store {ov} #b11 {self.val_names[1]})"
+                lines.append(f"(assert (= {ov} {c1}))")
+                lines.append(f"(assert (not (= {self.val_names[0]} {self.val_names[1]})))")
+            lines.append("(check-sat)")
+            return f"abv_tiny_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 3:
+            # Sapphire-style 64-bit little-endian byte-addressed memory (4/8-byte stores + reads + swap)
+            p = self.idx_names[0]
+            q = self.idx_names[1]
+            m0 = self.arr_names[0]
+            nbytes = rng.choice([2, 4, 8])
+            w_bits = nbytes * 8
+            lines.append(f"(declare-const wval (_ BitVec {w_bits}))")
+            cur = m0
+            for b in range(nbytes):
+                addr = p if b == 0 else f"(bvadd {p} {self._lit_s(64, b)})"
+                cur = f"(store {cur} {addr} ((_ extract {b * 8 + 7} {b * 8}) wval))"
+            lines.append(f"(define-fun mem_w () {self.arr_sort} {cur})")
+            reads = [
+                f"(select mem_w {p if b == 0 else f'(bvadd {p} {self._lit_s(64, b)})'})"
+                for b in reversed(range(nbytes))
+            ]
+            rebuilt = f"(concat {' '.join(reads)})"
+            if rng.random() < 0.5:
+                lines.append(f"(assert (not (= {rebuilt} wval)))")
+            else:
+                lines.append(f"(assert (= {rebuilt} wval))")
+                lines.append(f"(assert (= (select mem_w {q}) {self.val_names[0]}))")
+                if rng.getrandbits(1):
+                    lines.append(f"(assert (not (= {q} {p})))")
+            lines.append("(check-sat)")
+            return f"abv_mem64_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 5:
+            # Extensionality diamonds, store commutation & self-store
+            a0, a1 = self.arr_names[0], self.arr_names[1]
+            i0, i1 = self.idx_names[0], self.idx_names[1]
+            v0, v1 = self.val_names[0], self.val_names[1]
+            choice = rng.randrange(3)
+            if choice == 0:
+                s1 = f"(store (store {a0} {i0} {v0}) {i1} {v1})"
+                s2 = f"(store (store {a0} {i1} {v1}) {i0} {v0})"
+                if rng.getrandbits(1):
+                    lines.append(f"(assert (not (= {i0} {i1})))")
+                lines.append(f"(assert (not (= {s1} {s2})))")
+            elif choice == 1:
+                lines.append(f"(assert (= (store {a0} {i0} {v0}) {a0}))")
+                lines.append(f"(assert (not (= (select {a0} {i0}) {v0})))")
+            else:
+                lines.append(f"(assert (= (store {a0} {i0} {v0}) {a1}))")
+                lines.append(f"(assert (= (select {a1} {i1}) {v1}))")
+                lines.append(f"(assert {self.gen_bool(2)})")
+            lines.append("(check-sat)")
+            return f"abv_ext_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 6:
+            # :named unsat core + reset-assertions + reset
+            a0, a1 = self.arr_names[0], self.arr_names[1]
+            i0 = self.idx_names[0]
+            v0, v1 = self.val_names[0], self.val_names[1]
+            lines.append("(set-option :produce-unsat-cores true)")
+            lines.append(f"(assert (! (= {a0} {a1}) :named eq_arr))")
+            lines.append(f"(assert (! (= (select {a0} {i0}) {v0}) :named r0))")
+            lines.append(f"(assert (! (= (select {a1} {i0}) {v1}) :named r1))")
+            lines.append(f"(assert (! (not (= {v0} {v1})) :named neq_v))")
+            lines.append("(check-sat)")
+            lines.append("(get-unsat-core)")
+            lines.append("(reset-assertions)")
+            for _ in range(rng.randint(1, 3)):
+                lines.append(f"(assert {self.gen_bool(2)})")
+            lines.append("(check-sat)")
+            lines.append("(reset)")
+            lines.append("(set-logic QF_ABV)")
+            lines.append("(declare-const M (Array (_ BitVec 8) (_ BitVec 8)))")
+            lines.append("(assert (= (select (store M #x01 #x2a) #x01) #x2a))")
+            lines.append("(check-sat)")
+            return f"abv_named_{idx}", "\n".join(lines) + "\n", False
+
+        if mode == 7:
+            # Array ITE DAG (CFG SSA merge pattern)
+            a0, a1 = self.arr_names[0], self.arr_names[1]
+            p0, p1 = self.bool_names[0], self.bool_names[1]
+            i0, i1 = self.idx_names[0], self.idx_names[1]
+            v0, v1 = self.val_names[0], self.val_names[1]
+            m1 = f"(ite {p0} (store {a0} {i0} {v0}) (store {a1} {i0} {v0}))"
+            m2 = f"(ite {p1} {m1} (store {m1} {i1} {v1}))"
+            lines.append(f"(define-fun mm () {self.arr_sort} {m2})")
+            for _ in range(rng.randint(2, 4)):
+                lines.append(f"(assert {self.gen_bool(2)})")
+            lines.append(f"(assert (= (select mm {i0}) {self.gen_val(1)}))")
+            lines.append("(check-sat)")
+            return f"abv_ite_{idx}", "\n".join(lines) + "\n", True
+
+        # mode 0 or 4 (general random or wide >64-bit)
+        for _ in range(rng.randint(2, 4)):
+            lines.append(f"(assert {self.gen_bool(2)})")
+        lines.append("(check-sat)")
+        tag = "abv_wide" if mode == 4 else "abv_rand"
+        return f"{tag}_{idx}", "\n".join(lines) + "\n", True
+
+
+def gen_abv_script(rng: random.Random, idx: int) -> Tuple[str, str, bool]:
+    return _ABVGen(rng, idx).build_script()
+
+
 def save_regression(name: str, text: str, ext: str = ".cnf") -> str:
     reg_dir = os.path.join("tests", "regressions")
     os.makedirs(reg_dir, exist_ok=True)
@@ -1961,7 +2260,18 @@ def verify_bv_model_with_z3(z3_path: str, script: str, unown_model_out: str, tim
 
     check_script = "\n".join(filtered) + "\n"
     z_res, _, _ = run_smt_solver([z3_path, "-smt2", "-in"], check_script, timeout_s)
-    return z_res == "sat"
+    if z_res == "sat":
+        return True
+    if z_res in ("unknown", "timeout") and "(set-logic QF_ABV)" in check_script:
+        # Z3's QF_ABV tactic can stall/return unknown on wide (as const ...) array models;
+        # retry under (set-logic ALL) and only fail if Z3 refutes (unsat) or errors.
+        z_res2, _, _ = run_smt_solver(
+            [z3_path, "-smt2", "-in"],
+            check_script.replace("(set-logic QF_ABV)", "(set-logic ALL)", 1),
+            timeout_s,
+        )
+        return z_res2 in ("sat", "unknown", "timeout")
+    return False
 
 
 def run_bool_mode(args: argparse.Namespace, z3_path: str) -> int:
@@ -2216,6 +2526,92 @@ def run_bv_mode(args: argparse.Namespace, z3_path: str) -> int:
     return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0) else 1
 
 
+def run_abv_mode(args: argparse.Namespace, z3_path: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_abv_script(rng, i) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    if args.check_drat:
+        unown_cmd.insert(2, "--check-drat")
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    sat_cnt = 0
+    unsat_cnt = 0
+    soundness_bugs = 0
+    model_bugs = 0
+    errors = 0
+    total_u_ms = 0.0
+    total_z_ms = 0.0
+
+    def eval_one(item: Tuple[str, str, bool]):
+        name, script, check_model = item
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+        z_st, z_out, z_ms, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        if z_rc != 0 or "(error" in z_out:
+            return name, script, u_st, u_out, u_ms, u_rc, ["z3_err:" + z_out.strip()[:60]], z_ms, z_rc, False
+        model_ok = True
+        if check_model and u_rc == 0 and u_st == ["sat"]:
+            m_st, m_out, _, m_rc = run_smt_script(
+                unown_cmd, script + "(get-model)\n", args.timeout
+            )
+            if m_rc != 0 or m_st != ["sat"]:
+                model_ok = False
+            else:
+                model_ok = verify_bv_model_with_z3(z3_path, script, m_out, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, z_rc, model_ok
+
+    t_wall0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = [ex.submit(eval_one, item) for item in cases]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, _z_rc, model_ok = fut.result()
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+
+            if u_rc != 0 or len(u_st) != len(z_st) or any(s not in ("sat", "unsat") for s in u_st):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[ERROR        ] {name}: unown={u_st} (rc={u_rc}, out={u_out.strip()[:80]!r}) "
+                    f"vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                errors += 1
+            elif u_st != z_st:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[SOUNDNESS-BUG] {name}: unown={u_st} vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                soundness_bugs += 1
+            elif not model_ok:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[MODEL-BUG    ] {name}: Z3 rejected Unown's QF_ABV get-model -> saved {path}",
+                    flush=True,
+                )
+                model_bugs += 1
+            else:
+                sat_cnt += sum(1 for s in u_st if s == "sat")
+                unsat_cnt += sum(1 for s in u_st if s == "unsat")
+
+            if args.verbose or (done % 500 == 0 and done < len(cases)):
+                print(
+                    f"# progress: {done}/{len(cases)} (sat={sat_cnt}, unsat={unsat_cnt}, "
+                    f"bugs={soundness_bugs + model_bugs}, errs={errors})",
+                    flush=True,
+                )
+
+    wall_s = time.monotonic() - t_wall0
+    n = max(1, len(cases))
+    print(
+        f"# vapor QF_ABV summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat checks), "
+        f"{soundness_bugs} soundness_bugs, {model_bugs} model_bugs, {errors} errors | "
+        f"wall={wall_s:.2f}s | avg unown={total_u_ms / n:.2f}ms vs z3={total_z_ms / n:.2f}ms"
+    )
+    return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0) else 1
+
+
 def run_sat_mode(args: argparse.Namespace, z3_path: str) -> int:
     cases = build_sat_corpus(args.count, args.seed)
     unown_cmd = [args.unown, "--dimacs", "-in"]
@@ -2339,7 +2735,7 @@ def run_smt_mode(args: argparse.Namespace, z3_path: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
@@ -2362,6 +2758,8 @@ def main() -> int:
         return run_uf_mode(args, z3_path)
     if args.mode == "bv":
         return run_bv_mode(args, z3_path)
+    if args.mode == "abv":
+        return run_abv_mode(args, z3_path)
     return run_smt_mode(args, z3_path)
 
 

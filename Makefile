@@ -41,13 +41,14 @@ HYDRO_SRCS := \
 	unown/theory/euf.hydro \
 	unown/theory/bus.hydro \
 	unown/theory/bv_blast.hydro \
+	unown/theory/array.hydro \
 	unown/smt2/session.hydro \
 	unown/smt2/parser.hydro \
 	cli/main.hydro
 
 HYDRO_ASM := $(patsubst %.hydro,$(BUILD_DIR)/asm/%.asm,$(HYDRO_SRCS))
 
-.PHONY: all build check test vapor vapor-sat vapor-bool vapor-uf vapor-bv clean
+.PHONY: all build check test vapor vapor-sat vapor-bool vapor-uf vapor-bv vapor-abv clean
 
 all: build
 
@@ -78,6 +79,16 @@ $(BUILD_DIR)/asm/unown/theory/bv_blast.asm: unown/theory/bv_blast.hydro \
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
+$(BUILD_DIR)/asm/unown/theory/array.asm: unown/theory/array.hydro \
+		$(BUILD_DIR)/asm/unown/core/hash.asm \
+		$(BUILD_DIR)/asm/unown/core/ast.asm \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/proof/drat.asm \
+		$(BUILD_DIR)/asm/unown/theory/bv_blast.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
 $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/core/ast.asm \
@@ -86,6 +97,7 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/proof/model_check.asm \
 		$(BUILD_DIR)/asm/unown/theory/bus.asm \
 		$(BUILD_DIR)/asm/unown/theory/bv_blast.asm \
+		$(BUILD_DIR)/asm/unown/theory/array.asm \
 		$(HYDRO)
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
@@ -139,6 +151,7 @@ test: build check
 	bash tests/test_m2.sh
 	bash tests/test_m3.sh
 	bash tests/test_m4.sh
+	bash tests/test_m5.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown
@@ -146,6 +159,7 @@ vapor: build
 	python3 tools/vapor_diff.py --mode bool --unown $(BUILD_DIR)/unown --count 500
 	python3 tools/vapor_diff.py --mode uf --unown $(BUILD_DIR)/unown --count 500
 	python3 tools/vapor_diff.py --mode bv --unown $(BUILD_DIR)/unown --count 500
+	python3 tools/vapor_diff.py --mode abv --unown $(BUILD_DIR)/unown --count 500
 
 vapor-sat: build
 	python3 tools/vapor_diff.py --mode sat --unown $(BUILD_DIR)/unown --count 10000
@@ -158,6 +172,9 @@ vapor-uf: build
 
 vapor-bv: build
 	python3 tools/vapor_diff.py --mode bv --unown $(BUILD_DIR)/unown --count 20000
+
+vapor-abv: build
+	python3 tools/vapor_diff.py --mode abv --unown $(BUILD_DIR)/unown --count 10000
 
 clean:
 	rm -rf $(BUILD_DIR)

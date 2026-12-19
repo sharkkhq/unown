@@ -1194,11 +1194,26 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							res = ast.mk_apply(actx, f0, f3, args_ptr, n)
 						end
 					elseif op == OP_AS then
-						if n < 1 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
+						local ks_as, vs_as = _sort_array_parts(actx, f1)
+						local sp_as, sl_as = ast.sym_bytes(actx, f0)
+						local is_const_arr = (ks_as ~= abi.ID_NONE) and (sl_as == 5) and (sp_as[0] == 99) and (sp_as[1] == 111) and (sp_as[2] == 110) and (sp_as[3] == 115) and (sp_as[4] == 116)
+						if is_const_arr then
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							if ast.sort_of(actx, vals[start]) ~= vs_as then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							res = ast.mk_arr_apply(actx, abi.ARR_OP_CONST, f1, args_ptr, 1)
+						else
+							if n < 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							res = ast.mk_theory_apply(actx, f0, f1, args_ptr, n)
 						end
-						res = ast.mk_theory_apply(actx, f0, f1, args_ptr, n)
 					elseif op == OP_INDEXED then
 						if f1 == QIDX_EXTRACT then
 							if n ~= 1 then
@@ -1321,7 +1336,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, vs, args_ptr, n)
+							res = ast.mk_arr_apply(actx, abi.ARR_OP_SELECT, vs, args_ptr, n)
 						elseif f1 == THY_STORE then
 							if n ~= 3 then
 								_err(p, ERR_ARITY)
@@ -1333,7 +1348,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_SORT_MISMATCH)
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, arr_s, args_ptr, n)
+							res = ast.mk_arr_apply(actx, abi.ARR_OP_STORE, arr_s, args_ptr, n)
 						elseif f1 == THY_CONCAT then
 							if n < 1 then
 								_err(p, ERR_ARITY)

@@ -74,7 +74,7 @@ function _ensure_term_bits(bv: *abi.BvState, min_len: u32): bool
 end
 
 function _commit_bits(bv: *abi.BvState, tid: u32, src: *const u32, w: u32): bool
-	if (bv.*.oom ~= 0) or (w == 0) then
+	if (bv.*.oom ~= 0) or (w == 0) or (tid >= MAX_ITEMS) then
 		return false
 	end
 	if not _ensure_term_bits(bv, tid + 1) then
@@ -976,12 +976,233 @@ export function blast_ite(bv: *abi.BvState, tid: u32, cond: u32, t_tid: u32, e_t
 	return _commit_bits(bv, tid, out, w)
 end
 
+function _bv_lit_u64(actx: *const abi.AstContext, tid: u32, w: u32): (u64, bool)
+	if (w == 0) or (w > 64) or (tid >= actx.*.terms_len) then
+		return 0, false
+	end
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.kind ~= abi.EXPR_BV_LIT then
+		return 0, false
+	end
+	local sptr, slen = ast.sym_bytes(actx, nd.sym)
+	if slen < 3 then
+		return 0, false
+	end
+	local mask: u64 = 0xffffffffffffffff
+	if w < 64 then
+		mask = ((1 as u64) << (w as u64)) - 1
+	end
+	if (sptr[0] == 35) and (sptr[1] == 98) then
+		local v: u64 = 0
+		local pos: usize = 2
+		while pos < slen do
+			local ch = sptr[pos]
+			if ch == 49 then
+				v = (v << 1) | 1
+			elseif ch == 48 then
+				v = v << 1
+			else
+				return 0, false
+			end
+			pos = pos + 1
+		end
+		return v & mask, true
+	elseif (sptr[0] == 35) and (sptr[1] == 120) then
+		local v: u64 = 0
+		local pos: usize = 2
+		while pos < slen do
+			local hv = _hex_val(sptr[pos])
+			if hv == 0xffffffff then
+				return 0, false
+			end
+			v = (v << 4) | (hv as u64)
+			pos = pos + 1
+		end
+		return v & mask, true
+	elseif (sptr[0] == 98) and (sptr[1] == 118) then
+		local v: u64 = 0
+		local pos: usize = 2
+		while pos < slen do
+			local ch = sptr[pos]
+			if (ch < 48) or (ch > 57) then
+				return 0, false
+			end
+			v = (v * 10) + ((ch - 48) as u64)
+			pos = pos + 1
+		end
+		return v & mask, true
+	end
+	return 0, false
+end
+
+function _bv_extract_affine(actx: *const abi.AstContext, tid: u32, w: u32): (u32, u64)
+	local mask: u64 = 0xffffffffffffffff
+	if w < 64 then
+		mask = ((1 as u64) << (w as u64)) - 1
+	end
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local cur = tid
+	local off: u64 = 0
+	while cur < actx.*.terms_len do
+		local nd = terms[cur]
+		if nd.kind == abi.EXPR_BV_LIT then
+			local lv, lok = _bv_lit_u64(actx, cur, w)
+			if lok then
+				return abi.ID_NONE, (off + lv) & mask
+			end
+			return cur, off & mask
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.args_len == 2) then
+			if nd.aux == abi.BV_OP_ADD then
+				local a0 = targs[nd.args_off]
+				local a1 = targs[nd.args_off + 1]
+				local v1, ok1 = _bv_lit_u64(actx, a1, w)
+				if ok1 then
+					off = (off + v1) & mask
+					cur = a0
+					continue
+				end
+				local v0, ok0 = _bv_lit_u64(actx, a0, w)
+				if ok0 then
+					off = (off + v0) & mask
+					cur = a1
+					continue
+				end
+			elseif nd.aux == abi.BV_OP_SUB then
+				local a0 = targs[nd.args_off]
+				local a1 = targs[nd.args_off + 1]
+				local v1, ok1 = _bv_lit_u64(actx, a1, w)
+				if ok1 then
+					off = (off - v1) & mask
+					cur = a0
+					continue
+				end
+			end
+		end
+		break
+	end
+	return cur, off & mask
+end
+
+// Static exact affine comparison for w <= 64:
+// Returns 1 if a == b unconditionally (mod 2^w), 2 if a != b unconditionally, 0 if unknown.
+export function bv_affine_cmp(actx: *const abi.AstContext, a_tid: u32, b_tid: u32, w: u32): u32
+	if a_tid == b_tid then
+		return 1
+	end
+	if (w == 0) or (w > 64) then
+		return 0
+	end
+	local ba, oa = _bv_extract_affine(actx, a_tid, w)
+	local bb, ob = _bv_extract_affine(actx, b_tid, w)
+	if ba == bb then
+		if oa == ob then
+			return 1
+		end
+		return 2
+	end
+	return 0
+end
+
+// Alias `tid` directly to `src_tid`'s existing SAT bit literals (0 new vars, 0 clauses).
+export function blast_alias(bv: *abi.BvState, tid: u32, src_tid: u32, w: u32): bool
+	if (bv.*.oom ~= 0) or (w == 0) then
+		return false
+	end
+	if has_term(bv, tid) then
+		return true
+	end
+	if w > (MAX_ITEMS - bv.*.bits_pool_len) then
+		return false
+	end
+	local actx = bv.*.ast as *const abi.AstContext
+	if ast.sort_bv_width(actx, ast.sort_of(actx, src_tid)) ~= w then
+		return false
+	end
+	local sp = term_bits_ptr(bv, src_tid)
+	if (sp as u64) == 0 then
+		return false
+	end
+	local al = bv.*.alloc as *seg.SegAlloc
+	local tmp_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if (tmp_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, tmp_ptr)
+	local tmp = tmp_ptr as *u32
+	local i: u32 = 0
+	while i < w do
+		tmp[i] = sp[i]
+		i = i + 1
+	end
+	return _commit_bits(bv, tid, tmp, w)
+end
+
 export function blast_eq(bv: *abi.BvState, a_tid: u32, b_tid: u32, w: u32): u32
 	if (bv.*.oom ~= 0) or (w == 0) then
 		return abi.LIT_NONE
 	end
 	if a_tid == b_tid then
 		return LIT_TRUE
+	end
+	local actx = bv.*.ast as *const abi.AstContext
+	local ac = bv_affine_cmp(actx, a_tid, b_tid, w)
+	if ac == 1 then
+		return LIT_TRUE
+	elseif ac == 2 then
+		return LIT_FALSE
+	end
+	// Canonicalize (ba + oa == bb + ob) -> (lo_b - hi_b == const_diff) for w <= 64
+	// so all offset pairs between the same two bases share ONE subtractor!
+	if (w >= 1) and (w <= 64) then
+		local ba, oa = _bv_extract_affine(actx, a_tid, w)
+		local bb, ob = _bv_extract_affine(actx, b_tid, w)
+		if (ba ~= bb) and (ba ~= abi.ID_NONE) and (bb ~= abi.ID_NONE) and ((oa ~= 0) or (ob ~= 0)) and has_term(bv, ba) and has_term(bv, bb) then
+			local mask: u64 = 0xffffffffffffffff
+			if w < 64 then
+				mask = ((1 as u64) << (w as u64)) - 1
+			end
+			local lo_b = ba
+			local hi_b = bb
+			local rhs_c: u64 = (ob - oa) & mask
+			if ba > bb then
+				lo_b = bb
+				hi_b = ba
+				rhs_c = (oa - ob) & mask
+			end
+			local actx_m = bv.*.ast as *abi.AstContext
+			local pair: [2]u32
+			pair[0] = lo_b
+			pair[1] = hi_b
+			local diff_tid = ast.mk_bv_apply(actx_m, abi.BV_OP_SUB, ast.sort_of(actx_m, lo_b), &pair[0], 2, 0)
+			if diff_tid ~= abi.ID_NONE then
+				if (not has_term(bv, diff_tid)) and (not blast_op(bv, diff_tid)) then
+					return abi.LIT_NONE
+				end
+				local dp = term_bits_ptr(bv, diff_tid)
+				if (dp as u64) ~= 0 then
+					local al_d = bv.*.alloc as *seg.SegAlloc
+					local eqs_d_ptr = seg.seg_alloc(al_d, (w as usize) * 4)
+					if (eqs_d_ptr as u64) == 0 then
+						bv.*.oom = 1
+						return abi.LIT_NONE
+					end
+					defer seg.seg_free(al_d, eqs_d_ptr)
+					local eqs_d = eqs_d_ptr as *u32
+					local di: u32 = 0
+					while di < w do
+						if ((rhs_c >> (di as u64)) & 1) ~= 0 then
+							eqs_d[di] = dp[di]
+						else
+							eqs_d[di] = dp[di] ^ 1
+						end
+						di = di + 1
+					end
+					return _mk_and_vec(bv, eqs_d, w)
+				end
+			end
+		end
 	end
 	local ap = term_bits_ptr(bv, a_tid)
 	local bp = term_bits_ptr(bv, b_tid)

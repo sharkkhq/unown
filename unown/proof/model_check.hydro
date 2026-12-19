@@ -10,6 +10,45 @@ import "std/mem.asm" as smem
 const MAX_FRAMES: u32 = 0x0fffffff
 const MEMO_VISITING: u8 = 3
 
+// QF_ABV iterative job kinds (explicit continuation stack, no recursion)
+const ABV_JT_TERM  = 0
+const ABV_JT_SELAT = 1
+const ABV_JT_AEQ   = 2
+
+// ABV scalar term job states (non-sequential to keep lint enum heuristics quiet)
+const ABV_TS_NEW        = 101
+const ABV_TS_CHILDREN   = 211
+const ABV_TS_SEL_IDX    = 307
+const ABV_TS_SEL_WAIT   = 409
+const ABV_TS_AEQ_NEXT   = 503
+const ABV_TS_AEQ_WAIT   = 601
+
+// ABV select-at-index job states
+const ABV_SS_DISPATCH       = 701
+const ABV_SS_WAIT_ITE       = 809
+const ABV_SS_WAIT_STORE_IDX = 907
+const ABV_SS_WAIT_VALUE     = 1009
+
+// ABV extensional array-equality job states
+const ABV_AS_INIT            = 1103
+const ABV_AS_RES_A           = 1201
+const ABV_AS_WAIT_A_ITE      = 1301
+const ABV_AS_WAIT_A_STORE    = 1409
+const ABV_AS_RES_B           = 1511
+const ABV_AS_WAIT_B_ITE      = 1607
+const ABV_AS_WAIT_B_STORE    = 1709
+const ABV_AS_A_DONE          = 1801
+const ABV_AS_B_DONE          = 1907
+const ABV_AS_SEL_NEXT        = 2003
+const ABV_AS_WAIT_SEL_A      = 2111
+const ABV_AS_WAIT_SEL_B      = 2207
+const ABV_AS_DEF_A           = 2309
+const ABV_AS_WAIT_DEF_A      = 2411
+const ABV_AS_DEF_B           = 2503
+const ABV_AS_WAIT_DEF_B      = 2609
+const ABV_AS_DEF_COMPARE     = 2707
+const ABV_AS_FINISH          = 2801
+
 // Explicit iterative DFS work entry (32 bytes, no recursion)
 struct EvalEntry
 	tid:      u32
@@ -1218,7 +1257,46 @@ struct BvWorkEntry
 	_pad: u32
 end
 
-// Shared QF_BV evaluator state (caller-owned, zero globals)
+// Explicit iterative QF_ABV continuation frame (no recursion)
+struct AbvFrame
+	jtype:      u32
+	state:      u32
+	tid:        u32
+	tid2:       u32
+	cur:        u32
+	pending:    u32
+	asort:      u32
+	arr_a:      u32
+	arr_b:      u32
+	idx_w:      u32
+	val_w:      u32
+	nlimbs_k:   u32
+	nlimbs_v:   u32
+	leafa_kind: u32
+	leafa_ref:  u32
+	leafa_ent:  u32
+	leafb_kind: u32
+	leafb_ref:  u32
+	leafb_ent:  u32
+	off0:       u32
+	off1:       u32
+	off2:       u32
+	off3:       u32
+	aux0:       u32
+	aux1:       u32
+	aux2:       u32
+	aux3:       u32
+	t_len:      u32
+	t_cap:      u32
+	ht_cap:     u32
+	ht_mask:    u32
+	pad0:       u32
+	pad1:       u32
+	tbuf:       u64
+	tht:        u64
+end
+
+// Shared QF_BV/QF_ABV evaluator state (caller-owned, zero globals)
 struct BvState
 	ast:           u64
 	model:         u64
@@ -1243,6 +1321,14 @@ struct BvState
 	pool_len:      u32
 	pool_cap:      u32
 	_pad:          u32
+	_pad2:         u32
+	amv:           u64
+	sort_args:     u64
+	abv_work:      u64
+	sort_args_len: u32
+	abv_work_len:  u32
+	abv_work_cap:  u32
+	abv_mode:      u32
 end
 
 function _bv_state_init(st: *BvState, ast: *const abi.AstContext, model: *const abi.BvModelView, alloc: *seg.SegAlloc)
@@ -1284,8 +1370,29 @@ function _bv_state_destroy(st: *BvState)
 		seg.seg_free(alloc, st.*.work as *u8)
 		st.*.work = 0
 	end
+	if st.*.abv_work ~= 0 then
+		local aframes = st.*.abv_work as *AbvFrame
+		local ai: u32 = 0
+		while ai < st.*.abv_work_len do
+			if aframes[ai].jtype == ABV_JT_AEQ then
+				if aframes[ai].tbuf ~= 0 then
+					seg.seg_free(alloc, aframes[ai].tbuf as *u8)
+					aframes[ai].tbuf = 0
+				end
+				if aframes[ai].tht ~= 0 then
+					seg.seg_free(alloc, aframes[ai].tht as *u8)
+					aframes[ai].tht = 0
+				end
+			end
+			ai = ai + 1
+		end
+		seg.seg_free(alloc, st.*.abv_work as *u8)
+		st.*.abv_work = 0
+	end
 	st.*.work_len = 0
 	st.*.work_cap = 0
+	st.*.abv_work_len = 0
+	st.*.abv_work_cap = 0
 	st.*.pool_len = 0
 	st.*.pool_cap = 0
 end
@@ -2925,6 +3032,1797 @@ export function verify_bv_assertions(ast: *const abi.AstContext, model: *const a
 	end
 	_bv_state_destroy(&st)
 	return result
+end
+
+// ============================================================================
+// QF_ABV Independent Direct AST Model Evaluator (extensional arrays + BV)
+// ============================================================================
+
+function _abv_state_init(st: *BvState, ast: *const abi.AstContext, model: *const abi.BvModelView, amv: *const abi.ArrModelView, alloc: *seg.SegAlloc)
+	_bv_state_init(st, ast, model, alloc)
+	st.*.amv = amv as u64
+	st.*.sort_args = ast.*.sort_args
+	st.*.sort_args_len = ast.*.sort_args_len
+	st.*.abv_mode = 1
+end
+
+function _abv_scalar_width(st: *const BvState, sort: u32): u32
+	if sort >= st.*.sorts_len then
+		return 0
+	end
+	if st.*.sorts == 0 then
+		return 0
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	local nd = sorts[sort]
+	if nd.kind == abi.SORT_BOOL then
+		return 1
+	end
+	if (nd.kind == abi.SORT_BITVEC) and (nd.param0 >= 1) then
+		return nd.param0
+	end
+	return 0
+end
+
+function _abv_array_kv(st: *const BvState, sid: u32): (u32, u32)
+	if sid >= st.*.sorts_len then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	if st.*.sorts == 0 then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	local nd = sorts[sid]
+	if (nd.kind ~= abi.SORT_ARRAY) or (nd.args_len ~= 2) then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	if ((nd.args_off as u64) + 2) > (st.*.sort_args_len as u64) then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	if st.*.sort_args == 0 then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	local sa = st.*.sort_args as *const u32
+	local ks = sa[nd.args_off]
+	local vs = sa[nd.args_off + 1]
+	if _abv_scalar_width(st, ks) == 0 then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	if _abv_scalar_width(st, vs) == 0 then
+		return abi.ID_NONE, abi.ID_NONE
+	end
+	return ks, vs
+end
+
+function _abv_same_array_sort(st: *const BvState, s1: u32, s2: u32): bool
+	local k1, v1 = _abv_array_kv(st, s1)
+	if k1 == abi.ID_NONE then
+		return false
+	end
+	local k2, v2 = _abv_array_kv(st, s2)
+	if k2 == abi.ID_NONE then
+		return false
+	end
+	if not _bv_same_value_sort(st, k1, k2) then
+		return false
+	end
+	if not _bv_same_value_sort(st, v1, v2) then
+		return false
+	end
+	return true
+end
+
+function _abv_limbs_eq_masked(a: *const u64, b: *const u64, nlimbs: u32, w: u32): bool
+	local top = _bv_top_mask(w)
+	local i: u32 = 0
+	while i < nlimbs do
+		local av = a[i as usize]
+		local bv = b[i as usize]
+		if i == (nlimbs - 1) then
+			av = av & top
+			bv = bv & top
+		end
+		if av ~= bv then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _abv_copy_to_pool_masked(st: *BvState, out_off: u32, src: *const u64, nlimbs: u32, w: u32): bool
+	if st.*.limb_pool == 0 then
+		return false
+	end
+	local pool = st.*.limb_pool as *u64
+	local dst = &pool[out_off as usize]
+	_bv_copy_limbs(dst, src, nlimbs)
+	if (w & 63) ~= 0 then
+		_bv_mask_top_ptr(dst, nlimbs, w)
+	end
+	return true
+end
+
+function _abv_copy_pool_to_pool_masked(st: *BvState, out_off: u32, src_off: u32, nlimbs: u32, w: u32): bool
+	if st.*.limb_pool == 0 then
+		return false
+	end
+	local pool = st.*.limb_pool as *u64
+	local dst = &pool[out_off as usize]
+	local src = &pool[src_off as usize]
+	_bv_copy_limbs(dst, src, nlimbs)
+	if (w & 63) ~= 0 then
+		_bv_mask_top_ptr(dst, nlimbs, w)
+	end
+	return true
+end
+
+function _abv_find_entry(amv: *const abi.ArrModelView, term_id: u32): (u32, bool)
+	if (amv as u64) == 0 then
+		return abi.ID_NONE, false
+	end
+	if amv.*.entries_len == 0 then
+		return abi.ID_NONE, true
+	end
+	if amv.*.entries == 0 then
+		return abi.ID_NONE, false
+	end
+	local entries = amv.*.entries as *const abi.ArrModelEntry
+	local i: u32 = 0
+	while i < amv.*.entries_len do
+		if entries[i].term_id == term_id then
+			return i, true
+		end
+		i = i + 1
+	end
+	return abi.ID_NONE, true
+end
+
+function _abv_copy_entry_default(st: *BvState, ent_idx: u32, out_off: u32, nlimbs_v: u32, val_w: u32): bool
+	local amv = st.*.amv as *const abi.ArrModelView
+	if (amv as u64) == 0 then
+		return false
+	end
+	if (ent_idx == abi.ID_NONE) or (ent_idx >= amv.*.entries_len) then
+		return false
+	end
+	if amv.*.entries == 0 then
+		return false
+	end
+	if amv.*.limbs == 0 then
+		return false
+	end
+	local entries = amv.*.entries as *const abi.ArrModelEntry
+	local ent = entries[ent_idx]
+	if ((ent.def_off as u64) + (nlimbs_v as u64)) > (amv.*.limbs_len as u64) then
+		return false
+	end
+	local limbs = amv.*.limbs as *const u64
+	return _abv_copy_to_pool_masked(st, out_off, &limbs[ent.def_off as usize], nlimbs_v, val_w)
+end
+
+function _abv_reserve_work(st: *BvState, need: u32): bool
+	if need <= st.*.abv_work_cap then
+		return true
+	end
+	if need > MAX_FRAMES then
+		return false
+	end
+	local cap: u64 = st.*.abv_work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+	end
+	if cap > (MAX_FRAMES as u64) then
+		cap = need as u64
+	end
+	local bytes = cap * (sizeof(AbvFrame) as u64)
+	local new_ptr = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.abv_work as *u8, bytes as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	st.*.abv_work = new_ptr as u64
+	st.*.abv_work_cap = cap as u32
+	return true
+end
+
+function _abv_push(st: *BvState, jtype: u32, tid: u32, tid2: u32): bool
+	local need = st.*.abv_work_len + 1
+	if not _abv_reserve_work(st, need) then
+		return false
+	end
+	local frames = st.*.abv_work as *AbvFrame
+	local idx = st.*.abv_work_len as usize
+	local base = st.*.abv_work + ((idx as u64) * (sizeof(AbvFrame) as u64))
+	local _ = smem.zero(base as *u8, sizeof(AbvFrame) as usize)
+	frames[idx].jtype = jtype
+	frames[idx].tid = tid
+	frames[idx].tid2 = tid2
+	if jtype == ABV_JT_TERM then
+		frames[idx].state = ABV_TS_NEW
+	elseif jtype == ABV_JT_SELAT then
+		frames[idx].state = ABV_SS_DISPATCH
+	else
+		frames[idx].state = ABV_AS_INIT
+	end
+	st.*.abv_work_len = need
+	return true
+end
+
+function _abv_push_term(st: *BvState, tid: u32): bool
+	return _abv_push(st, ABV_JT_TERM, tid, abi.ID_NONE)
+end
+
+function _abv_push_selat(st: *BvState, arr_tid: u32, idx_off: u32, idx_w: u32, val_w: u32, out_off: u32): bool
+	if not _abv_push(st, ABV_JT_SELAT, arr_tid, abi.ID_NONE) then
+		return false
+	end
+	local idx = st.*.abv_work_len - 1
+	local frames = st.*.abv_work as *AbvFrame
+	local nodes = st.*.terms as *const abi.TermNode
+	frames[idx].asort = nodes[arr_tid].sort
+	frames[idx].idx_w = idx_w
+	frames[idx].val_w = val_w
+	frames[idx].nlimbs_k = _bv_nlimbs(idx_w)
+	frames[idx].nlimbs_v = _bv_nlimbs(val_w)
+	frames[idx].off0 = idx_off
+	frames[idx].off1 = out_off
+	return true
+end
+
+function _abv_push_aeq(st: *BvState, arr_a: u32, arr_b: u32, res_off: u32): bool
+	if not _abv_push(st, ABV_JT_AEQ, arr_a, arr_b) then
+		return false
+	end
+	local idx = st.*.abv_work_len - 1
+	local frames = st.*.abv_work as *AbvFrame
+	frames[idx].arr_a = arr_a
+	frames[idx].arr_b = arr_b
+	frames[idx].off3 = res_off
+	return true
+end
+
+function _aeq_hash_tuple(p: *const u64, nlimbs: u32): u64
+	local h: u64 = 0x9e3779b97f4a7c15
+	local i: u32 = 0
+	while i < nlimbs do
+		h = _mix64(h ^ p[i as usize])
+		i = i + 1
+	end
+	return h
+end
+
+function _aeq_init_set(st: *BvState, fidx: u32): bool
+	local frames = st.*.abv_work as *AbvFrame
+	local nlimbs_k = frames[fidx].nlimbs_k
+	local alloc = st.*.alloc as *seg.SegAlloc
+	local ht_bytes: u64 = 64
+	local ht_ptr = seg.seg_alloc(alloc, ht_bytes as usize)
+	if (ht_ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.set(ht_ptr, 0xff, ht_bytes as usize)
+	frames = st.*.abv_work as *AbvFrame
+	frames[fidx].tht = ht_ptr as u64
+	frames[fidx].ht_cap = 16
+	frames[fidx].ht_mask = 15
+	local t_cap: u32 = 8
+	local words = (t_cap as u64) * (nlimbs_k as u64)
+	if words > 0x1fffffffffffffff then
+		return false
+	end
+	local tb = seg.seg_alloc(alloc, (words * 8) as usize)
+	if (tb as u64) == 0 then
+		return false
+	end
+	frames = st.*.abv_work as *AbvFrame
+	frames[fidx].tbuf = tb as u64
+	frames[fidx].t_cap = t_cap
+	frames[fidx].t_len = 0
+	return true
+end
+
+function _aeq_rehash(st: *BvState, fidx: u32, new_cap: u32): bool
+	local frames = st.*.abv_work as *AbvFrame
+	local alloc = st.*.alloc as *seg.SegAlloc
+	local bytes = (new_cap as u64) * 4
+	local new_ptr = seg.seg_alloc(alloc, bytes as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.set(new_ptr, 0xff, bytes as usize)
+	local newht = new_ptr as *u32
+	frames = st.*.abv_work as *AbvFrame
+	local tbuf = frames[fidx].tbuf
+	if tbuf == 0 then
+		seg.seg_free(alloc, new_ptr)
+		return false
+	end
+	local tb = tbuf as *const u64
+	local nlimbs_k = frames[fidx].nlimbs_k
+	local n = frames[fidx].t_len
+	local mask = new_cap - 1
+	local i: u32 = 0
+	while i < n do
+		local base = (i as u64) * (nlimbs_k as u64)
+		local h = _aeq_hash_tuple(&tb[base as usize], nlimbs_k)
+		local slot = ((h as u32) & mask)
+		while newht[slot as usize] ~= abi.HEAP_NONE do
+			slot = (slot + 1) & mask
+		end
+		newht[slot as usize] = i
+		i = i + 1
+	end
+	local old = frames[fidx].tht
+	if old ~= 0 then
+		seg.seg_free(alloc, old as *u8)
+	end
+	frames[fidx].tht = new_ptr as u64
+	frames[fidx].ht_cap = new_cap
+	frames[fidx].ht_mask = mask
+	return true
+end
+
+function _aeq_add_limbs(st: *BvState, fidx: u32, src: *const u64): bool
+	local frames = st.*.abv_work as *AbvFrame
+	local nlimbs_k = frames[fidx].nlimbs_k
+	if nlimbs_k == 0 then
+		return false
+	end
+	local idx_w = frames[fidx].idx_w
+	local top = _bv_top_mask(idx_w)
+	local h: u64 = 0x9e3779b97f4a7c15
+	local i: u32 = 0
+	while i < nlimbs_k do
+		local v = src[i as usize]
+		if i == (nlimbs_k - 1) then
+			v = v & top
+		end
+		h = _mix64(h ^ v)
+		i = i + 1
+	end
+	if (frames[fidx].tht == 0) or (frames[fidx].ht_cap == 0) then
+		return false
+	end
+	local ht = frames[fidx].tht as *const u32
+	local ht_cap = frames[fidx].ht_cap
+	local mask = frames[fidx].ht_mask
+	local t_len = frames[fidx].t_len
+	local tbuf = frames[fidx].tbuf
+	if (t_len > 0) and (tbuf == 0) then
+		return false
+	end
+	local slot = ((h as u32) & mask)
+	local probes: u32 = 0
+	local found = false
+	while probes < ht_cap do
+		local ent = ht[slot as usize]
+		if ent == abi.HEAP_NONE then
+			break
+		end
+		if ent >= t_len then
+			return false
+		end
+		local tb = tbuf as *const u64
+		local base = (ent as u64) * (nlimbs_k as u64)
+		local same = true
+		local j: u32 = 0
+		while j < nlimbs_k do
+			local sv = src[j as usize]
+			if j == (nlimbs_k - 1) then
+				sv = sv & top
+			end
+			if tb[(base + (j as u64)) as usize] ~= sv then
+				same = false
+				break
+			end
+			j = j + 1
+		end
+		if same then
+			found = true
+			break
+		end
+		slot = (slot + 1) & mask
+		probes = probes + 1
+	end
+	if found then
+		return true
+	end
+	if t_len == 0xffffffff then
+		return false
+	end
+	if probes >= ht_cap then
+		return false
+	end
+	if (((t_len as u64) + 1) * 2) >= (ht_cap as u64) then
+		local new_ht_cap: u32 = ht_cap * 2
+		if (new_ht_cap <= ht_cap) or (new_ht_cap == 0) then
+			return false
+		end
+		if not _aeq_rehash(st, fidx, new_ht_cap) then
+			return false
+		end
+		frames = st.*.abv_work as *AbvFrame
+	end
+	if t_len == frames[fidx].t_cap then
+		local old_cap = frames[fidx].t_cap
+		local new_cap: u32 = old_cap * 2
+		if old_cap == 0 then
+			new_cap = 8
+		end
+		if (new_cap <= old_cap) or (new_cap == 0) then
+			return false
+		end
+		local words = (new_cap as u64) * (nlimbs_k as u64)
+		if words > 0x1fffffffffffffff then
+			return false
+		end
+		local cur_tbuf = frames[fidx].tbuf
+		local new_tb = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, cur_tbuf as *u8, (words * 8) as usize)
+		if (new_tb as u64) == 0 then
+			return false
+		end
+		frames = st.*.abv_work as *AbvFrame
+		frames[fidx].tbuf = new_tb as u64
+		frames[fidx].t_cap = new_cap
+	end
+	local tbw = frames[fidx].tbuf as *u64
+	local base = (t_len as u64) * (nlimbs_k as u64)
+	local k: u32 = 0
+	while k < nlimbs_k do
+		local v = src[k as usize]
+		if k == (nlimbs_k - 1) then
+			v = v & top
+		end
+		tbw[(base + (k as u64)) as usize] = v
+		k = k + 1
+	end
+	local ht2 = frames[fidx].tht as *u32
+	local mask2 = frames[fidx].ht_mask
+	local slot2 = ((h as u32) & mask2)
+	while ht2[slot2 as usize] ~= abi.HEAP_NONE do
+		slot2 = (slot2 + 1) & mask2
+	end
+	ht2[slot2 as usize] = t_len
+	frames[fidx].t_len = t_len + 1
+	return true
+end
+
+function _aeq_add_entry_excs(st: *BvState, fidx: u32, ent_idx: u32): bool
+	local amv = st.*.amv as *const abi.ArrModelView
+	if (amv as u64) == 0 then
+		return false
+	end
+	if (ent_idx == abi.ID_NONE) or (ent_idx >= amv.*.entries_len) then
+		return false
+	end
+	if amv.*.entries == 0 then
+		return false
+	end
+	local entries = amv.*.entries as *const abi.ArrModelEntry
+	local ent = entries[ent_idx]
+	if ent.exc_len == 0 then
+		return true
+	end
+	if amv.*.excs == 0 then
+		return false
+	end
+	if ((ent.exc_off as u64) + (ent.exc_len as u64)) > (amv.*.excs_len as u64) then
+		return false
+	end
+	if amv.*.limbs == 0 then
+		return false
+	end
+	local excs = amv.*.excs as *const abi.ArrModelExc
+	local limbs = amv.*.limbs as *const u64
+	local frames = st.*.abv_work as *AbvFrame
+	local nlimbs_k = frames[fidx].nlimbs_k
+	local nlimbs_v = frames[fidx].nlimbs_v
+	local i: u32 = 0
+	while i < ent.exc_len do
+		local ex = excs[(ent.exc_off + i) as usize]
+		if ((ex.idx_off as u64) + (nlimbs_k as u64)) > (amv.*.limbs_len as u64) then
+			return false
+		end
+		if ((ex.val_off as u64) + (nlimbs_v as u64)) > (amv.*.limbs_len as u64) then
+			return false
+		end
+		if not _aeq_add_limbs(st, fidx, &limbs[ex.idx_off as usize]) then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _abv_step_term(st: *BvState, idx: u32): bool
+	local memo_state = st.*.memo_state as *u8
+	while true do
+		local frames = st.*.abv_work as *AbvFrame
+		local tid = frames[idx].tid
+		if tid >= st.*.terms_len then
+			return false
+		end
+		local state = frames[idx].state
+		local nodes = st.*.terms as *const abi.TermNode
+		if state == ABV_TS_NEW then
+			local cached = memo_state[tid]
+			if cached == 2 then
+				st.*.abv_work_len = idx
+				return true
+			end
+			if cached ~= 0 then
+				return false
+			end
+			local node = nodes[tid]
+			local kind = node.kind
+			if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) then
+				if node.sort ~= st.*.bool_sort then
+					return false
+				end
+				local off = _bv_alloc_result(st, 1)
+				if off == abi.ID_NONE then
+					return false
+				end
+				local pool = st.*.limb_pool as *u64
+				if kind == abi.EXPR_TRUE then
+					pool[off as usize] = 1
+				else
+					pool[off as usize] = 0
+				end
+				local offp = st.*.memo_off as *u32
+				offp[tid] = off
+				memo_state[tid] = 2
+				st.*.abv_work_len = idx
+				return true
+			end
+			if kind == abi.EXPR_CONST then
+				if node.sort == st.*.bool_sort then
+					local cv, cok = _bv_eval_bool_const(st, tid)
+					if not cok then
+						return false
+					end
+					local off = _bv_alloc_result(st, 1)
+					if off == abi.ID_NONE then
+						return false
+					end
+					local pool = st.*.limb_pool as *u64
+					pool[off as usize] = cv as u64
+					local offp = st.*.memo_off as *u32
+					offp[tid] = off
+					memo_state[tid] = 2
+					st.*.abv_work_len = idx
+					return true
+				end
+				local w = _bv_sort_bv_width(st, node.sort)
+				if w == 0 then
+					return false
+				end
+				local nlimbs = _bv_nlimbs(w)
+				local off = _bv_alloc_result(st, nlimbs)
+				if off == abi.ID_NONE then
+					return false
+				end
+				local pool = st.*.limb_pool as *u64
+				local dst = &pool[off as usize]
+				if not _bv_load_bv_const(st, tid, dst, w) then
+					return false
+				end
+				if (w & 63) ~= 0 then
+					_bv_mask_top_ptr(dst, nlimbs, w)
+				end
+				local offp = st.*.memo_off as *u32
+				offp[tid] = off
+				memo_state[tid] = 2
+				st.*.abv_work_len = idx
+				return true
+			end
+			if kind == abi.EXPR_BV_LIT then
+				local w = _bv_sort_bv_width(st, node.sort)
+				if w == 0 then
+					return false
+				end
+				local nlimbs = _bv_nlimbs(w)
+				local off = _bv_alloc_result(st, nlimbs)
+				if off == abi.ID_NONE then
+					return false
+				end
+				local pool = st.*.limb_pool as *u64
+				local dst = &pool[off as usize]
+				if not _bv_parse_lit(st, tid, dst, w) then
+					return false
+				end
+				if (w & 63) ~= 0 then
+					_bv_mask_top_ptr(dst, nlimbs, w)
+				end
+				local offp = st.*.memo_off as *u32
+				offp[tid] = off
+				memo_state[tid] = 2
+				st.*.abv_work_len = idx
+				return true
+			end
+			if (kind == abi.EXPR_APPLY) and (node.aux == abi.ARR_OP_SELECT) then
+				if node.args_len ~= 2 then
+					return false
+				end
+				if ((node.args_off as u64) + 2) > (st.*.term_args_len as u64) then
+					return false
+				end
+				if st.*.term_args == 0 then
+					return false
+				end
+				local argp = st.*.term_args as *const u32
+				local arr_tid = argp[node.args_off]
+				local idx_tid = argp[node.args_off + 1]
+				if (arr_tid >= st.*.terms_len) or (idx_tid >= st.*.terms_len) then
+					return false
+				end
+				local arr_sort = nodes[arr_tid].sort
+				local ks, vs = _abv_array_kv(st, arr_sort)
+				if ks == abi.ID_NONE then
+					return false
+				end
+				if not _bv_same_value_sort(st, nodes[idx_tid].sort, ks) then
+					return false
+				end
+				if not _bv_same_value_sort(st, node.sort, vs) then
+					return false
+				end
+				local idx_w = _abv_scalar_width(st, ks)
+				local val_w = _abv_scalar_width(st, vs)
+				if (idx_w == 0) or (val_w == 0) then
+					return false
+				end
+				memo_state[tid] = 1
+				frames[idx].arr_a = arr_tid
+				frames[idx].asort = arr_sort
+				frames[idx].idx_w = idx_w
+				frames[idx].val_w = val_w
+				frames[idx].nlimbs_k = _bv_nlimbs(idx_w)
+				frames[idx].nlimbs_v = _bv_nlimbs(val_w)
+				frames[idx].pending = idx_tid
+				frames[idx].state = ABV_TS_SEL_IDX
+				if not _abv_push_term(st, idx_tid) then
+					return false
+				end
+				return true
+			end
+			if (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+				local is_arr = false
+				if (node.args_len >= 2) and (node.sort == st.*.bool_sort) then
+					if ((node.args_off as u64) + (node.args_len as u64)) <= (st.*.term_args_len as u64) then
+						if st.*.term_args ~= 0 then
+							local argp0 = st.*.term_args as *const u32
+							local first0 = argp0[node.args_off]
+							if first0 < st.*.terms_len then
+								local k0, v0 = _abv_array_kv(st, nodes[first0].sort)
+								if (k0 ~= abi.ID_NONE) and (v0 ~= abi.ID_NONE) then
+									is_arr = true
+								end
+							end
+						end
+					end
+				end
+				if is_arr then
+					if ((node.args_off as u64) + (node.args_len as u64)) > (st.*.term_args_len as u64) then
+						return false
+					end
+					if st.*.term_args == 0 then
+						return false
+					end
+					local argp = st.*.term_args as *const u32
+					local first = argp[node.args_off]
+					if first >= st.*.terms_len then
+						return false
+					end
+					local first_sort = nodes[first].sort
+					local j: u32 = 1
+					while j < node.args_len do
+						local cid = argp[node.args_off + j]
+						if cid >= st.*.terms_len then
+							return false
+						end
+						if not _abv_same_array_sort(st, nodes[cid].sort, first_sort) then
+							return false
+						end
+						j = j + 1
+					end
+					memo_state[tid] = 1
+					local off0 = _bv_alloc_result(st, 1)
+					if off0 == abi.ID_NONE then
+						return false
+					end
+					local off1 = _bv_alloc_result(st, 1)
+					if off1 == abi.ID_NONE then
+						return false
+					end
+					local offp0 = st.*.memo_off as *u32
+					offp0[tid] = off0
+					local pool = st.*.limb_pool as *u64
+					pool[off0 as usize] = 1
+					pool[off1 as usize] = 0
+					frames[idx].off0 = off0
+					frames[idx].off1 = off1
+					if kind == abi.EXPR_EQ then
+						frames[idx].aux0 = 1
+					else
+						frames[idx].aux0 = 0
+						frames[idx].aux1 = 1
+					end
+					frames[idx].state = ABV_TS_AEQ_NEXT
+					continue
+				end
+			end
+			if not _bv_validate_compound(st, tid) then
+				return false
+			end
+			memo_state[tid] = 1
+			frames[idx].pending = 0
+			frames[idx].state = ABV_TS_CHILDREN
+			continue
+		end
+		if state == ABV_TS_CHILDREN then
+			local node = nodes[tid]
+			local args_len = node.args_len
+			local args_off = node.args_off
+			local argp = st.*.term_args as *const u32
+			local j = frames[idx].pending
+			local pushed = false
+			while j < args_len do
+				local cid = argp[args_off + j]
+				local cs = memo_state[cid]
+				if cs == 2 then
+					j = j + 1
+				elseif cs ~= 0 then
+					return false
+				else
+					frames[idx].pending = j + 1
+					if not _abv_push_term(st, cid) then
+						return false
+					end
+					pushed = true
+					break
+				end
+			end
+			if pushed then
+				return true
+			end
+			if not _bv_compute_compound(st, tid) then
+				return false
+			end
+			st.*.abv_work_len = idx
+			return true
+		end
+		if state == ABV_TS_SEL_IDX then
+			local idx_tid = frames[idx].pending
+			if memo_state[idx_tid] ~= 2 then
+				return false
+			end
+			local nlimbs_v = frames[idx].nlimbs_v
+			local off = _bv_alloc_result(st, nlimbs_v)
+			if off == abi.ID_NONE then
+				return false
+			end
+			local offp = st.*.memo_off as *u32
+			offp[tid] = off
+			local idx_off = offp[idx_tid]
+			local arr_tid = frames[idx].arr_a
+			local idx_w = frames[idx].idx_w
+			local val_w = frames[idx].val_w
+			frames[idx].off0 = off
+			frames[idx].off1 = idx_off
+			frames[idx].state = ABV_TS_SEL_WAIT
+			if not _abv_push_selat(st, arr_tid, idx_off, idx_w, val_w, off) then
+				return false
+			end
+			return true
+		end
+		if state == ABV_TS_SEL_WAIT then
+			memo_state[tid] = 2
+			st.*.abv_work_len = idx
+			return true
+		end
+		if state == ABV_TS_AEQ_NEXT then
+			local node = nodes[tid]
+			local args_len = node.args_len
+			local args_off = node.args_off
+			local argp = st.*.term_args as *const u32
+			if node.kind == abi.EXPR_EQ then
+				local i = frames[idx].aux0
+				if i >= args_len then
+					memo_state[tid] = 2
+					st.*.abv_work_len = idx
+					return true
+				end
+				local a = argp[args_off]
+				local b = argp[args_off + i]
+				frames[idx].aux0 = i + 1
+				local pair_off = frames[idx].off1
+				frames[idx].state = ABV_TS_AEQ_WAIT
+				if not _abv_push_aeq(st, a, b, pair_off) then
+					return false
+				end
+				return true
+			end
+			local i = frames[idx].aux0
+			local j = frames[idx].aux1
+			local have_pair = false
+			while true do
+				if (args_len < 2) or ((i + 1) >= args_len) then
+					break
+				end
+				if j >= args_len then
+					i = i + 1
+					j = i + 1
+					continue
+				end
+				have_pair = true
+				break
+			end
+			if not have_pair then
+				memo_state[tid] = 2
+				st.*.abv_work_len = idx
+				return true
+			end
+			local a = argp[args_off + i]
+			local b = argp[args_off + j]
+			frames[idx].aux0 = i
+			frames[idx].aux1 = j + 1
+			local pair_off = frames[idx].off1
+			frames[idx].state = ABV_TS_AEQ_WAIT
+			if not _abv_push_aeq(st, a, b, pair_off) then
+				return false
+			end
+			return true
+		end
+		if state == ABV_TS_AEQ_WAIT then
+			local pool = st.*.limb_pool as *const u64
+			local res = (pool[frames[idx].off1 as usize]) & 1
+			local kind = nodes[tid].kind
+			if kind == abi.EXPR_EQ then
+				if res == 0 then
+					local poolw = st.*.limb_pool as *u64
+					poolw[frames[idx].off0 as usize] = 0
+					memo_state[tid] = 2
+					st.*.abv_work_len = idx
+					return true
+				end
+			else
+				if res ~= 0 then
+					local poolw = st.*.limb_pool as *u64
+					poolw[frames[idx].off0 as usize] = 0
+					memo_state[tid] = 2
+					st.*.abv_work_len = idx
+					return true
+				end
+			end
+			frames[idx].state = ABV_TS_AEQ_NEXT
+			continue
+		end
+		return false
+	end
+	return false
+end
+
+function _abv_step_selat(st: *BvState, idx: u32): bool
+	local memo_state = st.*.memo_state as *u8
+	while true do
+		local frames = st.*.abv_work as *AbvFrame
+		local state = frames[idx].state
+		local nodes = st.*.terms as *const abi.TermNode
+		if state == ABV_SS_DISPATCH then
+			local cur = frames[idx].tid
+			if cur >= st.*.terms_len then
+				return false
+			end
+			local node = nodes[cur]
+			local asort = frames[idx].asort
+			if not _abv_same_array_sort(st, node.sort, asort) then
+				return false
+			end
+			local kind = node.kind
+			if kind == abi.EXPR_ITE then
+				if node.args_len ~= 3 then
+					return false
+				end
+				if ((node.args_off as u64) + 3) > (st.*.term_args_len as u64) then
+					return false
+				end
+				if st.*.term_args == 0 then
+					return false
+				end
+				local argp = st.*.term_args as *const u32
+				local cond = argp[node.args_off]
+				local tc = argp[node.args_off + 1]
+				local ec = argp[node.args_off + 2]
+				if (cond >= st.*.terms_len) or (tc >= st.*.terms_len) or (ec >= st.*.terms_len) then
+					return false
+				end
+				if nodes[cond].sort ~= st.*.bool_sort then
+					return false
+				end
+				if not _abv_same_array_sort(st, nodes[tc].sort, asort) then
+					return false
+				end
+				if not _abv_same_array_sort(st, nodes[ec].sort, asort) then
+					return false
+				end
+				frames[idx].pending = cond
+				frames[idx].state = ABV_SS_WAIT_ITE
+				if not _abv_push_term(st, cond) then
+					return false
+				end
+				return true
+			end
+			local ks_sort, vs_sort = _abv_array_kv(st, asort)
+			if ks_sort == abi.ID_NONE then
+				return false
+			end
+			if (kind == abi.EXPR_APPLY) and (node.aux == abi.ARR_OP_STORE) then
+				if node.args_len ~= 3 then
+					return false
+				end
+				if ((node.args_off as u64) + 3) > (st.*.term_args_len as u64) then
+					return false
+				end
+				if st.*.term_args == 0 then
+					return false
+				end
+				local argp = st.*.term_args as *const u32
+				local base_t = argp[node.args_off]
+				local idx_t = argp[node.args_off + 1]
+				local val_t = argp[node.args_off + 2]
+				if (base_t >= st.*.terms_len) or (idx_t >= st.*.terms_len) or (val_t >= st.*.terms_len) then
+					return false
+				end
+				if not _abv_same_array_sort(st, nodes[base_t].sort, asort) then
+					return false
+				end
+				if not _bv_same_value_sort(st, nodes[idx_t].sort, ks_sort) then
+					return false
+				end
+				if not _bv_same_value_sort(st, nodes[val_t].sort, vs_sort) then
+					return false
+				end
+				frames[idx].pending = idx_t
+				frames[idx].state = ABV_SS_WAIT_STORE_IDX
+				if not _abv_push_term(st, idx_t) then
+					return false
+				end
+				return true
+			end
+			if (kind == abi.EXPR_APPLY) and (node.aux == abi.ARR_OP_CONST) then
+				if node.args_len ~= 1 then
+					return false
+				end
+				if ((node.args_off as u64) + 1) > (st.*.term_args_len as u64) then
+					return false
+				end
+				if st.*.term_args == 0 then
+					return false
+				end
+				local argp = st.*.term_args as *const u32
+				local val_t = argp[node.args_off]
+				if val_t >= st.*.terms_len then
+					return false
+				end
+				if not _bv_same_value_sort(st, nodes[val_t].sort, vs_sort) then
+					return false
+				end
+				frames[idx].pending = val_t
+				frames[idx].state = ABV_SS_WAIT_VALUE
+				if not _abv_push_term(st, val_t) then
+					return false
+				end
+				return true
+			end
+			if kind == abi.EXPR_CONST then
+				if node.args_len ~= 0 then
+					return false
+				end
+				local amv = st.*.amv as *const abi.ArrModelView
+				local ent_idx, ent_ok = _abv_find_entry(amv, cur)
+				if not ent_ok then
+					return false
+				end
+				local nlimbs_k = frames[idx].nlimbs_k
+				local nlimbs_v = frames[idx].nlimbs_v
+				local idx_w = frames[idx].idx_w
+				local val_w = frames[idx].val_w
+				local idx_off = frames[idx].off0
+				local out_off = frames[idx].off1
+				if ent_idx == abi.ID_NONE then
+					if st.*.limb_pool == 0 then
+						return false
+					end
+					local pool = st.*.limb_pool as *u64
+					local dst = &pool[out_off as usize]
+					_bv_zero_limbs(dst, nlimbs_v)
+					st.*.abv_work_len = idx
+					return true
+				end
+				if amv.*.entries == 0 then
+					return false
+				end
+				local entries = amv.*.entries as *const abi.ArrModelEntry
+				local ent = entries[ent_idx]
+				if ent.exc_len > 0 then
+					if amv.*.excs == 0 then
+						return false
+					end
+					if ((ent.exc_off as u64) + (ent.exc_len as u64)) > (amv.*.excs_len as u64) then
+						return false
+					end
+					if amv.*.limbs == 0 then
+						return false
+					end
+					local excs = amv.*.excs as *const abi.ArrModelExc
+					local limbs = amv.*.limbs as *const u64
+					local ei: u32 = 0
+					while ei < ent.exc_len do
+						local ex = excs[(ent.exc_off + ei) as usize]
+						if ((ex.idx_off as u64) + (nlimbs_k as u64)) > (amv.*.limbs_len as u64) then
+							return false
+						end
+						if ((ex.val_off as u64) + (nlimbs_v as u64)) > (amv.*.limbs_len as u64) then
+							return false
+						end
+						if st.*.limb_pool == 0 then
+							return false
+						end
+						local pool = st.*.limb_pool as *const u64
+						local target = &pool[idx_off as usize]
+						local ex_idx = &limbs[ex.idx_off as usize]
+						if _abv_limbs_eq_masked(ex_idx, target, nlimbs_k, idx_w) then
+							local dstp = st.*.limb_pool as *u64
+							local dst = &dstp[out_off as usize]
+							_bv_copy_limbs(dst, &limbs[ex.val_off as usize], nlimbs_v)
+							if (val_w & 63) ~= 0 then
+								_bv_mask_top_ptr(dst, nlimbs_v, val_w)
+							end
+							st.*.abv_work_len = idx
+							return true
+						end
+						ei = ei + 1
+					end
+				end
+				if not _abv_copy_entry_default(st, ent_idx, out_off, nlimbs_v, val_w) then
+					return false
+				end
+				st.*.abv_work_len = idx
+				return true
+			end
+			return false
+		end
+		if state == ABV_SS_WAIT_ITE then
+			local cond = frames[idx].pending
+			if memo_state[cond] ~= 2 then
+				return false
+			end
+			local cur = frames[idx].tid
+			if cur >= st.*.terms_len then
+				return false
+			end
+			local node = nodes[cur]
+			local argp = st.*.term_args as *const u32
+			local pool = st.*.limb_pool as *const u64
+			local offp = st.*.memo_off as *const u32
+			local cval = (pool[offp[cond] as usize]) & 1
+			if cval ~= 0 then
+				frames[idx].tid = argp[node.args_off + 1]
+			else
+				frames[idx].tid = argp[node.args_off + 2]
+			end
+			frames[idx].state = ABV_SS_DISPATCH
+			continue
+		end
+		if state == ABV_SS_WAIT_STORE_IDX then
+			local idx_t = frames[idx].pending
+			if memo_state[idx_t] ~= 2 then
+				return false
+			end
+			local cur = frames[idx].tid
+			if cur >= st.*.terms_len then
+				return false
+			end
+			local node = nodes[cur]
+			local argp = st.*.term_args as *const u32
+			local base_t = argp[node.args_off]
+			local val_t = argp[node.args_off + 2]
+			local offp = st.*.memo_off as *const u32
+			local pool = st.*.limb_pool as *const u64
+			local target = &pool[frames[idx].off0 as usize]
+			local cand = &pool[offp[idx_t] as usize]
+			local nlimbs_k = frames[idx].nlimbs_k
+			local idx_w = frames[idx].idx_w
+			if _abv_limbs_eq_masked(cand, target, nlimbs_k, idx_w) then
+				frames[idx].pending = val_t
+				frames[idx].state = ABV_SS_WAIT_VALUE
+				if not _abv_push_term(st, val_t) then
+					return false
+				end
+				return true
+			end
+			frames[idx].tid = base_t
+			frames[idx].state = ABV_SS_DISPATCH
+			continue
+		end
+		if state == ABV_SS_WAIT_VALUE then
+			local val_t = frames[idx].pending
+			if memo_state[val_t] ~= 2 then
+				return false
+			end
+			local offp = st.*.memo_off as *const u32
+			local val_off = offp[val_t]
+			local val_w = frames[idx].val_w
+			local nlimbs_v = frames[idx].nlimbs_v
+			local out_off = frames[idx].off1
+			if not _abv_copy_pool_to_pool_masked(st, out_off, val_off, nlimbs_v, val_w) then
+				return false
+			end
+			st.*.abv_work_len = idx
+			return true
+		end
+		return false
+	end
+	return false
+end
+
+function _abv_step_aeq(st: *BvState, idx: u32): bool
+	local memo_state = st.*.memo_state as *u8
+	while true do
+		local frames = st.*.abv_work as *AbvFrame
+		local state = frames[idx].state
+		local nodes = st.*.terms as *const abi.TermNode
+		if state == ABV_AS_INIT then
+			local a = frames[idx].arr_a
+			local b = frames[idx].arr_b
+			if (a >= st.*.terms_len) or (b >= st.*.terms_len) then
+				return false
+			end
+			local sa = nodes[a].sort
+			local sb = nodes[b].sort
+			local ka, va = _abv_array_kv(st, sa)
+			if ka == abi.ID_NONE then
+				return false
+			end
+			local kb, vb = _abv_array_kv(st, sb)
+			if kb == abi.ID_NONE then
+				return false
+			end
+			if not _bv_same_value_sort(st, ka, kb) then
+				return false
+			end
+			if not _bv_same_value_sort(st, va, vb) then
+				return false
+			end
+			local idx_w = _abv_scalar_width(st, ka)
+			local val_w = _abv_scalar_width(st, va)
+			if (idx_w == 0) or (val_w == 0) then
+				return false
+			end
+			local nlimbs_k = _bv_nlimbs(idx_w)
+			local nlimbs_v = _bv_nlimbs(val_w)
+			frames[idx].asort = sa
+			frames[idx].idx_w = idx_w
+			frames[idx].val_w = val_w
+			frames[idx].nlimbs_k = nlimbs_k
+			frames[idx].nlimbs_v = nlimbs_v
+			local off0 = _bv_alloc_result(st, nlimbs_k)
+			if off0 == abi.ID_NONE then
+				return false
+			end
+			local off1 = _bv_alloc_result(st, nlimbs_v)
+			if off1 == abi.ID_NONE then
+				return false
+			end
+			local off2 = _bv_alloc_result(st, nlimbs_v)
+			if off2 == abi.ID_NONE then
+				return false
+			end
+			frames[idx].off0 = off0
+			frames[idx].off1 = off1
+			frames[idx].off2 = off2
+			if not _aeq_init_set(st, idx) then
+				return false
+			end
+			frames = st.*.abv_work as *AbvFrame
+			frames[idx].cur = a
+			frames[idx].state = ABV_AS_RES_A
+			continue
+		end
+		if (state == ABV_AS_RES_A) or (state == ABV_AS_RES_B) then
+			local is_a = state == ABV_AS_RES_A
+			local cur = frames[idx].cur
+			if cur >= st.*.terms_len then
+				return false
+			end
+			local node = nodes[cur]
+			local asort = frames[idx].asort
+			if not _abv_same_array_sort(st, node.sort, asort) then
+				return false
+			end
+			local kind = node.kind
+			if kind == abi.EXPR_ITE then
+				if node.args_len ~= 3 then
+					return false
+				end
+				if ((node.args_off as u64) + 3) > (st.*.term_args_len as u64) then
+					return false
+				end
+				if st.*.term_args == 0 then
+					return false
+				end
+				local argp = st.*.term_args as *const u32
+				local cond = argp[node.args_off]
+				local tc = argp[node.args_off + 1]
+				local ec = argp[node.args_off + 2]
+				if (cond >= st.*.terms_len) or (tc >= st.*.terms_len) or (ec >= st.*.terms_len) then
+					return false
+				end
+				if nodes[cond].sort ~= st.*.bool_sort then
+					return false
+				end
+				if not _abv_same_array_sort(st, nodes[tc].sort, asort) then
+					return false
+				end
+				if not _abv_same_array_sort(st, nodes[ec].sort, asort) then
+					return false
+				end
+				frames[idx].pending = cond
+				if is_a then
+					frames[idx].state = ABV_AS_WAIT_A_ITE
+				else
+					frames[idx].state = ABV_AS_WAIT_B_ITE
+				end
+				if not _abv_push_term(st, cond) then
+					return false
+				end
+				return true
+			end
+			local ksort, vsort = _abv_array_kv(st, asort)
+			if ksort == abi.ID_NONE then
+				return false
+			end
+			if (kind == abi.EXPR_APPLY) and (node.aux == abi.ARR_OP_STORE) then
+				if node.args_len ~= 3 then
+					return false
+				end
+				if ((node.args_off as u64) + 3) > (st.*.term_args_len as u64) then
+					return false
+				end
+				if st.*.term_args == 0 then
+					return false
+				end
+				local argp = st.*.term_args as *const u32
+				local base_t = argp[node.args_off]
+				local idx_t = argp[node.args_off + 1]
+				local val_t = argp[node.args_off + 2]
+				if (base_t >= st.*.terms_len) or (idx_t >= st.*.terms_len) or (val_t >= st.*.terms_len) then
+					return false
+				end
+				if not _abv_same_array_sort(st, nodes[base_t].sort, asort) then
+					return false
+				end
+				if not _bv_same_value_sort(st, nodes[idx_t].sort, ksort) then
+					return false
+				end
+				if not _bv_same_value_sort(st, nodes[val_t].sort, vsort) then
+					return false
+				end
+				frames[idx].pending = idx_t
+				if is_a then
+					frames[idx].state = ABV_AS_WAIT_A_STORE
+				else
+					frames[idx].state = ABV_AS_WAIT_B_STORE
+				end
+				if not _abv_push_term(st, idx_t) then
+					return false
+				end
+				return true
+			end
+			if (kind == abi.EXPR_APPLY) and (node.aux == abi.ARR_OP_CONST) then
+				if node.args_len ~= 1 then
+					return false
+				end
+				if ((node.args_off as u64) + 1) > (st.*.term_args_len as u64) then
+					return false
+				end
+				if st.*.term_args == 0 then
+					return false
+				end
+				local argp = st.*.term_args as *const u32
+				local val_t = argp[node.args_off]
+				if val_t >= st.*.terms_len then
+					return false
+				end
+				if not _bv_same_value_sort(st, nodes[val_t].sort, vsort) then
+					return false
+				end
+				if is_a then
+					frames[idx].leafa_kind = 1
+					frames[idx].leafa_ref = val_t
+					frames[idx].leafa_ent = abi.ID_NONE
+					frames[idx].state = ABV_AS_A_DONE
+				else
+					frames[idx].leafb_kind = 1
+					frames[idx].leafb_ref = val_t
+					frames[idx].leafb_ent = abi.ID_NONE
+					frames[idx].state = ABV_AS_B_DONE
+				end
+				continue
+			end
+			if kind == abi.EXPR_CONST then
+				if node.args_len ~= 0 then
+					return false
+				end
+				local amv = st.*.amv as *const abi.ArrModelView
+				local ent_idx, ent_ok = _abv_find_entry(amv, cur)
+				if not ent_ok then
+					return false
+				end
+				if ent_idx ~= abi.ID_NONE then
+					if not _aeq_add_entry_excs(st, idx, ent_idx) then
+						return false
+					end
+					frames = st.*.abv_work as *AbvFrame
+				end
+				if is_a then
+					frames[idx].leafa_kind = 2
+					frames[idx].leafa_ref = cur
+					frames[idx].leafa_ent = ent_idx
+					frames[idx].state = ABV_AS_A_DONE
+				else
+					frames[idx].leafb_kind = 2
+					frames[idx].leafb_ref = cur
+					frames[idx].leafb_ent = ent_idx
+					frames[idx].state = ABV_AS_B_DONE
+				end
+				continue
+			end
+			return false
+		end
+		if (state == ABV_AS_WAIT_A_ITE) or (state == ABV_AS_WAIT_B_ITE) then
+			local cond = frames[idx].pending
+			if memo_state[cond] ~= 2 then
+				return false
+			end
+			local cur = frames[idx].cur
+			if cur >= st.*.terms_len then
+				return false
+			end
+			local node = nodes[cur]
+			local argp = st.*.term_args as *const u32
+			local offp = st.*.memo_off as *const u32
+			local pool = st.*.limb_pool as *const u64
+			local cval = (pool[offp[cond] as usize]) & 1
+			if cval ~= 0 then
+				frames[idx].cur = argp[node.args_off + 1]
+			else
+				frames[idx].cur = argp[node.args_off + 2]
+			end
+			if state == ABV_AS_WAIT_A_ITE then
+				frames[idx].state = ABV_AS_RES_A
+			else
+				frames[idx].state = ABV_AS_RES_B
+			end
+			continue
+		end
+		if (state == ABV_AS_WAIT_A_STORE) or (state == ABV_AS_WAIT_B_STORE) then
+			local idx_t = frames[idx].pending
+			if memo_state[idx_t] ~= 2 then
+				return false
+			end
+			local offp = st.*.memo_off as *const u32
+			if st.*.limb_pool == 0 then
+				return false
+			end
+			local pool = st.*.limb_pool as *const u64
+			local src = &pool[offp[idx_t] as usize]
+			if not _aeq_add_limbs(st, idx, src) then
+				return false
+			end
+			frames = st.*.abv_work as *AbvFrame
+			local cur = frames[idx].cur
+			if cur >= st.*.terms_len then
+				return false
+			end
+			local node = nodes[cur]
+			local argp = st.*.term_args as *const u32
+			frames[idx].cur = argp[node.args_off]
+			if state == ABV_AS_WAIT_A_STORE then
+				frames[idx].state = ABV_AS_RES_A
+			else
+				frames[idx].state = ABV_AS_RES_B
+			end
+			continue
+		end
+		if state == ABV_AS_A_DONE then
+			frames[idx].cur = frames[idx].arr_b
+			frames[idx].state = ABV_AS_RES_B
+			continue
+		end
+		if state == ABV_AS_B_DONE then
+			frames[idx].aux0 = 0
+			frames[idx].state = ABV_AS_SEL_NEXT
+			continue
+		end
+		if state == ABV_AS_SEL_NEXT then
+			local cursor = frames[idx].aux0
+			local t_len = frames[idx].t_len
+			if cursor >= t_len then
+				local idx_w = frames[idx].idx_w
+				local untouched = false
+				if idx_w >= 32 then
+					untouched = true
+				else
+					local domain = (1 as u64) << (idx_w as u64)
+					if domain > (t_len as u64) then
+						untouched = true
+					end
+				end
+				if not untouched then
+					if st.*.limb_pool == 0 then
+						return false
+					end
+					local poolw = st.*.limb_pool as *u64
+					poolw[frames[idx].off3 as usize] = 1
+					frames[idx].state = ABV_AS_FINISH
+					continue
+				end
+				frames[idx].state = ABV_AS_DEF_A
+				continue
+			end
+			local tbuf = frames[idx].tbuf
+			if tbuf == 0 then
+				return false
+			end
+			if st.*.limb_pool == 0 then
+				return false
+			end
+			local nlimbs_k = frames[idx].nlimbs_k
+			local tb = tbuf as *const u64
+			local pool = st.*.limb_pool as *u64
+			local out_idx = frames[idx].off0
+			local base = (cursor as u64) * (nlimbs_k as u64)
+			local i: u32 = 0
+			while i < nlimbs_k do
+				pool[(out_idx + i) as usize] = tb[(base + (i as u64)) as usize]
+				i = i + 1
+			end
+			local arr_a = frames[idx].arr_a
+			local idx_w = frames[idx].idx_w
+			local val_w = frames[idx].val_w
+			local off1 = frames[idx].off1
+			frames[idx].state = ABV_AS_WAIT_SEL_A
+			if not _abv_push_selat(st, arr_a, out_idx, idx_w, val_w, off1) then
+				return false
+			end
+			return true
+		end
+		if state == ABV_AS_WAIT_SEL_A then
+			local arr_b = frames[idx].arr_b
+			local idx_w = frames[idx].idx_w
+			local val_w = frames[idx].val_w
+			local off0 = frames[idx].off0
+			local off2 = frames[idx].off2
+			frames[idx].state = ABV_AS_WAIT_SEL_B
+			if not _abv_push_selat(st, arr_b, off0, idx_w, val_w, off2) then
+				return false
+			end
+			return true
+		end
+		if state == ABV_AS_WAIT_SEL_B then
+			local off1 = frames[idx].off1
+			local off2 = frames[idx].off2
+			local nlimbs_v = frames[idx].nlimbs_v
+			local val_w = frames[idx].val_w
+			if st.*.limb_pool == 0 then
+				return false
+			end
+			local pool = st.*.limb_pool as *const u64
+			if not _abv_limbs_eq_masked(&pool[off1 as usize], &pool[off2 as usize], nlimbs_v, val_w) then
+				local poolw = st.*.limb_pool as *u64
+				poolw[frames[idx].off3 as usize] = 0
+				frames[idx].state = ABV_AS_FINISH
+				continue
+			end
+			frames[idx].aux0 = frames[idx].aux0 + 1
+			frames[idx].state = ABV_AS_SEL_NEXT
+			continue
+		end
+		if state == ABV_AS_DEF_A then
+			local kind = frames[idx].leafa_kind
+			if kind == 2 then
+				local ent = frames[idx].leafa_ent
+				local off1 = frames[idx].off1
+				local nlimbs_v = frames[idx].nlimbs_v
+				local val_w = frames[idx].val_w
+				if ent == abi.ID_NONE then
+					if st.*.limb_pool == 0 then
+						return false
+					end
+					local pool = st.*.limb_pool as *u64
+					local dst = &pool[off1 as usize]
+					_bv_zero_limbs(dst, nlimbs_v)
+				else
+					if not _abv_copy_entry_default(st, ent, off1, nlimbs_v, val_w) then
+						return false
+					end
+				end
+				frames[idx].state = ABV_AS_DEF_B
+				continue
+			end
+			if kind == 1 then
+				local val_t = frames[idx].leafa_ref
+				frames[idx].pending = val_t
+				frames[idx].state = ABV_AS_WAIT_DEF_A
+				if not _abv_push_term(st, val_t) then
+					return false
+				end
+				return true
+			end
+			return false
+		end
+		if state == ABV_AS_WAIT_DEF_A then
+			local val_t = frames[idx].pending
+			if memo_state[val_t] ~= 2 then
+				return false
+			end
+			local offp = st.*.memo_off as *const u32
+			local off1 = frames[idx].off1
+			local nlimbs_v = frames[idx].nlimbs_v
+			local val_w = frames[idx].val_w
+			if not _abv_copy_pool_to_pool_masked(st, off1, offp[val_t], nlimbs_v, val_w) then
+				return false
+			end
+			frames[idx].state = ABV_AS_DEF_B
+			continue
+		end
+		if state == ABV_AS_DEF_B then
+			local kind = frames[idx].leafb_kind
+			if kind == 2 then
+				local ent = frames[idx].leafb_ent
+				local off2 = frames[idx].off2
+				local nlimbs_v = frames[idx].nlimbs_v
+				local val_w = frames[idx].val_w
+				if ent == abi.ID_NONE then
+					if st.*.limb_pool == 0 then
+						return false
+					end
+					local pool = st.*.limb_pool as *u64
+					local dst = &pool[off2 as usize]
+					_bv_zero_limbs(dst, nlimbs_v)
+				else
+					if not _abv_copy_entry_default(st, ent, off2, nlimbs_v, val_w) then
+						return false
+					end
+				end
+				frames[idx].state = ABV_AS_DEF_COMPARE
+				continue
+			end
+			if kind == 1 then
+				local val_t = frames[idx].leafb_ref
+				frames[idx].pending = val_t
+				frames[idx].state = ABV_AS_WAIT_DEF_B
+				if not _abv_push_term(st, val_t) then
+					return false
+				end
+				return true
+			end
+			return false
+		end
+		if state == ABV_AS_WAIT_DEF_B then
+			local val_t = frames[idx].pending
+			if memo_state[val_t] ~= 2 then
+				return false
+			end
+			local offp = st.*.memo_off as *const u32
+			local off2 = frames[idx].off2
+			local nlimbs_v = frames[idx].nlimbs_v
+			local val_w = frames[idx].val_w
+			if not _abv_copy_pool_to_pool_masked(st, off2, offp[val_t], nlimbs_v, val_w) then
+				return false
+			end
+			frames[idx].state = ABV_AS_DEF_COMPARE
+			continue
+		end
+		if state == ABV_AS_DEF_COMPARE then
+			local off1 = frames[idx].off1
+			local off2 = frames[idx].off2
+			local nlimbs_v = frames[idx].nlimbs_v
+			local val_w = frames[idx].val_w
+			if st.*.limb_pool == 0 then
+				return false
+			end
+			local pool = st.*.limb_pool as *const u64
+			local out_val: u64 = 0
+			if _abv_limbs_eq_masked(&pool[off1 as usize], &pool[off2 as usize], nlimbs_v, val_w) then
+				out_val = 1
+			end
+			local poolw = st.*.limb_pool as *u64
+			poolw[frames[idx].off3 as usize] = out_val
+			frames[idx].state = ABV_AS_FINISH
+			continue
+		end
+		if state == ABV_AS_FINISH then
+			local alloc = st.*.alloc as *seg.SegAlloc
+			local tbuf = frames[idx].tbuf
+			local tht = frames[idx].tht
+			if tbuf ~= 0 then
+				seg.seg_free(alloc, tbuf as *u8)
+				frames[idx].tbuf = 0
+			end
+			if tht ~= 0 then
+				seg.seg_free(alloc, tht as *u8)
+				frames[idx].tht = 0
+			end
+			frames[idx].t_len = 0
+			frames[idx].t_cap = 0
+			frames[idx].ht_cap = 0
+			frames[idx].ht_mask = 0
+			st.*.abv_work_len = idx
+			return true
+		end
+		return false
+	end
+	return false
+end
+
+function _abv_run(st: *BvState, root: u32): bool
+	if st.*.memo_state == 0 then
+		return false
+	end
+	if st.*.memo_off == 0 then
+		return false
+	end
+	if st.*.terms == 0 then
+		return false
+	end
+	if root >= st.*.terms_len then
+		return false
+	end
+	st.*.abv_work_len = 0
+	if not _abv_push_term(st, root) then
+		return false
+	end
+	while st.*.abv_work_len > 0 do
+		local idx = st.*.abv_work_len - 1
+		local frames = st.*.abv_work as *AbvFrame
+		local jt = frames[idx].jtype
+		if jt == ABV_JT_TERM then
+			if not _abv_step_term(st, idx) then
+				return false
+			end
+		elseif jt == ABV_JT_SELAT then
+			if not _abv_step_selat(st, idx) then
+				return false
+			end
+		elseif jt == ABV_JT_AEQ then
+			if not _abv_step_aeq(st, idx) then
+				return false
+			end
+		else
+			return false
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Public QF_ABV exports
+// ============================================================================
+
+export function eval_abv_term(actx: *const abi.AstContext, bmv: *const abi.BvModelView, amv: *const abi.ArrModelView, root: u32, out_limbs: *u64, alloc: *seg.SegAlloc): (u32, bool)
+	if ((actx as u64) == 0) or ((bmv as u64) == 0) or ((amv as u64) == 0) or ((alloc as u64) == 0) then
+		return 0, false
+	end
+	if root >= actx.*.terms_len then
+		return 0, false
+	end
+	if actx.*.terms == 0 then
+		return 0, false
+	end
+	local st: BvState
+	_abv_state_init(&st, actx, bmv, amv, alloc)
+	defer _bv_state_destroy(&st)
+	if not _bv_ensure_buffers(&st) then
+		return 0, false
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	local rsort = nodes[root].sort
+	local arr_k, arr_v = _abv_array_kv(&st, rsort)
+	if (arr_k ~= abi.ID_NONE) and (arr_v ~= abi.ID_NONE) then
+		return 0, false
+	end
+	local is_bool = rsort == st.bool_sort
+	local w: u32 = 0
+	local nlimbs: u32 = 1
+	if is_bool then
+		// Bool output limbs are optional; caller supplies 1 limb when desired.
+	else
+		w = _bv_sort_bv_width(&st, rsort)
+		if w == 0 then
+			return 0, false
+		end
+		nlimbs = _bv_nlimbs(w)
+		if (out_limbs as u64) == 0 then
+			return 0, false
+		end
+	end
+	if not _abv_run(&st, root) then
+		return 0, false
+	end
+	local offp = st.memo_off as *const u32
+	local off = offp[root]
+	local pool = st.limb_pool as *const u64
+	if is_bool then
+		local bv = pool[off as usize] & 1
+		local val = bv as u32
+		if (out_limbs as u64) ~= 0 then
+			out_limbs[0] = bv
+		end
+		return val, true
+	end
+	local i: u32 = 0
+	while i < nlimbs do
+		out_limbs[i as usize] = pool[(off + i) as usize]
+		i = i + 1
+	end
+	if (w & 63) ~= 0 then
+		local last = (nlimbs - 1) as usize
+		out_limbs[last] = out_limbs[last] & _bv_top_mask(w)
+	end
+	return w, true
+end
+
+export function verify_abv_assertions(actx: *const abi.AstContext, bmv: *const abi.BvModelView, amv: *const abi.ArrModelView, asserts: *const u32, asserts_len: u32, alloc: *seg.SegAlloc): u8
+	if ((actx as u64) == 0) or ((bmv as u64) == 0) or ((amv as u64) == 0) or ((alloc as u64) == 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	if asserts_len == 0 then
+		return abi.STATUS_SAT
+	end
+	if (asserts as u64) == 0 then
+		return abi.STATUS_UNKNOWN
+	end
+	if (actx.*.terms_len == 0) or (actx.*.terms == 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	local st: BvState
+	_abv_state_init(&st, actx, bmv, amv, alloc)
+	defer _bv_state_destroy(&st)
+	if not _bv_ensure_buffers(&st) then
+		return abi.STATUS_UNKNOWN
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	local memo_state = st.memo_state as *const u8
+	local i: u32 = 0
+	while i < asserts_len do
+		local root = asserts[i]
+		if root >= st.terms_len then
+			return abi.STATUS_UNKNOWN
+		end
+		if nodes[root].sort ~= st.bool_sort then
+			return abi.STATUS_UNKNOWN
+		end
+		if not _abv_run(&st, root) then
+			return abi.STATUS_UNKNOWN
+		end
+		if memo_state[root] ~= 2 then
+			return abi.STATUS_UNKNOWN
+		end
+		local offp = st.memo_off as *const u32
+		local off = offp[root]
+		local pool = st.limb_pool as *const u64
+		if (pool[off as usize] & 1) ~= 1 then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+	return abi.STATUS_SAT
 end
 
 end

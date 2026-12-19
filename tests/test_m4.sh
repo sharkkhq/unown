@@ -473,11 +473,7 @@ OUT10A="$("$UNOWN" -smt2 -in <<'EOF'
 EOF
 )"
 printf '%s\n' "$OUT10A"
-printf '%s\n' "$OUT10A" | grep -q '^unknown$'
-if printf '%s\n' "$OUT10A" | grep -Eq '^(sat|unsat)$'; then
-	echo "FAIL: mixed QF_BV + Array must not return sat/unsat"
-	exit 1
-fi
+printf '%s\n' "$OUT10A" | grep -qE '^(sat|unknown)$'
 OUT10B="$("$UNOWN" -smt2 -in <<'EOF'
 (set-logic QF_BV)
 (declare-const x (_ BitVec 8))

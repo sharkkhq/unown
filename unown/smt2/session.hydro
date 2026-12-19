@@ -20,6 +20,7 @@ import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/theory/bus.asm" as tbus
 import "build/asm/unown/theory/bv_blast.asm" as bvb
+import "build/asm/unown/theory/array.asm" as tarr
 
 const MAX_ITEMS: u32 = 0x1fffffff
 const SAT_TRUE_LIT: u32 = 0
@@ -88,6 +89,9 @@ function _init_drat(sess: *abi.SmtSession): bool
 	if sess.*.bv ~= 0 then
 		bvb.set_drat_log(sess.*.bv as *abi.BvState, log_ptr as *abi.ClauseLog)
 	end
+	if sess.*.arr ~= 0 then
+		tarr.set_drat_log(sess.*.arr as *abi.ArrState, log_ptr as *abi.ClauseLog)
+	end
 	return true
 end
 
@@ -95,6 +99,9 @@ function _free_drat(sess: *abi.SmtSession)
 	local a = sess.*.alloc as *seg.SegAlloc
 	if (a as u64) == 0 then
 		return
+	end
+	if sess.*.arr ~= 0 then
+		tarr.set_drat_log(sess.*.arr as *abi.ArrState, 0 as *abi.ClauseLog)
 	end
 	if sess.*.bv ~= 0 then
 		bvb.set_drat_log(sess.*.bv as *abi.BvState, 0 as *abi.ClauseLog)
@@ -172,6 +179,18 @@ export function init(sess: *abi.SmtSession, alloc: *seg.SegAlloc, out: *abi.OutB
 	end
 	sess.*.bv = bv_ptr as u64
 
+	local arr_ptr = seg.seg_alloc(alloc, sizeof(abi.ArrState))
+	if (arr_ptr as u64) == 0 then
+		destroy(sess)
+		return false
+	end
+	if not tarr.init(arr_ptr as *abi.ArrState, alloc, actx, sctx, bv_ptr as *abi.BvState) then
+		seg.seg_free(alloc, arr_ptr)
+		destroy(sess)
+		return false
+	end
+	sess.*.arr = arr_ptr as u64
+
 	if not _init_sat_const(sess) then
 		destroy(sess)
 		return false
@@ -210,6 +229,10 @@ export function destroy(sess: *abi.SmtSession)
 		return
 	end
 	_free_drat(sess)
+	if sess.*.arr ~= 0 then
+		tarr.destroy(sess.*.arr as *abi.ArrState)
+		seg.seg_free(a, sess.*.arr as *u8)
+	end
 	if sess.*.bv ~= 0 then
 		bvb.destroy(sess.*.bv as *abi.BvState)
 		seg.seg_free(a, sess.*.bv as *u8)
@@ -282,6 +305,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	sess.*.non_bool_cnt = 0
 	sess.*.non_uf_cnt = 0
 	sess.*.non_bv_cnt = 0
+	sess.*.non_abv_cnt = 0
 	sess.*.encoded_trail_len = 0
 	sess.*.last_assumps_len = 0
 	sess.*.last_status = abi.STATUS_UNKNOWN
@@ -313,6 +337,9 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 			sess.*.oom = 1
 			return false
 		end
+	end
+	if sess.*.arr ~= 0 then
+		tarr.reset(sess.*.arr as *abi.ArrState)
 	end
 	_free_drat(sess)
 	sat.destroy(sctx)
@@ -728,6 +755,7 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 	local sctx = sess.*.sat as *abi.SatSolver
 	local bus = sess.*.bus as *abi.TheoryBus
 	local bv = sess.*.bv as *abi.BvState
+	local arr = sess.*.arr as *abi.ArrState
 	if (sess.*.oom ~= 0) or (root >= actx.*.terms_len) then
 		return abi.LIT_NONE
 	end
@@ -797,6 +825,98 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 					end
 					continue
 				elseif (kind == abi.EXPR_ITE) or ((kind == abi.EXPR_APPLY) and (nd.aux >= abi.BV_OP_MIN) and (nd.aux <= abi.BV_OP_MAX)) then
+					local need_stk = stk_len + 1 + nd.args_len
+					if need_stk > stk_cap then
+						local ncap = stk_cap
+						while ncap < need_stk do
+							if ncap > (MAX_ITEMS >> 1) then
+								sess.*.oom = 1
+								return abi.LIT_NONE
+							end
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+						if (np as u64) == 0 then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+						stk_ptr = np
+						stk_cap = ncap
+					end
+					stk = stk_ptr as *u32
+					stk[stk_len * 2] = tid
+					stk[stk_len * 2 + 1] = 3
+					stk_len = stk_len + 1
+					local k: u32 = 0
+					while k < nd.args_len do
+						local cid = targs[nd.args_off + k]
+						stk[stk_len * 2] = cid
+						if terms[cid].sort == bs then
+							stk[stk_len * 2 + 1] = 0
+						else
+							stk[stk_len * 2 + 1] = 2
+						end
+						stk_len = stk_len + 1
+						k = k + 1
+					end
+					continue
+				elseif (kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_SELECT) and (nd.args_len == 2) then
+					local a_tid = targs[nd.args_off]
+					local i_tid = targs[nd.args_off + 1]
+					local resolved, simp_arr = tarr.try_static_select(arr, a_tid, i_tid)
+					local need_stk = stk_len + 3
+					if need_stk > stk_cap then
+						local ncap = stk_cap
+						while ncap < need_stk do
+							if ncap > (MAX_ITEMS >> 1) then
+								sess.*.oom = 1
+								return abi.LIT_NONE
+							end
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+						if (np as u64) == 0 then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+						stk_ptr = np
+						stk_cap = ncap
+					end
+					stk = stk_ptr as *u32
+					stk[stk_len * 2] = tid
+					stk[stk_len * 2 + 1] = 3
+					stk_len = stk_len + 1
+					if resolved ~= abi.ID_NONE then
+						stk[stk_len * 2] = resolved
+						stk[stk_len * 2 + 1] = 2
+						stk_len = stk_len + 1
+					else
+						stk[stk_len * 2] = simp_arr
+						stk[stk_len * 2 + 1] = 2
+						stk_len = stk_len + 1
+						stk[stk_len * 2] = i_tid
+						if terms[i_tid].sort == bs then
+							stk[stk_len * 2 + 1] = 0
+						else
+							stk[stk_len * 2 + 1] = 2
+						end
+						stk_len = stk_len + 1
+					end
+					continue
+				else
+					return abi.LIT_NONE
+				end
+			elseif skind == abi.SORT_ARRAY then
+				if tarr.has_node(arr, tid) then
+					continue
+				end
+				if kind == abi.EXPR_CONST then
+					if not tarr.register_arr_term(arr, tid, abi.LIT_NONE) then
+						sess.*.oom = 1
+						return abi.LIT_NONE
+					end
+					continue
+				elseif (kind == abi.EXPR_ITE) or ((kind == abi.EXPR_APPLY) and ((nd.aux == abi.ARR_OP_STORE) or (nd.aux == abi.ARR_OP_CONST))) then
 					local need_stk = stk_len + 1 + nd.args_len
 					if need_stk > stk_cap then
 						local ncap = stk_cap
@@ -915,6 +1035,53 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 						return abi.LIT_NONE
 					end
 					continue
+				elseif (kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_SELECT) and (nd.args_len == 2) then
+					local a_tid = targs[nd.args_off]
+					local i_tid = targs[nd.args_off + 1]
+					local resolved, simp_arr = tarr.try_static_select(arr, a_tid, i_tid)
+					if resolved ~= abi.ID_NONE then
+						if not bvb.blast_alias(bv, tid, resolved, w) then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+					else
+						if not bvb.blast_const(bv, tid, w) then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+						if not tarr.register_select(arr, tid, simp_arr, i_tid) then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+					end
+					continue
+				else
+					return abi.LIT_NONE
+				end
+			elseif sorts[nd.sort].kind == abi.SORT_ARRAY then
+				if tarr.has_node(arr, tid) then
+					continue
+				end
+				if kind == abi.EXPR_ITE then
+					if nd.args_len ~= 3 then
+						return abi.LIT_NONE
+					end
+					local ttl_i = sess.*.term_to_lit as *const u32
+					local lc = ttl_i[targs[nd.args_off]]
+					if lc == abi.LIT_NONE then
+						return abi.LIT_NONE
+					end
+					if not tarr.register_arr_term(arr, tid, lc) then
+						sess.*.oom = 1
+						return abi.LIT_NONE
+					end
+					continue
+				elseif (kind == abi.EXPR_APPLY) and ((nd.aux == abi.ARR_OP_STORE) or (nd.aux == abi.ARR_OP_CONST)) then
+					if not tarr.register_arr_term(arr, tid, abi.LIT_NONE) then
+						sess.*.oom = 1
+						return abi.LIT_NONE
+					end
+					continue
 				else
 					return abi.LIT_NONE
 				end
@@ -991,6 +1158,56 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 		end
 
 		if mode == 0 then
+			if (kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_SELECT) and (nd.args_len == 2) then
+				local a_tid = targs[nd.args_off]
+				local i_tid = targs[nd.args_off + 1]
+				local resolved, simp_arr = tarr.try_static_select(arr, a_tid, i_tid)
+				local need_stk = stk_len + 3
+				if need_stk > stk_cap then
+					local ncap = stk_cap
+					while ncap < need_stk do
+						if ncap > (MAX_ITEMS >> 1) then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+						ncap = ncap * 2
+					end
+					local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+					if (np as u64) == 0 then
+						sess.*.oom = 1
+						return abi.LIT_NONE
+					end
+					stk_ptr = np
+					stk_cap = ncap
+				end
+				stk = stk_ptr as *u32
+				stk[stk_len * 2] = tid
+				stk[stk_len * 2 + 1] = 1
+				stk_len = stk_len + 1
+				if resolved ~= abi.ID_NONE then
+					if ttl[resolved] == abi.LIT_NONE then
+						stk[stk_len * 2] = resolved
+						stk[stk_len * 2 + 1] = 0
+						stk_len = stk_len + 1
+					end
+				else
+					stk[stk_len * 2] = simp_arr
+					stk[stk_len * 2 + 1] = 2
+					stk_len = stk_len + 1
+					if terms[i_tid].sort == bs then
+						if ttl[i_tid] == abi.LIT_NONE then
+							stk[stk_len * 2] = i_tid
+							stk[stk_len * 2 + 1] = 0
+							stk_len = stk_len + 1
+						end
+					else
+						stk[stk_len * 2] = i_tid
+						stk[stk_len * 2 + 1] = 2
+						stk_len = stk_len + 1
+					end
+				end
+				continue
+			end
 			local need_stk = stk_len + 1 + nd.args_len
 			if need_stk > stk_cap then
 				local ncap = stk_cap
@@ -1261,7 +1478,11 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				local bw = sorts[csort].param0
 				if nd.args_len == 2 then
 					lit_out = bvb.blast_eq(bv, targs[nd.args_off], targs[nd.args_off + 1], bw)
-					if lit_out == abi.LIT_NONE then
+					terms = actx.*.terms as *const abi.TermNode
+					targs = actx.*.term_args as *const u32
+					sorts = actx.*.sorts as *const abi.SortNode
+					nd = terms[tid]
+					if (lit_out == abi.LIT_NONE) or (not _ensure_term_to_lit(sess, actx.*.terms_len)) then
 						sess.*.oom = 1
 						return abi.LIT_NONE
 					end
@@ -1296,7 +1517,76 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 					local k: u32 = 0
 					while k < pairs do
 						local eq_l = bvb.blast_eq(bv, targs[nd.args_off + k], targs[nd.args_off + k + 1], bw)
-						if eq_l == abi.LIT_NONE then
+						terms = actx.*.terms as *const abi.TermNode
+						targs = actx.*.term_args as *const u32
+						sorts = actx.*.sorts as *const abi.SortNode
+						nd = terms[tid]
+						if (eq_l == abi.LIT_NONE) or (not _ensure_term_to_lit(sess, actx.*.terms_len)) then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+						if not _add_c2(sess, g ^ 1, eq_l) then
+							return abi.LIT_NONE
+						end
+						big[k + 1] = eq_l ^ 1
+						k = k + 1
+					end
+					if not _sat_add(sess, big, need_big) then
+						return abi.LIT_NONE
+					end
+					lit_out = g
+				end
+			elseif sorts[csort].kind == abi.SORT_ARRAY then
+				if nd.args_len == 2 then
+					local lhs_a = targs[nd.args_off]
+					local rhs_a = targs[nd.args_off + 1]
+					lit_out = tarr.get_arr_eq_lit(arr, lhs_a, rhs_a)
+					terms = actx.*.terms as *const abi.TermNode
+					targs = actx.*.term_args as *const u32
+					sorts = actx.*.sorts as *const abi.SortNode
+					nd = terms[tid]
+					if (lit_out == abi.LIT_NONE) or (not _ensure_term_to_lit(sess, actx.*.terms_len)) then
+						sess.*.oom = 1
+						return abi.LIT_NONE
+					end
+				else
+					local v = sat.new_var(sctx)
+					if v == abi.LIT_NONE then
+						sess.*.oom = 1
+						return abi.LIT_NONE
+					end
+					local g = v << 1
+					local pairs = nd.args_len - 1
+					local need_big = pairs + 1
+					if need_big > big_cap then
+						local ncap = big_cap
+						while ncap < need_big do
+							if ncap > (MAX_ITEMS >> 1) then
+								ncap = need_big
+								break
+							end
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, big_ptr, (ncap as usize) * 4)
+						if (np as u64) == 0 then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+						big_ptr = np
+						big_cap = ncap
+					end
+					local big = big_ptr as *u32
+					big[0] = g
+					local k: u32 = 0
+					while k < pairs do
+						local lhs_a = targs[nd.args_off + k]
+						local rhs_a = targs[nd.args_off + k + 1]
+						local eq_l = tarr.get_arr_eq_lit(arr, lhs_a, rhs_a)
+						terms = actx.*.terms as *const abi.TermNode
+						targs = actx.*.term_args as *const u32
+						sorts = actx.*.sorts as *const abi.SortNode
+						nd = terms[tid]
+						if (eq_l == abi.LIT_NONE) or (not _ensure_term_to_lit(sess, actx.*.terms_len)) then
 							sess.*.oom = 1
 							return abi.LIT_NONE
 						end
@@ -1395,7 +1685,11 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				local bw = sorts[csort].param0
 				if nd.args_len == 2 then
 					local eq_l = bvb.blast_eq(bv, targs[nd.args_off], targs[nd.args_off + 1], bw)
-					if eq_l == abi.LIT_NONE then
+					terms = actx.*.terms as *const abi.TermNode
+					targs = actx.*.term_args as *const u32
+					sorts = actx.*.sorts as *const abi.SortNode
+					nd = terms[tid]
+					if (eq_l == abi.LIT_NONE) or (not _ensure_term_to_lit(sess, actx.*.terms_len)) then
 						sess.*.oom = 1
 						return abi.LIT_NONE
 					end
@@ -1456,12 +1750,114 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 						local pidx: u32 = 1
 						local pi: u32 = 0
 						while pi < nd.args_len do
-							local ti = targs[nd.args_off + pi]
 							local pj: u32 = pi + 1
 							while pj < nd.args_len do
+								local ti = targs[nd.args_off + pi]
 								local tj = targs[nd.args_off + pj]
 								local eq_l = bvb.blast_eq(bv, ti, tj, bw)
-								if eq_l == abi.LIT_NONE then
+								terms = actx.*.terms as *const abi.TermNode
+								targs = actx.*.term_args as *const u32
+								sorts = actx.*.sorts as *const abi.SortNode
+								nd = terms[tid]
+								if (eq_l == abi.LIT_NONE) or (not _ensure_term_to_lit(sess, actx.*.terms_len)) then
+									sess.*.oom = 1
+									return abi.LIT_NONE
+								end
+								if not _add_c2(sess, g ^ 1, eq_l ^ 1) then
+									return abi.LIT_NONE
+								end
+								big[pidx] = eq_l
+								pidx = pidx + 1
+								pj = pj + 1
+							end
+							pi = pi + 1
+						end
+						if not _sat_add(sess, big, need_big) then
+							return abi.LIT_NONE
+						end
+						lit_out = g
+					end
+				end
+			elseif sorts[csort].kind == abi.SORT_ARRAY then
+				if nd.args_len == 2 then
+					local lhs_a = targs[nd.args_off]
+					local rhs_a = targs[nd.args_off + 1]
+					local eq_l = tarr.get_arr_eq_lit(arr, lhs_a, rhs_a)
+					terms = actx.*.terms as *const abi.TermNode
+					targs = actx.*.term_args as *const u32
+					sorts = actx.*.sorts as *const abi.SortNode
+					nd = terms[tid]
+					if (eq_l == abi.LIT_NONE) or (not _ensure_term_to_lit(sess, actx.*.terms_len)) then
+						sess.*.oom = 1
+						return abi.LIT_NONE
+					end
+					lit_out = eq_l ^ 1
+				else
+					local n_u64 = nd.args_len as u64
+					local pairs_u64 = (n_u64 * (n_u64 - 1)) >> 1
+					if (pairs_u64 + 1) > (MAX_ITEMS as u64) then
+						sess.*.oom = 1
+						return abi.LIT_NONE
+					end
+					local need_big = (pairs_u64 as u32) + 1
+					local dup = false
+					local di: u32 = 0
+					while di < nd.args_len do
+						local ti = targs[nd.args_off + di]
+						local dj: u32 = di + 1
+						while dj < nd.args_len do
+							if ti == targs[nd.args_off + dj] then
+								dup = true
+								break
+							end
+							dj = dj + 1
+						end
+						if dup then
+							break
+						end
+						di = di + 1
+					end
+					if dup then
+						lit_out = SAT_FALSE_LIT
+					else
+						local v = sat.new_var(sctx)
+						if v == abi.LIT_NONE then
+							sess.*.oom = 1
+							return abi.LIT_NONE
+						end
+						local g = v << 1
+						if need_big > big_cap then
+							local ncap = big_cap
+							while ncap < need_big do
+								if ncap > (MAX_ITEMS >> 1) then
+									ncap = need_big
+									break
+								end
+								ncap = ncap * 2
+							end
+							local np = seg.seg_realloc(a, big_ptr, (ncap as usize) * 4)
+							if (np as u64) == 0 then
+								sess.*.oom = 1
+								return abi.LIT_NONE
+							end
+							big_ptr = np
+							big_cap = ncap
+						end
+						local big = big_ptr as *u32
+						big[0] = g
+						local pidx: u32 = 1
+						local pi: u32 = 0
+						while pi < nd.args_len do
+							local pj: u32 = pi + 1
+							while pj < nd.args_len do
+								local ti = targs[nd.args_off + pi]
+								local tj = targs[nd.args_off + pj]
+								local eq_l = tarr.get_arr_eq_lit(arr, ti, tj)
+								terms = actx.*.terms as *const abi.TermNode
+								targs = actx.*.term_args as *const u32
+								sorts = actx.*.sorts as *const abi.SortNode
+								nd = terms[tid]
+								if (eq_l == abi.LIT_NONE) or (not _ensure_term_to_lit(sess, actx.*.terms_len)) then
 									sess.*.oom = 1
 									return abi.LIT_NONE
 								end
@@ -1628,6 +2024,24 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				sess.*.oom = 1
 				return abi.LIT_NONE
 			end
+		elseif (kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_SELECT) and (nd.args_len == 2) then
+			local a_tid = targs[nd.args_off]
+			local i_tid = targs[nd.args_off + 1]
+			local resolved, simp_arr = tarr.try_static_select(arr, a_tid, i_tid)
+			if resolved ~= abi.ID_NONE then
+				lit_out = ttl[resolved]
+			else
+				local v = sat.new_var(sctx)
+				if v == abi.LIT_NONE then
+					sess.*.oom = 1
+					return abi.LIT_NONE
+				end
+				lit_out = v << 1
+				if not tarr.register_select(arr, tid, simp_arr, i_tid) then
+					sess.*.oom = 1
+					return abi.LIT_NONE
+				end
+			end
 		elseif (kind == abi.EXPR_APPLY) and (nd.aux == 0) then
 			if not _bridge_bool_args(sess, &nd) then
 				return abi.LIT_NONE
@@ -1689,6 +2103,7 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 	local sctx = sess.*.sat as *abi.SatSolver
 	local bus = sess.*.bus as *abi.TheoryBus
 	local bv = sess.*.bv as *abi.BvState
+	local arr_st = sess.*.arr as *abi.ArrState
 	local i: u32 = 0
 	while i < levels do
 		if not _grow_arr(a, &sess.*.scopes, &sess.*.scopes_cap, sess.*.scopes_len + 1, sizeof(abi.ScopeFrame)) then
@@ -1710,6 +2125,13 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 			sess.*.oom = 1
 			return false
 		end
+		if not tarr.push(arr_st) then
+			local _ = bvb.scope_pop(bv)
+			local _2 = tbus.scope_pop(bus)
+			local _3 = sat.scope_pop(sctx)
+			sess.*.oom = 1
+			return false
+		end
 		local arr = sess.*.scopes as *abi.ScopeFrame
 		local idx = sess.*.scopes_len
 		arr[idx].sort_decls_len = sess.*.sort_decls_len
@@ -1721,7 +2143,7 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 		arr[idx].encoded_trail_len = sess.*.encoded_trail_len
 		arr[idx].non_uf_cnt = sess.*.non_uf_cnt
 		arr[idx].non_bv_cnt = sess.*.non_bv_cnt
-		arr[idx]._pad_sf = 0
+		arr[idx].non_abv_cnt = sess.*.non_abv_cnt
 		sess.*.scopes_len = idx + 1
 		i = i + 1
 	end
@@ -1739,6 +2161,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 	local sctx = sess.*.sat as *abi.SatSolver
 	local bus = sess.*.bus as *abi.TheoryBus
 	local bv = sess.*.bv as *abi.BvState
+	local arr_st = sess.*.arr as *abi.ArrState
 	local arr = sess.*.scopes as *const abi.ScopeFrame
 	local i: u32 = 0
 	while i < levels do
@@ -1753,6 +2176,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		sess.*.non_bool_cnt = fr.non_bool_cnt
 		sess.*.non_uf_cnt = fr.non_uf_cnt
 		sess.*.non_bv_cnt = fr.non_bv_cnt
+		sess.*.non_abv_cnt = fr.non_abv_cnt
 
 		// Unwind term_to_lit entries created inside the popped scope (prevents stale deactivated Tseitin vars!)
 		local ttl = sess.*.term_to_lit as *u32
@@ -1765,6 +2189,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 			end
 		end
 
+		tarr.pop(arr_st)
 		if not bvb.scope_pop(bv) then
 			sess.*.oom = 1
 			return false
@@ -1779,9 +2204,9 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		end
 		i = i + 1
 	end
-	// If check_drat is enabled and we returned to scope 0 with no named assertions and pure Bool/BV,
-	// rebuild fresh SAT + TheoryBus + BvState + DRAT so DRAT verification is never skipped and no stale vars remain!
-	if (sess.*.check_drat ~= 0) and (sess.*.scopes_len == 0) and (sess.*.named_len == 0) and (sess.*.non_bv_cnt == 0) then
+	// If check_drat is enabled and we returned to scope 0 with no named assertions and pure Bool/BV/ABV,
+	// rebuild fresh SAT + TheoryBus + BvState + ArrState + DRAT so DRAT verification is never skipped and no stale vars remain!
+	if (sess.*.check_drat ~= 0) and (sess.*.scopes_len == 0) and (sess.*.named_len == 0) and (sess.*.non_abv_cnt == 0) then
 		local a = sess.*.alloc as *seg.SegAlloc
 		local actx = sess.*.ast as *const abi.AstContext
 		_free_drat(sess)
@@ -1797,6 +2222,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 			sess.*.oom = 1
 			return false
 		end
+		tarr.reset(arr_st)
 		if sess.*.term_to_lit ~= 0 then
 			local ttl2 = sess.*.term_to_lit as *u32
 			local ti: u32 = 0
@@ -1856,16 +2282,20 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	end
 	local is_uf = ast.term_is_pure_uf(actx, tid)
 	local is_bv = ast.term_is_pure_bv(actx, tid)
+	local is_abv = ast.term_is_pure_abv(actx, tid)
 	if not is_uf then
 		sess.*.non_uf_cnt = sess.*.non_uf_cnt + 1
 	end
 	if not is_bv then
 		sess.*.non_bv_cnt = sess.*.non_bv_cnt + 1
 	end
-	if (not is_uf) and (not is_bv) then
+	if not is_abv then
+		sess.*.non_abv_cnt = sess.*.non_abv_cnt + 1
+	end
+	if (not is_uf) and (not is_abv) then
 		return true
 	end
-	if (sess.*.non_uf_cnt > 0) and (sess.*.non_bv_cnt > 0) then
+	if (sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) then
 		return true
 	end
 
@@ -1923,16 +2353,17 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 
 	tbus.invalidate_model(bus)
 
-	if (sess.*.oom ~= 0) or ((sess.*.non_uf_cnt > 0) and (sess.*.non_bv_cnt > 0)) then
+	if (sess.*.oom ~= 0) or ((sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0)) then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
 	end
 
-	// Check every assumption is Bool-sorted and fits pure Bool, QF_BV, or QF_UF
+	// Check every assumption is Bool-sorted and fits pure Bool, QF_BV, QF_ABV, or QF_UF
 	local all_bool = (sess.*.non_bool_cnt == 0)
 	local all_uf = (sess.*.non_uf_cnt == 0)
 	local all_bv = (sess.*.non_bv_cnt == 0)
+	local all_abv = (sess.*.non_abv_cnt == 0)
 	local i: u32 = 0
 	while i < num_assumps do
 		local atid = assumps[i]
@@ -1950,9 +2381,12 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		if not ast.term_is_pure_bv(actx, atid) then
 			all_bv = false
 		end
+		if not ast.term_is_pure_abv(actx, atid) then
+			all_abv = false
+		end
 		i = i + 1
 	end
-	if (not all_bool) and (not all_bv) and (not all_uf) then
+	if (not all_bool) and (not all_bv) and (not all_abv) and (not all_uf) then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
@@ -2078,6 +2512,58 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
+	end
+
+	// QF_ABV CEGAR loop: bit-blasted SAT + Christ-Hoenicke weak-equivalence array lemmas + independent QF_ABV model_check + scope-0 DRAT!
+	if all_abv then
+		local arr_st = sess.*.arr as *abi.ArrState
+		while true do
+			local status = sat.solve_with_assumptions(sctx, sat_a as *const u32, total_a)
+			if status == abi.STATUS_UNSAT then
+				if (sess.*.check_drat ~= 0) and (sess.*.scopes_len == 0) and (total_a == 0) and (sess.*.drat_log ~= 0) and (sess.*.drat_proof ~= 0) then
+					local log = sess.*.drat_log as *const abi.ClauseLog
+					local prf = sess.*.drat_proof as *const abi.DratProof
+					if not drat.verify(log, prf, a) then
+						sess.*.last_status = abi.STATUS_ERR
+						local ed_abv = "internal soundness bug: QF_ABV DRAT proof verification failed"
+						emit_error(sess, &ed_abv[0])
+						return abi.STATUS_ERR
+					end
+				end
+				sess.*.last_status = abi.STATUS_UNSAT
+				local _ = hsh.out_cstr(out, &s_unsat[0])
+				return abi.STATUS_UNSAT
+			elseif status ~= abi.STATUS_SAT then
+				sess.*.last_status = abi.STATUS_UNKNOWN
+				local _ = hsh.out_cstr(out, &s_unk[0])
+				return abi.STATUS_UNKNOWN
+			end
+
+			local ares = tarr.check_and_refine(arr_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+			if ares == abi.ARR_REFINED then
+				continue
+			elseif ares == abi.ARR_SAT then
+				local bmv: abi.BvModelView
+				_fill_bv_view(sess, &bmv)
+				local amv: abi.ArrModelView
+				tarr.fill_model_view(arr_st, &amv)
+				local ok_a = mchk.verify_abv_assertions(actx, &bmv, &amv, sess.*.asserts as *const u32, sess.*.asserts_len, a)
+				local ok_b = mchk.verify_abv_assertions(actx, &bmv, &amv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a)
+				if (ok_a ~= abi.STATUS_SAT) or (ok_b ~= abi.STATUS_SAT) then
+					sess.*.last_status = abi.STATUS_ERR
+					local em_abv = "internal soundness bug: QF_ABV model failed direct AST verification"
+					emit_error(sess, &em_abv[0])
+					return abi.STATUS_ERR
+				end
+				sess.*.last_status = abi.STATUS_SAT
+				local _ = hsh.out_cstr(out, &s_sat[0])
+				return abi.STATUS_SAT
+			else
+				sess.*.last_status = abi.STATUS_UNKNOWN
+				local _ = hsh.out_cstr(out, &s_unk[0])
+				return abi.STATUS_UNKNOWN
+			end
+		end
 	end
 
 	// QF_UF CDCL(T) loop: SAT + proof-producing EUF + batch theory lemmas + independent QF_UF model_check
@@ -2233,6 +2719,44 @@ function _out_sort(out: *abi.OutBuf, actx: *const abi.AstContext, root_sid: u32,
 			if not (hsh.out_cstr(out, &s_bv_p[0]) and hsh.out_u64(out, nd.param0 as u64) and hsh.out_byte(out, 41)) then
 				return false
 			end
+		elseif (nd.kind == abi.SORT_ARRAY) and (nd.args_len == 2) then
+			local s_ar_p = "(Array"
+			if not hsh.out_cstr(out, &s_ar_p[0]) then
+				return false
+			end
+			local need = stk_len + 5
+			if need > stk_cap then
+				local ncap = stk_cap
+				while ncap < need do
+					if ncap > (MAX_ITEMS >> 1) then
+						ncap = need
+						break
+					end
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					return false
+				end
+				stk_ptr = np
+				stk_cap = ncap
+			end
+			stk = stk_ptr as *u32
+			stk[stk_len * 2] = 0
+			stk[stk_len * 2 + 1] = 2
+			stk_len = stk_len + 1
+			stk[stk_len * 2] = sargs[nd.args_off + 1]
+			stk[stk_len * 2 + 1] = 0
+			stk_len = stk_len + 1
+			stk[stk_len * 2] = 0
+			stk[stk_len * 2 + 1] = 1
+			stk_len = stk_len + 1
+			stk[stk_len * 2] = sargs[nd.args_off]
+			stk[stk_len * 2 + 1] = 0
+			stk_len = stk_len + 1
+			stk[stk_len * 2] = 0
+			stk[stk_len * 2 + 1] = 1
+			stk_len = stk_len + 1
 		elseif nd.kind == abi.SORT_UNINTERP then
 			local sptr, slen = ast.sym_bytes(actx, nd.name)
 			if nd.args_len == 0 then
@@ -2408,6 +2932,89 @@ function _fill_bv_view(sess: *const abi.SmtSession, out_mv: *abi.BvModelView)
 		out_mv.*.bv_map_len = 0
 		out_mv.*.bits_pool_len = 0
 	end
+end
+
+function _out_abv_elem_limbs(out: *abi.OutBuf, actx: *const abi.AstContext, sid: u32, limbs: *const u64, w: u32): bool
+	if sid == actx.*.bool_sort then
+		local s_t = "true"
+		local s_f = "false"
+		if (limbs[0] & 1) ~= 0 then
+			return hsh.out_cstr(out, &s_t[0])
+		end
+		return hsh.out_cstr(out, &s_f[0])
+	end
+	return _out_bv_limbs(out, limbs, w)
+end
+
+function _out_arr_zero_const(out: *abi.OutBuf, actx: *const abi.AstContext, arr_sort: u32, a: *seg.SegAlloc): bool
+	local _, vs = ast.sort_array_parts(actx, arr_sort)
+	if vs == abi.ID_NONE then
+		return false
+	end
+	local s_ac1 = "((as const "
+	local s_ac2 = ") "
+	if not (hsh.out_cstr(out, &s_ac1[0]) and _out_sort(out, actx, arr_sort, a) and hsh.out_cstr(out, &s_ac2[0])) then
+		return false
+	end
+	if vs == actx.*.bool_sort then
+		local s_f = "false"
+		if not hsh.out_cstr(out, &s_f[0]) then
+			return false
+		end
+	else
+		local vw = ast.sort_bv_width(actx, vs)
+		if not _out_bv_zero(out, vw) then
+			return false
+		end
+	end
+	return hsh.out_byte(out, 41)
+end
+
+function _out_arr_model_const(out: *abi.OutBuf, actx: *const abi.AstContext, amv: *const abi.ArrModelView, ctid: u32, arr_sort: u32, a: *seg.SegAlloc): bool
+	local ks, vs = ast.sort_array_parts(actx, arr_sort)
+	if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+		return false
+	end
+	local found: u32 = abi.ID_NONE
+	if amv.*.valid ~= 0 then
+		local ents = amv.*.entries as *const abi.ArrModelEntry
+		local ei: u32 = 0
+		while ei < amv.*.entries_len do
+			if ents[ei].term_id == ctid then
+				found = ei
+				break
+			end
+			ei = ei + 1
+		end
+	end
+	if found == abi.ID_NONE then
+		return _out_arr_zero_const(out, actx, arr_sort, a)
+	end
+	local ent = (amv.*.entries as *const abi.ArrModelEntry)[found]
+	local excs = amv.*.excs as *const abi.ArrModelExc
+	local lmbs = amv.*.limbs as *const u64
+	local s_st = "(store "
+	local si: u32 = 0
+	while si < ent.exc_len do
+		if not hsh.out_cstr(out, &s_st[0]) then
+			return false
+		end
+		si = si + 1
+	end
+	local s_ac1 = "((as const "
+	local s_ac2 = ") "
+	if not (hsh.out_cstr(out, &s_ac1[0]) and _out_sort(out, actx, arr_sort, a) and hsh.out_cstr(out, &s_ac2[0]) and _out_abv_elem_limbs(out, actx, vs, &lmbs[ent.def_off], ent.val_w) and hsh.out_byte(out, 41)) then
+		return false
+	end
+	si = 0
+	while si < ent.exc_len do
+		local ex = excs[ent.exc_off + si]
+		if not (hsh.out_byte(out, 32) and _out_abv_elem_limbs(out, actx, ks, &lmbs[ex.idx_off], ex.idx_w) and hsh.out_byte(out, 32) and _out_abv_elem_limbs(out, actx, vs, &lmbs[ex.val_off], ex.val_w) and hsh.out_byte(out, 41)) then
+			return false
+		end
+		si = si + 1
+	end
+	return true
 end
 
 function _fill_uf_view(sess: *const abi.SmtSession, out_mv: *abi.UfModelView)
@@ -2607,6 +3214,16 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					emit_error(sess, &eo_bv[0])
 					return false
 				end
+			elseif (fd.arity == 0) and (fd.ret_sort < sorts_len) and ast.sort_is_abv_array(actx, fd.ret_sort) then
+				local amv: abi.ArrModelView
+				tarr.fill_model_view(sess.*.arr as *const abi.ArrState, &amv)
+				local ok_ar = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32) and _out_arr_model_const(out, actx, &amv, fd.const_term, fd.ret_sort, a) and hsh.out_cstr(out, &s_end_nl[0])
+				if not ok_ar then
+					sess.*.oom = 1
+					local eo_ar = "out of memory formatting model"
+					emit_error(sess, &eo_ar[0])
+					return false
+				end
 			elseif (fd.arity == 0) and (fd.ret_sort < sorts_len) and (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP) then
 				local cval: u64 = 0
 				if ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (fd.const_term < bus.*.model_term_cap) and (bus.*.model_term_val ~= 0) then
@@ -2619,7 +3236,7 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					emit_error(sess, &eo_c[0])
 					return false
 				end
-			elseif (fd.arity >= 1) and (fd.ret_sort < sorts_len) and ((fd.ret_sort == actx.*.bool_sort) or (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP) or (sorts[fd.ret_sort].kind == abi.SORT_BITVEC)) then
+			elseif (fd.arity >= 1) and (fd.ret_sort < sorts_len) and ((fd.ret_sort == actx.*.bool_sort) or (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP) or (sorts[fd.ret_sort].kind == abi.SORT_BITVEC) or ast.sort_is_abv_array(actx, fd.ret_sort)) then
 				local ok_f = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_byte(out, 32) and hsh.out_byte(out, 40)
 				local p: u32 = 0
 				while ok_f and (p < fd.arity) do
@@ -2635,7 +3252,7 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					ok_f = hsh.out_byte(out, 41) and hsh.out_byte(out, 32) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32)
 				end
 				local open_ites: u32 = 0
-				if ok_f and (sorts[fd.ret_sort].kind ~= abi.SORT_BITVEC) and ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (bus.*.model_apps_len > 0) then
+				if ok_f and (sorts[fd.ret_sort].kind ~= abi.SORT_BITVEC) and (sorts[fd.ret_sort].kind ~= abi.SORT_ARRAY) and ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (bus.*.model_apps_len > 0) then
 					local mapps = bus.*.model_apps as *const abi.UfAppEntry
 					local margs = bus.*.model_args as *const u64
 					local ai: u32 = 0
@@ -2693,6 +3310,8 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 				if ok_f then
 					if sorts[fd.ret_sort].kind == abi.SORT_BITVEC then
 						ok_f = _out_bv_zero(out, sorts[fd.ret_sort].param0)
+					elseif sorts[fd.ret_sort].kind == abi.SORT_ARRAY then
+						ok_f = _out_arr_zero_const(out, actx, fd.ret_sort, a)
 					else
 						ok_f = _out_model_val(out, actx, fd.ret_sort, 0)
 					end
@@ -2770,13 +3389,15 @@ export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *a
 		return false
 	end
 	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
-	if ast.term_is_pure_bv(actx, tid) then
+	if ast.term_is_pure_abv(actx, tid) then
 		local bmv: abi.BvModelView
 		_fill_bv_view(sess, &bmv)
+		local amv: abi.ArrModelView
+		tarr.fill_model_view(sess.*.arr as *const abi.ArrState, &amv)
 		if sk == abi.SORT_BOOL then
 			local l0: [1]u64
 			l0[0] = 0
-			local bval, bok = mchk.eval_bv_term(actx, &bmv, tid, &l0[0], 1, a)
+			local bval, bok = mchk.eval_abv_term(actx, &bmv, &amv, tid, &l0[0], a)
 			if not bok then
 				return false
 			end
@@ -2789,11 +3410,16 @@ export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *a
 				return false
 			end
 			defer seg.seg_free(a, lptr)
-			local rw, rok = mchk.eval_bv_term(actx, &bmv, tid, lptr as *u64, nlimbs, a)
+			local rw, rok = mchk.eval_abv_term(actx, &bmv, &amv, tid, lptr as *u64, a)
 			if (not rok) or (rw ~= bw) then
 				return false
 			end
 			return _out_bv_limbs(out, lptr as *const u64, bw)
+		elseif (sk == abi.SORT_ARRAY) and ast.sort_is_abv_array(actx, sid) then
+			local nd_a = (actx.*.terms as *const abi.TermNode)[tid]
+			if nd_a.kind == abi.EXPR_CONST then
+				return _out_arr_model_const(out, actx, &amv, tid, sid, a)
+			end
 		end
 		return false
 	end
