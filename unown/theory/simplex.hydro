@@ -1342,12 +1342,255 @@ struct LowerFrame
 	stage: u32 // 0=pre, 1=post
 end
 
+// C15: stack-only literal parser (plain <=18-digit integers avoid bignum temp heap)
+function _parse_num_fast(a: *seg.SegAlloc, dst: *abi.BigRat, ptr: *const u8, len: usize): bool
+	if len == 0 then
+		return false
+	end
+	local i: usize = 0
+	local neg = false
+	if ptr[0] == 45 then
+		neg = true
+		i = 1
+		if i >= len then
+			return bn.br_parse_dec(a, dst, ptr, len)
+		end
+	end
+	local ndig = len - i
+	if (ndig >= 1) and (ndig <= 18) then
+		local acc: u64 = 0
+		local ok = true
+		while i < len do
+			local ch = ptr[i]
+			if (ch < 48) or (ch > 57) then
+				ok = false
+				break
+			end
+			acc = acc * 10 + ((ch - 48) as u64)
+			i = i + 1
+		end
+		if ok then
+			if neg then
+				return bn.br_set_i64(a, dst, 0 - (acc as i64), 1)
+			end
+			return bn.br_set_i64(a, dst, acc as i64, 1)
+		end
+	end
+	return bn.br_parse_dec(a, dst, ptr, len)
+end
+
+// Parse a numeric literal or `(- numeric-literal)`: 1=ok, 0=not a literal, 2=error
+function _lower_parse_lit(st: *abi.ArithState, tid: u32, dst: *abi.BigRat): u32
+	local actx = st.*.ast as *const abi.AstContext
+	if tid >= actx.*.terms_len then
+		return 0
+	end
+	local terms = actx.*.terms as *const abi.TermNode
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local nd = terms[tid]
+	local sk = sorts[nd.sort].kind
+	if (sk ~= abi.SORT_INT) and (sk ~= abi.SORT_REAL) then
+		return 2
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	if (nd.kind == abi.EXPR_NUMERAL) or (nd.kind == abi.EXPR_DECIMAL) then
+		local sptr, slen = ast.sym_bytes(actx, nd.sym)
+		if not _parse_num_fast(a, dst, sptr, slen) then
+			return 2
+		end
+		return 1
+	end
+	if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARITH_OP_NEG) and (nd.args_len == 1) then
+		local cid = (actx.*.term_args as *const u32)[nd.args_off]
+		if cid >= actx.*.terms_len then
+			return 0
+		end
+		local cnd = terms[cid]
+		local csk = sorts[cnd.sort].kind
+		if (csk ~= abi.SORT_INT) and (csk ~= abi.SORT_REAL) then
+			return 2
+		end
+		if (cnd.kind == abi.EXPR_NUMERAL) or (cnd.kind == abi.EXPR_DECIMAL) then
+			local sptr, slen = ast.sym_bytes(actx, cnd.sym)
+			if not _parse_num_fast(a, dst, sptr, slen) then
+				return 2
+			end
+			bn.br_neg(dst)
+			return 1
+		end
+		return 0
+	end
+	return 0
+end
+
+// C15: zero-allocation bounded-depth fast lowering (1=ok, 0=fallback, 2=error)
+function _lower_fast(st: *abi.ArithState, tid: u32, out: *LinExpr, mult: *const abi.BigRat, depth: u32): u32
+	if depth > 6 then
+		return 0
+	end
+	local actx = st.*.ast as *const abi.AstContext
+	if tid >= actx.*.terms_len then
+		return 0
+	end
+	local terms = actx.*.terms as *const abi.TermNode
+	local nd = terms[tid]
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local sk = sorts[nd.sort].kind
+	local is_int: u32 = 0
+	if sk == abi.SORT_INT then
+		is_int = 1
+	elseif sk ~= abi.SORT_REAL then
+		return 2
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+
+	if (nd.kind == abi.EXPR_NUMERAL) or (nd.kind == abi.EXPR_DECIMAL) then
+		local lit: abi.BigRat
+		bn.br_init(&lit)
+		defer bn.br_free(a, &lit)
+		local sptr, slen = ast.sym_bytes(actx, nd.sym)
+		if not _parse_num_fast(a, &lit, sptr, slen) then
+			return 2
+		end
+		if not bn.br_add_mul(a, &out.*.c, &lit, mult) then
+			st.*.oom = 1
+			return 2
+		end
+		return 1
+	elseif nd.kind == abi.EXPR_CONST then
+		local vid = _get_or_mk_const_var(st, tid, is_int)
+		if vid == abi.ID_NONE then
+			st.*.oom = 1
+			return 2
+		end
+		if not _lin_add_term(a, out, vid, mult) then
+			st.*.oom = 1
+			return 2
+		end
+		return 1
+	elseif nd.kind == abi.EXPR_APPLY then
+		local targs = actx.*.term_args as *const u32
+		if nd.aux == abi.ARITH_OP_NEG then
+			if nd.args_len ~= 1 then
+				return 0
+			end
+			local nm: abi.BigRat
+			bn.br_init(&nm)
+			defer bn.br_free(a, &nm)
+			if not bn.br_copy(a, &nm, mult) then
+				st.*.oom = 1
+				return 2
+			end
+			bn.br_neg(&nm)
+			return _lower_fast(st, targs[nd.args_off], out, &nm, depth + 1)
+		elseif nd.aux == abi.ARITH_OP_ADD then
+			if nd.args_len == 0 then
+				return 0
+			end
+			local k: u32 = 0
+			while k < nd.args_len do
+				local fr = _lower_fast(st, targs[nd.args_off + k], out, mult, depth + 1)
+				if fr ~= 1 then
+					return fr
+				end
+				k = k + 1
+			end
+			return 1
+		elseif nd.aux == abi.ARITH_OP_SUB then
+			if nd.args_len == 0 then
+				return 0
+			end
+			if nd.args_len == 1 then
+				local nm1: abi.BigRat
+				bn.br_init(&nm1)
+				defer bn.br_free(a, &nm1)
+				if not bn.br_copy(a, &nm1, mult) then
+					st.*.oom = 1
+					return 2
+				end
+				bn.br_neg(&nm1)
+				return _lower_fast(st, targs[nd.args_off], out, &nm1, depth + 1)
+			end
+			local fr0 = _lower_fast(st, targs[nd.args_off], out, mult, depth + 1)
+			if fr0 ~= 1 then
+				return fr0
+			end
+			local nm2: abi.BigRat
+			bn.br_init(&nm2)
+			defer bn.br_free(a, &nm2)
+			if not bn.br_copy(a, &nm2, mult) then
+				st.*.oom = 1
+				return 2
+			end
+			bn.br_neg(&nm2)
+			local k2: u32 = 1
+			while k2 < nd.args_len do
+				local fr2 = _lower_fast(st, targs[nd.args_off + k2], out, &nm2, depth + 1)
+				if fr2 ~= 1 then
+					return fr2
+				end
+				k2 = k2 + 1
+			end
+			return 1
+		elseif nd.aux == abi.ARITH_OP_MUL then
+			if nd.args_len ~= 2 then
+				return 0
+			end
+			local a0 = targs[nd.args_off]
+			local a1 = targs[nd.args_off + 1]
+			local lit: abi.BigRat
+			bn.br_init(&lit)
+			defer bn.br_free(a, &lit)
+			local lr = _lower_parse_lit(st, a0, &lit)
+			if lr == 2 then
+				return 2
+			end
+			local other: u32 = a1
+			if lr == 0 then
+				lr = _lower_parse_lit(st, a1, &lit)
+				if lr == 2 then
+					return 2
+				end
+				if lr == 0 then
+					return 0
+				end
+				other = a0
+			end
+			local nm3: abi.BigRat
+			bn.br_init(&nm3)
+			defer bn.br_free(a, &nm3)
+			if not bn.br_mul(a, &nm3, mult, &lit) then
+				st.*.oom = 1
+				return 2
+			end
+			return _lower_fast(st, other, out, &nm3, depth + 1)
+		end
+		return 0
+	end
+	return 0
+end
+
 function _lower_to_lin(st: *abi.ArithState, root: u32, out: *LinExpr): bool
 	local actx = st.*.ast as *const abi.AstContext
 	local a = st.*.alloc as *seg.SegAlloc
 	if (st.*.oom ~= 0) or (st.*.non_linear_seen ~= 0) or (root >= actx.*.terms_len) then
 		return false
 	end
+
+	// C15 zero-allocation fast path for shallow linear atoms!
+	_lin_init(out)
+	local one_fast: abi.BigRat
+	bn.br_init(&one_fast)
+	local _of = bn.br_set_i64(a, &one_fast, 1, 1)
+	local fr = _lower_fast(st, root, out, &one_fast, 0)
+	if fr == 1 then
+		return true
+	elseif fr == 2 then
+		_lin_free(a, out)
+		return false
+	end
+	_lin_free(a, out)
+	_lin_init(out)
 
 	local terms = actx.*.terms as *const abi.TermNode
 	local targs = actx.*.term_args as *const u32
@@ -1558,11 +1801,15 @@ function _lower_to_lin(st: *abi.ArithState, root: u32, out: *LinExpr): bool
 					k = k + 1
 				end
 			elseif op == abi.ARITH_OP_SUB then
-				ok_all = _lin_add_scaled(a, &memo[tid], &memo[targs[nd.args_off]], &one)
-				local k: u32 = 1
-				while (k < nd.args_len) and ok_all do
-					ok_all = _lin_add_scaled(a, &memo[tid], &memo[targs[nd.args_off + k]], &neg_one)
-					k = k + 1
+				if nd.args_len == 1 then
+					ok_all = _lin_add_scaled(a, &memo[tid], &memo[targs[nd.args_off]], &neg_one)
+				else
+					ok_all = _lin_add_scaled(a, &memo[tid], &memo[targs[nd.args_off]], &one)
+					local k: u32 = 1
+					while (k < nd.args_len) and ok_all do
+						ok_all = _lin_add_scaled(a, &memo[tid], &memo[targs[nd.args_off + k]], &neg_one)
+						k = k + 1
+					end
 				end
 			elseif op == abi.ARITH_OP_MUL then
 				local a0 = targs[nd.args_off]
@@ -2216,6 +2463,187 @@ function _row_add_entry(st: *abi.ArithState, rid: u32, vid: u32, coeff: *const a
 	return true
 end
 
+// C15: O(len_r + len_piv) scatter-gather substitution of x_j into all rows containing j_var
+function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	local rs = st.*.rows as *TableauRow
+	local piv_es = rs[rid].entries as *const RowEntry
+	local piv_len = rs[rid].len
+	local c_rj: abi.BigRat
+	local neg_c: abi.BigRat
+	local prod: abi.BigRat
+	bn.br_init(&c_rj)
+	bn.br_init(&neg_c)
+	bn.br_init(&prod)
+	defer bn.br_free(a, &c_rj)
+	defer bn.br_free(a, &neg_c)
+	defer bn.br_free(a, &prod)
+
+	local nvars = st.*.vars_len
+	local use_map = (piv_len >= 3) and (nvars > 0)
+	local pos_ptr: *u8 = 0 as *u8
+	local pm: *u32 = 0 as *u32
+	if use_map then
+		pos_ptr = seg.seg_alloc(a, (nvars as usize) * 4)
+		if (pos_ptr as u64) == 0 then
+			st.*.oom = 1
+			return false
+		end
+		pm = pos_ptr as *u32
+		local zi: u32 = 0
+		while zi < nvars do
+			pm[zi] = abi.ID_NONE
+			zi = zi + 1
+		end
+	end
+	defer seg.seg_free(a, pos_ptr)
+
+	local vs = st.*.vars as *ArithVar
+	while vs[j_var].col_rows_len > 0 do
+		local r = (vs[j_var].col_rows as *const u32)[0]
+		local r_es = rs[r].entries as *RowEntry
+		local rlen0 = rs[r].len
+		local p2: u32 = abi.ID_NONE
+		if use_map then
+			local si: u32 = 0
+			while si < rlen0 do
+				pm[r_es[si].var_id] = si
+				si = si + 1
+			end
+			p2 = pm[j_var]
+		else
+			p2 = _row_find(&rs[r], j_var)
+		end
+		if p2 == abi.ID_NONE then
+			if use_map then
+				local ci0: u32 = 0
+				while ci0 < rlen0 do
+					pm[r_es[ci0].var_id] = abi.ID_NONE
+					ci0 = ci0 + 1
+				end
+			end
+			_col_del(st, j_var, r)
+			continue
+		end
+		if not bn.br_copy(a, &c_rj, &r_es[p2].coeff) then
+			st.*.oom = 1
+			return false
+		end
+		bn.br_free(a, &r_es[p2].coeff)
+		local rlast = rlen0 - 1
+		if p2 ~= rlast then
+			r_es[p2] = r_es[rlast]
+			if use_map then
+				pm[r_es[p2].var_id] = p2
+			end
+		end
+		rs[r].len = rlast
+		if use_map then
+			pm[j_var] = abi.ID_NONE
+		end
+		_col_del(st, j_var, r)
+
+		if not bn.br_copy(a, &neg_c, &c_rj) then
+			st.*.oom = 1
+			return false
+		end
+		bn.br_neg(&neg_c)
+		if use_map then
+			local k: u32 = 0
+			while k < piv_len do
+				local pv_var = piv_es[k].var_id
+				local psgn = _br_unit_sign(&piv_es[k].coeff)
+				local dp: *const abi.BigRat = &c_rj
+				if psgn == -1 then
+					dp = &neg_c
+				elseif psgn ~= 1 then
+					if not bn.br_mul(a, &prod, &c_rj, &piv_es[k].coeff) then
+						st.*.oom = 1
+						return false
+					end
+					dp = &prod
+				end
+				local e_idx = pm[pv_var]
+				if e_idx == abi.ID_NONE then
+					if not bn.br_is_zero(dp) then
+						local np, nc = _grow_bytes(a, rs[r].entries as *u8, rs[r].cap, rs[r].len + 1, sizeof(RowEntry))
+						if (np as u64) == 0 then
+							st.*.oom = 1
+							return false
+						end
+						rs[r].entries = np as u64
+						rs[r].cap = nc
+						r_es = np as *RowEntry
+						local idx = rs[r].len
+						r_es[idx].var_id = pv_var
+						r_es[idx]._pad = 0
+						bn.br_init(&r_es[idx].coeff)
+						if not bn.br_copy(a, &r_es[idx].coeff, dp) then
+							bn.br_free(a, &r_es[idx].coeff)
+							st.*.oom = 1
+							return false
+						end
+						if not _col_add(st, pv_var, r) then
+							bn.br_free(a, &r_es[idx].coeff)
+							st.*.oom = 1
+							return false
+						end
+						rs[r].len = idx + 1
+						pm[pv_var] = idx
+					end
+				elseif not bn.br_is_zero(dp) then
+					if not bn.br_add(a, &r_es[e_idx].coeff, &r_es[e_idx].coeff, dp) then
+						st.*.oom = 1
+						return false
+					end
+					if bn.br_is_zero(&r_es[e_idx].coeff) then
+						bn.br_free(a, &r_es[e_idx].coeff)
+						local rnlen = rs[r].len - 1
+						if e_idx ~= rnlen then
+							r_es[e_idx] = r_es[rnlen]
+							pm[r_es[e_idx].var_id] = e_idx
+						end
+						rs[r].len = rnlen
+						pm[pv_var] = abi.ID_NONE
+						_col_del(st, pv_var, r)
+					end
+				end
+				k = k + 1
+			end
+			local ci: u32 = 0
+			local rlen_now = rs[r].len
+			r_es = rs[r].entries as *RowEntry
+			while ci < rlen_now do
+				pm[r_es[ci].var_id] = abi.ID_NONE
+				ci = ci + 1
+			end
+		else
+			local k2: u32 = 0
+			while k2 < piv_len do
+				local pv_var2 = piv_es[k2].var_id
+				local psgn2 = _br_unit_sign(&piv_es[k2].coeff)
+				local ok_k = false
+				if psgn2 == 1 then
+					ok_k = _row_add_entry(st, r, pv_var2, &c_rj)
+				elseif psgn2 == -1 then
+					ok_k = _row_add_entry(st, r, pv_var2, &neg_c)
+				else
+					ok_k = bn.br_mul(a, &prod, &c_rj, &piv_es[k2].coeff)
+					if ok_k then
+						ok_k = _row_add_entry(st, r, pv_var2, &prod)
+					end
+				end
+				if not ok_k then
+					st.*.oom = 1
+					return false
+				end
+				k2 = k2 + 1
+			end
+		end
+	end
+	return true
+end
+
 // Pivot basic variable x_i (row_id) out of basis and non-basic variable x_j into basis,
 // updating x_i's value to `target_val` and preserving all tableau equations & non-basic invariants!
 function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_val: *const abi.DeltaRat): bool
@@ -2233,9 +2661,6 @@ function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_v
 	local inv_a: abi.BigRat
 	local neg_inv: abi.BigRat
 	local one: abi.BigRat
-	local c_rj: abi.BigRat
-	local prod: abi.BigRat
-	local neg_c: abi.BigRat
 	local diff_i: abi.DeltaRat
 	local theta: abi.DeltaRat
 	local neg_theta: abi.DeltaRat
@@ -2243,9 +2668,6 @@ function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_v
 	bn.br_init(&inv_a)
 	bn.br_init(&neg_inv)
 	bn.br_init(&one)
-	bn.br_init(&c_rj)
-	bn.br_init(&prod)
-	bn.br_init(&neg_c)
 	bn.dr_init(&diff_i)
 	bn.dr_init(&theta)
 	bn.dr_init(&neg_theta)
@@ -2255,9 +2677,6 @@ function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_v
 	defer bn.dr_free(a, &diff_i)
 	defer bn.dr_free(a, &theta)
 	defer bn.dr_free(a, &neg_theta)
-	defer bn.br_free(a, &c_rj)
-	defer bn.br_free(a, &prod)
-	defer bn.br_free(a, &neg_c)
 	local _o = bn.br_set_i64(a, &one, 1, 1)
 
 	local es = rs[rid].entries as *RowEntry
@@ -2373,54 +2792,9 @@ function _pivot_and_update(st: *abi.ArithState, i_var: u32, j_var: u32, target_v
 	vs[j_var].row_id = rid
 
 	// Substitute x_j in every other row r containing j_var!
-	local piv_es = rs[rid].entries as *const RowEntry
-	local piv_len = rs[rid].len
-	vs = st.*.vars as *ArithVar
-	while vs[j_var].col_rows_len > 0 do
-		local r = (vs[j_var].col_rows as *const u32)[0]
-		local p2 = _row_find(&rs[r], j_var)
-		if p2 == abi.ID_NONE then
-			_col_del(st, j_var, r)
-			continue
-		end
-		local r_es = rs[r].entries as *RowEntry
-		if not bn.br_copy(a, &c_rj, &r_es[p2].coeff) then
-			st.*.oom = 1
-			return false
-		end
-		bn.br_free(a, &r_es[p2].coeff)
-		local rlast = rs[r].len - 1
-		if p2 ~= rlast then
-			r_es[p2] = r_es[rlast]
-		end
-		rs[r].len = rlast
-		_col_del(st, j_var, r)
-
-		k = 0
-		while k < piv_len do
-			local pv_var = piv_es[k].var_id
-			local psgn = _br_unit_sign(&piv_es[k].coeff)
-			local ok_k = false
-			if psgn == 1 then
-				ok_k = _row_add_entry(st, r, pv_var, &c_rj)
-			elseif psgn == -1 then
-				ok_k = bn.br_copy(a, &neg_c, &c_rj)
-				if ok_k then
-					bn.br_neg(&neg_c)
-					ok_k = _row_add_entry(st, r, pv_var, &neg_c)
-				end
-			else
-				ok_k = bn.br_mul(a, &prod, &c_rj, &piv_es[k].coeff)
-				if ok_k then
-					ok_k = _row_add_entry(st, r, pv_var, &prod)
-				end
-			end
-			if not ok_k then
-				st.*.oom = 1
-				return false
-			end
-			k = k + 1
-		end
+	if not _pivot_subst_rows(st, rid, j_var) then
+		st.*.oom = 1
+		return false
 	end
 
 	st.*.pivots_run = st.*.pivots_run + 1
