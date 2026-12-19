@@ -1702,13 +1702,22 @@ AVAL_BOOL     = 0 // advise:ignore enum-opportunity
 AVAL_RAT      = 1
 AVAL_UNINTERP = 2
 AVAL_ARR      = 3
+AVAL_DT       = 4
 
 struct AufliaVal, layout=c
 	kind:    u32 // AVAL_*
 	sort_id: u32
-	data:    u64 // 0/1 (Bool), idx into rats[] (Rat), elem ID (Uninterp), idx into arrs[] (Arr)
+	data:    u64 // 0/1 (Bool), idx into rats[] (Rat), elem ID (Uninterp), idx into arrs[] (Arr), idx into dts[] (Dt)
 end
 assert AufliaVal.SIZE == 16
+
+struct AufliaDtEntry, layout=c
+	ctor_id:  u32 // index into AstContext.dt_ctors
+	args_off: u32 // offset into AufliaModelView.dt_args[] (indices into vals[])
+	args_len: u32 // arity (number of constructor arguments)
+	sort_id:  u32 // concrete DT sort_id
+end
+assert AufliaDtEntry.SIZE == 16
 
 struct AufliaArrPair, layout=c
 	key_val:  u32 // idx into vals[]
@@ -1755,6 +1764,10 @@ struct AufliaModelView, layout=c
 	uf_args:       u64 // *const u32 (indices into vals[])
 	consts:        u64 // *const AufliaConstEntry
 	consts_len:    u32
+	dts_len:       u32
+	dts:           u64 // *const AufliaDtEntry
+	dt_args:       u64 // *const u32 (indices into vals[])
+	dt_args_len:   u32
 	_pad:          u32
 end
-assert AufliaModelView.SIZE == 88
+assert AufliaModelView.SIZE == 112

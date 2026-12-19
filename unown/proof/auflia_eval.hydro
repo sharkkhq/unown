@@ -23,6 +23,8 @@ const FMT_ITEM_SORT:  u32 = 409
 const FMT_ITEM_BYTE:  u32 = 503
 const FMT_FRAME_VAL:  u32 = 601
 const FMT_FRAME_ARR:  u32 = 701
+const FMT_FRAME_DT:   u32 = 811
+const EQ_OP_DT:       u32 = 433
 
 // Explicit iterative DFS stack entry for AST term evaluation (16 bytes)
 struct AufliaWorkEntry
@@ -79,6 +81,31 @@ struct FmtSortStack
 	cap: u32
 end
 
+// Explicit iterative default-value expansion frame (32 bytes)
+struct DefFrame
+	sort_id:  u32
+	phase:    u32
+	dt_id:    u32
+	ctor_id:  u32
+	args_len: u32
+	next:     u32
+	base:     u32
+	_pad:     u32
+end
+
+// Explicit iterative acyclicity DFS frame (8 bytes)
+struct DtDfsFrame
+	node: u32
+	next: u32
+end
+
+// Growable acyclicity DFS stack header
+struct DtDfsStack
+	ptr: u64
+	len: u32
+	cap: u32
+end
+
 // Independent AUFLIA evaluator state (caller-owned, zero globals)
 struct EvalPool
 	alloc:        u64
@@ -94,7 +121,11 @@ struct EvalPool
 	memo_val:     u64
 	work:         u64
 	eq_stack:     u64
-	def_sids:     u64
+	dts:          u64
+	dt_args:      u64
+	dt_scratch:   u64
+	def_stack:    u64
+	def_vals:     u64
 	vals_len:     u32
 	vals_cap:     u32
 	rats_len:     u32
@@ -113,8 +144,15 @@ struct EvalPool
 	work_cap:     u32
 	eq_len:       u32
 	eq_cap:       u32
+	dts_len:      u32
+	dts_cap:      u32
+	dt_args_len:  u32
+	dt_args_cap:  u32
+	dt_scratch_cap: u32
 	def_len:      u32
 	def_cap:      u32
+	def_vals_len: u32
+	def_vals_cap: u32
 	bool_false:   u32
 	bool_true:    u32
 	memo_ready:   u32
@@ -179,6 +217,8 @@ function _kind_supported(k: u32): bool
 	elseif k == abi.SORT_UNINTERP then
 		return true
 	elseif k == abi.SORT_ARRAY then
+		return true
+	elseif k == abi.SORT_DATATYPE then
 		return true
 	end
 	return false
@@ -282,9 +322,25 @@ function _pool_destroy(p: *EvalPool)
 		seg.seg_free(a, p.*.eq_stack as *u8)
 		p.*.eq_stack = 0
 	end
-	if p.*.def_sids ~= 0 then
-		seg.seg_free(a, p.*.def_sids as *u8)
-		p.*.def_sids = 0
+	if p.*.dts ~= 0 then
+		seg.seg_free(a, p.*.dts as *u8)
+		p.*.dts = 0
+	end
+	if p.*.dt_args ~= 0 then
+		seg.seg_free(a, p.*.dt_args as *u8)
+		p.*.dt_args = 0
+	end
+	if p.*.dt_scratch ~= 0 then
+		seg.seg_free(a, p.*.dt_scratch as *u8)
+		p.*.dt_scratch = 0
+	end
+	if p.*.def_stack ~= 0 then
+		seg.seg_free(a, p.*.def_stack as *u8)
+		p.*.def_stack = 0
+	end
+	if p.*.def_vals ~= 0 then
+		seg.seg_free(a, p.*.def_vals as *u8)
+		p.*.def_vals = 0
 	end
 	p.*.vals_len = 0
 	p.*.vals_cap = 0
@@ -304,8 +360,15 @@ function _pool_destroy(p: *EvalPool)
 	p.*.work_cap = 0
 	p.*.eq_len = 0
 	p.*.eq_cap = 0
+	p.*.dts_len = 0
+	p.*.dts_cap = 0
+	p.*.dt_args_len = 0
+	p.*.dt_args_cap = 0
+	p.*.dt_scratch_cap = 0
 	p.*.def_len = 0
 	p.*.def_cap = 0
+	p.*.def_vals_len = 0
+	p.*.def_vals_cap = 0
 	p.*.memo_ready = 0
 end
 
@@ -374,6 +437,274 @@ function _pool_add_const_arr(p: *EvalPool, sid: u32, ks: u32, vs: u32, def_val: 
 	p.*.arrs_len = aidx + 1
 	local av, aok = _pool_add_val(p, abi.AVAL_ARR, sid, aidx as u64)
 	return av, aok
+end
+
+function _pool_mk_dt(p: *EvalPool, ctor_id: u32, sort_id: u32, args: *const u32, args_len: u32): u32
+	local actx = p.*.ast as *const abi.AstContext
+	if (actx as u64) == 0 then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if (actx.*.dt_ctors == 0) or (actx.*.dt_sorts == 0) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if ctor_id >= actx.*.dt_ctors_len then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local sk, sok = _sort_kind(actx, sort_id)
+	if (not sok) or (sk ~= abi.SORT_DATATYPE) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[ctor_id]
+	if cd.dt_id >= actx.*.dt_sorts_len then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local sd = (actx.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id]
+	if sd.sort_id ~= sort_id then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if cd.sels_len ~= args_len then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if ((cd.sels_off as u64) + (args_len as u64)) > (actx.*.dt_sels_len as u64) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if (args_len > 0) and ((args as u64) == 0) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	if (args_len > 0) and (actx.*.dt_sels == 0) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local sels = actx.*.dt_sels as *const abi.DtSelDesc
+	local j: u32 = 0
+	while j < args_len do
+		local av = args[j]
+		if av >= p.*.vals_len then
+			p.*.fail = 1
+			return abi.ID_NONE
+		end
+		local v = (p.*.vals as *const abi.AufliaVal)[av]
+		local sel = sels[cd.sels_off + j]
+		if (sel.ctor_id ~= ctor_id) or (sel.field_idx ~= j) then
+			p.*.fail = 1
+			return abi.ID_NONE
+		end
+		if v.sort_id ~= sel.field_sort then
+			p.*.fail = 1
+			return abi.ID_NONE
+		end
+		if not _val_kind_ok(p, actx, av, sel.field_sort) then
+			p.*.fail = 1
+			return abi.ID_NONE
+		end
+		j = j + 1
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	if not _grow(a, &p.*.dts, &p.*.dts_cap, p.*.dts_len + 1, sizeof(abi.AufliaDtEntry)) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	local didx = p.*.dts_len
+	local ea = p.*.dts as *abi.AufliaDtEntry
+	local aoff = p.*.dt_args_len
+	if args_len > 0 then
+		if not _grow(a, &p.*.dt_args, &p.*.dt_args_cap, p.*.dt_args_len + args_len, 4) then
+			p.*.fail = 1
+			return abi.ID_NONE
+		end
+		local ap = p.*.dt_args as *u32
+		local k: u32 = 0
+		while k < args_len do
+			ap[aoff + k] = args[k]
+			k = k + 1
+		end
+		p.*.dt_args_len = aoff + args_len
+	end
+	ea[didx].ctor_id = ctor_id
+	ea[didx].args_off = aoff
+	ea[didx].args_len = args_len
+	ea[didx].sort_id = sort_id
+	p.*.dts_len = didx + 1
+	local rv, rok = _pool_add_val(p, abi.AVAL_DT, sort_id, didx as u64)
+	if not rok then
+		return abi.ID_NONE
+	end
+	return rv
+end
+
+function _validate_dt_entry(p: *EvalPool, actx: *const abi.AstContext, idx: u32): bool
+	if (actx.*.dt_ctors == 0) or (actx.*.dt_sorts == 0) then
+		return false
+	end
+	if (p.*.dts == 0) or (idx >= p.*.dts_len) then
+		return false
+	end
+	local e = (p.*.dts as *const abi.AufliaDtEntry)[idx]
+	if e.ctor_id >= actx.*.dt_ctors_len then
+		return false
+	end
+	local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[e.ctor_id]
+	if cd.dt_id >= actx.*.dt_sorts_len then
+		return false
+	end
+	local sd = (actx.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id]
+	if sd.sort_id ~= e.sort_id then
+		return false
+	end
+	local sk, sok = _sort_kind(actx, e.sort_id)
+	if (not sok) or (sk ~= abi.SORT_DATATYPE) then
+		return false
+	end
+	if cd.sels_len ~= e.args_len then
+		return false
+	end
+	if ((e.args_off as u64) + (e.args_len as u64)) > (p.*.dt_args_len as u64) then
+		return false
+	end
+	if ((cd.sels_off as u64) + (e.args_len as u64)) > (actx.*.dt_sels_len as u64) then
+		return false
+	end
+	if e.args_len > 0 then
+		if (p.*.dt_args == 0) or (actx.*.dt_sels == 0) then
+			return false
+		end
+	end
+	local sels = actx.*.dt_sels as *const abi.DtSelDesc
+	local argp = p.*.dt_args as *const u32
+	local vals = p.*.vals as *const abi.AufliaVal
+	local j: u32 = 0
+	while j < e.args_len do
+		local av = argp[e.args_off + j]
+		if av >= p.*.vals_len then
+			return false
+		end
+		local sel = sels[cd.sels_off + j]
+		if (sel.ctor_id ~= e.ctor_id) or (sel.field_idx ~= j) then
+			return false
+		end
+		if vals[av].sort_id ~= sel.field_sort then
+			return false
+		end
+		if not _val_kind_ok(p, actx, av, sel.field_sort) then
+			return false
+		end
+		j = j + 1
+	end
+	return true
+end
+
+function _validate_dts(p: *EvalPool, actx: *const abi.AstContext, a: *seg.SegAlloc): bool
+	local i: u32 = 0
+	while i < p.*.dt_args_len do
+		if p.*.dt_args == 0 then
+			return false
+		end
+		if (p.*.dt_args as *const u32)[i] >= p.*.vals_len then
+			return false
+		end
+		i = i + 1
+	end
+	if p.*.dts_len > 0 then
+		if p.*.dts == 0 then
+			return false
+		end
+		local di: u32 = 0
+		while di < p.*.dts_len do
+			if not _validate_dt_entry(p, actx, di) then
+				return false
+			end
+			di = di + 1
+		end
+	end
+	i = 0
+	while i < p.*.vals_len do
+		local v = (p.*.vals as *const abi.AufliaVal)[i]
+		if v.kind == abi.AVAL_DT then
+			if (p.*.dts == 0) or (v.data >= (p.*.dts_len as u64)) then
+				return false
+			end
+			local e = (p.*.dts as *const abi.AufliaDtEntry)[v.data as usize]
+			if e.sort_id ~= v.sort_id then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	local n = p.*.dts_len
+	if n == 0 then
+		return true
+	end
+	local stp = seg.seg_alloc(a, n as usize)
+	if (stp as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, stp)
+	local _z = smem.zero(stp, n as usize)
+	local state = stp as *u8
+	local dfs: DtDfsStack
+	dfs.ptr = 0
+	dfs.len = 0
+	dfs.cap = 0
+	defer seg.seg_free(a, dfs.ptr as *u8)
+	local root: u32 = 0
+	while root < n do
+		if state[root] ~= 0 then
+			root = root + 1
+			continue
+		end
+		state[root] = 1
+		dfs.len = 0
+		if not _grow(a, &dfs.ptr, &dfs.cap, 1, sizeof(DtDfsFrame)) then
+			return false
+		end
+		local dfr = dfs.ptr as *DtDfsFrame
+		dfr[0].node = root
+		dfr[0].next = 0
+		dfs.len = 1
+		while dfs.len > 0 do
+			local top = dfs.len - 1
+			dfr = dfs.ptr as *DtDfsFrame
+			local cn = dfr[top].node
+			local e = (p.*.dts as *const abi.AufliaDtEntry)[cn]
+			local nx = dfr[top].next
+			if nx < e.args_len then
+				dfr[top].next = nx + 1
+				local av = (p.*.dt_args as *const u32)[e.args_off + nx]
+				local cv = (p.*.vals as *const abi.AufliaVal)[av]
+				if cv.kind == abi.AVAL_DT then
+					local child = cv.data as u32
+					local cst = state[child]
+					if cst == 1 then
+						return false
+					end
+					if cst == 0 then
+						state[child] = 1
+						if not _grow(a, &dfs.ptr, &dfs.cap, dfs.len + 1, sizeof(DtDfsFrame)) then
+							return false
+						end
+						dfr = dfs.ptr as *DtDfsFrame
+						dfr[dfs.len].node = child
+						dfr[dfs.len].next = 0
+						dfs.len = dfs.len + 1
+					end
+				end
+				continue
+			end
+			state[cn] = 2
+			dfs.len = top
+		end
+		root = root + 1
+	end
+	return true
 end
 
 function _import_model(p: *EvalPool, mv: *const abi.AufliaModelView, a: *seg.SegAlloc): bool
@@ -492,6 +823,42 @@ function _import_model(p: *EvalPool, mv: *const abi.AufliaModelView, a: *seg.Seg
 		end
 		p.*.consts_len = mv.*.consts_len
 	end
+	if mv.*.dts_len > 0 then
+		if mv.*.dts == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.dts, &p.*.dts_cap, mv.*.dts_len, sizeof(abi.AufliaDtEntry)) then
+			return false
+		end
+		local dst = p.*.dts as *abi.AufliaDtEntry
+		local src = mv.*.dts as *const abi.AufliaDtEntry
+		local i: u32 = 0
+		while i < mv.*.dts_len do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		p.*.dts_len = mv.*.dts_len
+	end
+	if mv.*.dt_args_len > 0 then
+		if mv.*.dt_args == 0 then
+			return false
+		end
+		if not _grow(a, &p.*.dt_args, &p.*.dt_args_cap, mv.*.dt_args_len, 4) then
+			return false
+		end
+		local dst = p.*.dt_args as *u32
+		local src = mv.*.dt_args as *const u32
+		local i: u32 = 0
+		while i < mv.*.dt_args_len do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		p.*.dt_args_len = mv.*.dt_args_len
+	end
+	local actx = p.*.ast as *const abi.AstContext
+	if not _validate_dts(p, actx, a) then
+		return false
+	end
 	return true
 end
 
@@ -512,6 +879,10 @@ function _validate_model(p: *EvalPool, actx: *const abi.AstContext): bool
 			// any element identifier is valid
 		elseif v.kind == abi.AVAL_ARR then
 			if v.data >= (p.*.arrs_len as u64) then
+				return false
+			end
+		elseif v.kind == abi.AVAL_DT then
+			if (p.*.dts == 0) or (v.data >= (p.*.dts_len as u64)) then
 				return false
 			end
 		else
@@ -638,6 +1009,21 @@ function _val_kind_ok(p: *EvalPool, actx: *const abi.AstContext, vidx: u32, sid:
 			return false
 		end
 		return v.data < (p.*.arrs_len as u64)
+	elseif k == abi.SORT_DATATYPE then
+		if v.kind ~= abi.AVAL_DT then
+			return false
+		end
+		if (p.*.dts == 0) or (v.data >= (p.*.dts_len as u64)) then
+			return false
+		end
+		local e = (p.*.dts as *const abi.AufliaDtEntry)[v.data as usize]
+		if e.sort_id ~= sid then
+			return false
+		end
+		if ((e.args_off as u64) + (e.args_len as u64)) > (p.*.dt_args_len as u64) then
+			return false
+		end
+		return true
 	end
 	return false
 end
@@ -825,6 +1211,73 @@ function _val_eq(p: *EvalPool, actx: *const abi.AstContext, v1: u32, v2: u32, a:
 				frames[top].key = 0
 				frames[top].sel1 = 0
 				frames[top].sel2 = 0
+				continue
+			elseif n1.kind == abi.AVAL_DT then
+				if (p.*.dts == 0) or (n1.data >= (p.*.dts_len as u64)) or (n2.data >= (p.*.dts_len as u64)) then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				local dd1 = n1.data as u32
+				local dd2 = n2.data as u32
+				local dts = p.*.dts as *const abi.AufliaDtEntry
+				local de1 = dts[dd1]
+				local de2 = dts[dd2]
+				if (((de1.args_off as u64) + (de1.args_len as u64)) > (p.*.dt_args_len as u64)) or (((de2.args_off as u64) + (de2.args_len as u64)) > (p.*.dt_args_len as u64)) then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				if (de1.args_len > 0) and (p.*.dt_args == 0) then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				if (n1.sort_id ~= n2.sort_id) or (de1.sort_id ~= n1.sort_id) or (de2.sort_id ~= n2.sort_id) then
+					p.*.eq_len = top
+					have = true
+					delivered_b = false
+					continue
+				end
+				if (de1.ctor_id ~= de2.ctor_id) or (de1.args_len ~= de2.args_len) then
+					p.*.eq_len = top
+					have = true
+					delivered_b = false
+					continue
+				end
+				if de1.args_len == 0 then
+					p.*.eq_len = top
+					have = true
+					delivered_b = true
+					continue
+				end
+				local dcyc = false
+				local dci: u32 = 0
+				while dci < top do
+					local ff = frames[dci]
+					if (ff.op == EQ_OP_DT) and (ff.a1 == dd1) and (ff.a2 == dd2) then
+						dcyc = true
+						break
+					end
+					dci = dci + 1
+				end
+				if dcyc then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				frames[top].op = EQ_OP_DT
+				frames[top].state = 0
+				frames[top].v1 = 0
+				frames[top].v2 = 0
+				frames[top].a1 = dd1
+				frames[top].a2 = dd2
+				frames[top].idx = 0
+				frames[top].count = de1.args_len
+				frames[top].key = 0
+				frames[top].sel1 = 0
+				frames[top].sel2 = 0
+				frames[top].cur = 0
 				continue
 			else
 				p.*.fail = 1
@@ -1083,6 +1536,77 @@ function _val_eq(p: *EvalPool, actx: *const abi.AstContext, v1: u32, v2: u32, a:
 			have = true
 			delivered_v = dv
 			continue
+		elseif op == EQ_OP_DT then
+			local dd1 = frames[top].a1
+			local dd2 = frames[top].a2
+			if (p.*.dts == 0) or (dd1 >= p.*.dts_len) or (dd2 >= p.*.dts_len) then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			local dts2 = p.*.dts as *const abi.AufliaDtEntry
+			local de1 = dts2[dd1]
+			local de2 = dts2[dd2]
+			if (((de1.args_off as u64) + (de1.args_len as u64)) > (p.*.dt_args_len as u64)) or (((de2.args_off as u64) + (de2.args_len as u64)) > (p.*.dt_args_len as u64)) then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			if (de1.args_len > 0) and (p.*.dt_args == 0) then
+				p.*.fail = 1
+				p.*.eq_len = 0
+				return false
+			end
+			local dst = frames[top].state
+			if dst == 0 then
+				local didx = frames[top].idx
+				local dcnt = frames[top].count
+				if (dcnt ~= de1.args_len) or (dcnt ~= de2.args_len) then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				if didx >= dcnt then
+					p.*.eq_len = top
+					have = true
+					delivered_b = true
+					continue
+				end
+				local dargp = p.*.dt_args as *const u32
+				local dc1 = dargp[de1.args_off + didx]
+				local dc2 = dargp[de2.args_off + didx]
+				if (dc1 >= p.*.vals_len) or (dc2 >= p.*.vals_len) then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				frames[top].state = 1
+				if not _eq_push(p, EQ_OP_COMPARE, dc1, dc2) then
+					p.*.eq_len = 0
+					return false
+				end
+				continue
+			end
+			if dst == 1 then
+				if not have then
+					p.*.fail = 1
+					p.*.eq_len = 0
+					return false
+				end
+				have = false
+				if not delivered_b then
+					p.*.eq_len = top
+					have = true
+					delivered_b = false
+					continue
+				end
+				frames[top].idx = frames[top].idx + 1
+				frames[top].state = 0
+				continue
+			end
+			p.*.fail = 1
+			p.*.eq_len = 0
+			return false
 		else
 			p.*.fail = 1
 			p.*.eq_len = 0
@@ -1197,70 +1721,238 @@ function _arr_store(p: *EvalPool, actx: *const abi.AstContext, arr_idx: u32, key
 	return nv
 end
 
+function _def_push(p: *EvalPool, a: *seg.SegAlloc, sid: u32): bool
+	if not _grow(a, &p.*.def_stack, &p.*.def_cap, p.*.def_len + 1, sizeof(DefFrame)) then
+		p.*.fail = 1
+		return false
+	end
+	local frames = p.*.def_stack as *const DefFrame
+	local i: u32 = 0
+	while i < p.*.def_len do
+		if frames[i].sort_id == sid then
+			return false
+		end
+		i = i + 1
+	end
+	local fw = p.*.def_stack as *DefFrame
+	local idx = p.*.def_len
+	fw[idx].sort_id = sid
+	fw[idx].phase = 0
+	fw[idx].dt_id = 0
+	fw[idx].ctor_id = 0
+	fw[idx].args_len = 0
+	fw[idx].next = 0
+	fw[idx].base = 0
+	fw[idx]._pad = 0
+	p.*.def_len = idx + 1
+	return true
+end
+
+function _def_result(p: *EvalPool, val: u32, a: *seg.SegAlloc): bool
+	if p.*.def_len == 0 then
+		p.*.fail = 1
+		return false
+	end
+	if not _grow(a, &p.*.def_vals, &p.*.def_vals_cap, p.*.def_vals_len + 1, 4) then
+		p.*.fail = 1
+		return false
+	end
+	local vp = p.*.def_vals as *u32
+	vp[p.*.def_vals_len] = val
+	p.*.def_vals_len = p.*.def_vals_len + 1
+	p.*.def_len = p.*.def_len - 1
+	return true
+end
+
 function _default_val_for_sort(p: *EvalPool, actx: *const abi.AstContext, sid: u32, a: *seg.SegAlloc): u32
 	p.*.def_len = 0
-	local cur = sid
-	local base: u32 = 0
-	while true do
-		local k, kok = _sort_kind(actx, cur)
-		if not kok then
-			p.*.fail = 1
-			return abi.ID_NONE
-		end
-		if k == abi.SORT_ARRAY then
-			if not _grow(a, &p.*.def_sids, &p.*.def_cap, p.*.def_len + 1, 4) then
+	p.*.def_vals_len = 0
+	if not _def_push(p, a, sid) then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	while p.*.def_len > 0 do
+		local top = p.*.def_len - 1
+		local frames = p.*.def_stack as *DefFrame
+		local phase = frames[top].phase
+		local f_sid = frames[top].sort_id
+		if phase == 0 then
+			local k, kok = _sort_kind(actx, f_sid)
+			if not kok then
 				p.*.fail = 1
 				return abi.ID_NONE
 			end
-			local ds = p.*.def_sids as *u32
-			ds[p.*.def_len] = cur
-			p.*.def_len = p.*.def_len + 1
-			local ks, vs = _sort_array_parts(actx, cur)
+			if k == abi.SORT_BOOL then
+				if not _def_result(p, p.*.bool_false, a) then
+					return abi.ID_NONE
+				end
+				continue
+			elseif (k == abi.SORT_INT) or (k == abi.SORT_REAL) then
+				local rv, rok = _pool_add_zero_rat(p, f_sid, a)
+				if (not rok) or (rv == abi.ID_NONE) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				if not _def_result(p, rv, a) then
+					return abi.ID_NONE
+				end
+				continue
+			elseif k == abi.SORT_UNINTERP then
+				local uv, uok = _pool_add_val(p, abi.AVAL_UNINTERP, f_sid, 0)
+				if (not uok) or (uv == abi.ID_NONE) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				if not _def_result(p, uv, a) then
+					return abi.ID_NONE
+				end
+				continue
+			elseif k == abi.SORT_ARRAY then
+				local ks, vs = _sort_array_parts(actx, f_sid)
+				if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				frames[top].phase = 2
+				if not _def_push(p, a, vs) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				continue
+			elseif k == abi.SORT_DATATYPE then
+				if (actx.*.dt_sorts == 0) or (actx.*.dt_sorts_len == 0) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				local dt_id = ast.find_dt_by_sort(actx, f_sid)
+				if (dt_id == abi.ID_NONE) or (dt_id >= actx.*.dt_sorts_len) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				local sd = (actx.*.dt_sorts as *const abi.DtSortDesc)[dt_id]
+				if sd.sort_id ~= f_sid then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				local bc = sd.base_ctor
+				if (bc == abi.ID_NONE) or (actx.*.dt_ctors == 0) or (bc >= actx.*.dt_ctors_len) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[bc]
+				if cd.dt_id ~= dt_id then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				if ((cd.sels_off as u64) + (cd.sels_len as u64)) > (actx.*.dt_sels_len as u64) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				if (cd.sels_len > 0) and (actx.*.dt_sels == 0) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				frames[top].phase = 1
+				frames[top].dt_id = dt_id
+				frames[top].ctor_id = bc
+				frames[top].args_len = cd.sels_len
+				frames[top].next = 0
+				frames[top].base = p.*.def_vals_len
+				continue
+			else
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+		elseif phase == 1 then
+			local f_ctor = frames[top].ctor_id
+			local f_args_len = frames[top].args_len
+			local f_next = frames[top].next
+			local f_base = frames[top].base
+			if (actx.*.dt_ctors == 0) or (f_ctor >= actx.*.dt_ctors_len) then
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+			local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[f_ctor]
+			if cd.sels_len ~= f_args_len then
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+			if f_next < f_args_len then
+				if (actx.*.dt_sels == 0) or (((cd.sels_off as u64) + (f_args_len as u64)) > (actx.*.dt_sels_len as u64)) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				local sel = (actx.*.dt_sels as *const abi.DtSelDesc)[cd.sels_off + f_next]
+				if (sel.ctor_id ~= f_ctor) or (sel.field_idx ~= f_next) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				frames[top].next = f_next + 1
+				if not _def_push(p, a, sel.field_sort) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				continue
+			end
+			if (p.*.def_vals_len as u64) < ((f_base as u64) + (f_args_len as u64)) then
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+			local args_ptr = 0 as *const u32
+			if f_args_len > 0 then
+				if (p.*.def_vals == 0) or (f_base >= p.*.def_vals_len) then
+					p.*.fail = 1
+					return abi.ID_NONE
+				end
+				args_ptr = &((p.*.def_vals as *const u32)[f_base])
+			end
+			local dv = _pool_mk_dt(p, f_ctor, f_sid, args_ptr, f_args_len)
+			if (dv == abi.ID_NONE) or (p.*.fail ~= 0) then
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+			p.*.def_vals_len = f_base
+			if not _def_result(p, dv, a) then
+				return abi.ID_NONE
+			end
+			continue
+		elseif phase == 2 then
+			if (p.*.def_vals_len == 0) or (p.*.def_vals == 0) then
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+			local clen = p.*.def_vals_len
+			local child = (p.*.def_vals as *const u32)[clen - 1]
+			p.*.def_vals_len = clen - 1
+			local ks, vs = _sort_array_parts(actx, f_sid)
 			if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
 				p.*.fail = 1
 				return abi.ID_NONE
 			end
-			cur = vs
+			local av, aok = _pool_add_const_arr(p, f_sid, ks, vs, child, a)
+			if (not aok) or (av == abi.ID_NONE) then
+				p.*.fail = 1
+				return abi.ID_NONE
+			end
+			if not _def_result(p, av, a) then
+				return abi.ID_NONE
+			end
 			continue
-		end
-		if k == abi.SORT_BOOL then
-			base = p.*.bool_false
-			break
-		elseif (k == abi.SORT_INT) or (k == abi.SORT_REAL) then
-			local rv, rok = _pool_add_zero_rat(p, cur, a)
-			if not rok then
-				return abi.ID_NONE
-			end
-			base = rv
-			break
-		elseif k == abi.SORT_UNINTERP then
-			local uv, uok = _pool_add_val(p, abi.AVAL_UNINTERP, cur, 0)
-			if not uok then
-				return abi.ID_NONE
-			end
-			base = uv
-			break
 		else
 			p.*.fail = 1
 			return abi.ID_NONE
 		end
 	end
-	local i = p.*.def_len
-	while i > 0 do
-		i = i - 1
-		local dsid = (p.*.def_sids as *const u32)[i]
-		local ks, vs = _sort_array_parts(actx, dsid)
-		if (ks == abi.ID_NONE) or (vs == abi.ID_NONE) then
-			p.*.fail = 1
-			return abi.ID_NONE
-		end
-		local av, aok = _pool_add_const_arr(p, dsid, ks, vs, base, a)
-		if not aok then
-			return abi.ID_NONE
-		end
-		base = av
+	if (p.*.def_vals_len ~= 1) or (p.*.def_vals == 0) then
+		p.*.fail = 1
+		return abi.ID_NONE
 	end
-	return base
+	local res = (p.*.def_vals as *const u32)[0]
+	if res == abi.ID_NONE then
+		p.*.fail = 1
+		return abi.ID_NONE
+	end
+	return res
 end
 
 // ============================================================================
@@ -1559,6 +2251,86 @@ function _validate_compound(actx: *const abi.AstContext, tid: u32): bool
 				return false
 			end
 			return nodes[argp[args_off]].sort == vs
+		elseif (aux >= abi.DT_OP_MIN) and (aux <= abi.DT_OP_MAX) then
+			local aux2 = node.aux2
+			if aux == abi.DT_OP_CTOR then
+				if (actx.*.dt_ctors == 0) or (actx.*.dt_sorts == 0) then
+					return false
+				end
+				if aux2 >= actx.*.dt_ctors_len then
+					return false
+				end
+				local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[aux2]
+				if cd.dt_id >= actx.*.dt_sorts_len then
+					return false
+				end
+				local sd = (actx.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id]
+				if (node.sort ~= sd.sort_id) or (args_len ~= cd.sels_len) then
+					return false
+				end
+				if ((cd.sels_off as u64) + (args_len as u64)) > (actx.*.dt_sels_len as u64) then
+					return false
+				end
+				if (args_len > 0) and (actx.*.dt_sels == 0) then
+					return false
+				end
+				local sels = actx.*.dt_sels as *const abi.DtSelDesc
+				local j: u32 = 0
+				while j < args_len do
+					local sel = sels[cd.sels_off + j]
+					if (sel.ctor_id ~= aux2) or (sel.field_idx ~= j) then
+						return false
+					end
+					if nodes[argp[args_off + j]].sort ~= sel.field_sort then
+						return false
+					end
+					j = j + 1
+				end
+				return true
+			elseif aux == abi.DT_OP_TESTER then
+				if args_len ~= 1 then
+					return false
+				end
+				if nk ~= abi.SORT_BOOL then
+					return false
+				end
+				if (actx.*.dt_ctors == 0) or (actx.*.dt_sorts == 0) then
+					return false
+				end
+				if aux2 >= actx.*.dt_ctors_len then
+					return false
+				end
+				local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[aux2]
+				if cd.dt_id >= actx.*.dt_sorts_len then
+					return false
+				end
+				local sd = (actx.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id]
+				return nodes[argp[args_off]].sort == sd.sort_id
+			elseif aux == abi.DT_OP_SEL then
+				if args_len ~= 1 then
+					return false
+				end
+				if (actx.*.dt_sels == 0) or (actx.*.dt_ctors == 0) or (actx.*.dt_sorts == 0) then
+					return false
+				end
+				if aux2 >= actx.*.dt_sels_len then
+					return false
+				end
+				local sel = (actx.*.dt_sels as *const abi.DtSelDesc)[aux2]
+				if sel.ctor_id >= actx.*.dt_ctors_len then
+					return false
+				end
+				local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[sel.ctor_id]
+				if cd.dt_id >= actx.*.dt_sorts_len then
+					return false
+				end
+				local sd = (actx.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id]
+				if node.sort ~= sel.field_sort then
+					return false
+				end
+				return nodes[argp[args_off]].sort == sd.sort_id
+			end
+			return false
 		elseif (aux >= abi.ARITH_OP_MIN) and (aux <= abi.ARITH_OP_MAX) then
 			return _validate_arith_shape(actx, tid)
 		end
@@ -2157,6 +2929,143 @@ function _compute_node(p: *EvalPool, actx: *const abi.AstContext, tid: u32, a: *
 				return 0, false
 			end
 			return nv, true
+		elseif aux == abi.DT_OP_CTOR then
+			local ctor_id = node.aux2
+			if args_len > 0 then
+				if not _grow(a, &p.*.dt_scratch, &p.*.dt_scratch_cap, args_len, 4) then
+					p.*.fail = 1
+					return 0, false
+				end
+				local tmp = p.*.dt_scratch as *u32
+				local j: u32 = 0
+				while j < args_len do
+					local av = memo_val[argp[args_off + j]]
+					if av >= p.*.vals_len then
+						p.*.fail = 1
+						return 0, false
+					end
+					tmp[j] = av
+					j = j + 1
+				end
+				local dv = _pool_mk_dt(p, ctor_id, node.sort, p.*.dt_scratch as *const u32, args_len)
+				if (dv == abi.ID_NONE) or (p.*.fail ~= 0) then
+					return 0, false
+				end
+				return dv, true
+			end
+			local dv0 = _pool_mk_dt(p, ctor_id, node.sort, 0 as *const u32, 0)
+			if (dv0 == abi.ID_NONE) or (p.*.fail ~= 0) then
+				return 0, false
+			end
+			return dv0, true
+		elseif aux == abi.DT_OP_TESTER then
+			local ctor_id = node.aux2
+			if args_len ~= 1 then
+				return 0, false
+			end
+			if (actx.*.dt_ctors == 0) or (ctor_id >= actx.*.dt_ctors_len) then
+				return 0, false
+			end
+			local av = memo_val[argp[args_off]]
+			if av >= p.*.vals_len then
+				return 0, false
+			end
+			local v = (p.*.vals as *const abi.AufliaVal)[av]
+			if v.kind ~= abi.AVAL_DT then
+				return 0, false
+			end
+			if (p.*.dts == 0) or (v.data >= (p.*.dts_len as u64)) then
+				return 0, false
+			end
+			local e = (p.*.dts as *const abi.AufliaDtEntry)[v.data as usize]
+			if e.sort_id ~= v.sort_id then
+				return 0, false
+			end
+			return _bool_result_val(p, e.ctor_id == ctor_id), true
+		elseif aux == abi.DT_OP_SEL then
+			local sel_id = node.aux2
+			if args_len ~= 1 then
+				return 0, false
+			end
+			if (actx.*.dt_sels == 0) or (sel_id >= actx.*.dt_sels_len) then
+				return 0, false
+			end
+			local sel = (actx.*.dt_sels as *const abi.DtSelDesc)[sel_id]
+			local av = memo_val[argp[args_off]]
+			if av >= p.*.vals_len then
+				return 0, false
+			end
+			local v = (p.*.vals as *const abi.AufliaVal)[av]
+			if v.kind ~= abi.AVAL_DT then
+				return 0, false
+			end
+			if (p.*.dts == 0) or (v.data >= (p.*.dts_len as u64)) then
+				return 0, false
+			end
+			local e = (p.*.dts as *const abi.AufliaDtEntry)[v.data as usize]
+			if (actx.*.dt_ctors == 0) or (e.ctor_id >= actx.*.dt_ctors_len) then
+				return 0, false
+			end
+			if e.ctor_id == sel.ctor_id then
+				if sel.field_idx >= e.args_len then
+					return 0, false
+				end
+				if ((e.args_off as u64) + (sel.field_idx as u64)) >= (p.*.dt_args_len as u64) then
+					return 0, false
+				end
+				if p.*.dt_args == 0 then
+					return 0, false
+				end
+				local fv = (p.*.dt_args as *const u32)[e.args_off + sel.field_idx]
+				if fv >= p.*.vals_len then
+					return 0, false
+				end
+				if not _val_kind_ok(p, actx, fv, node.sort) then
+					return 0, false
+				end
+				return fv, true
+			end
+			local found_sel: u32 = abi.ID_NONE
+			if p.*.uf_len > 0 then
+				if (p.*.uf_entries == 0) or (p.*.uf_args == 0) then
+					return 0, false
+				end
+				local ui: u32 = 0
+				while ui < p.*.uf_len do
+					local ue = (p.*.uf_entries as *const abi.AufliaUfEntry)[ui]
+					if (ue.sym == sel.sym) and (ue.args_len == 1) then
+						if ((ue.args_off as u64) + 1) > (p.*.uf_args_len as u64) then
+							return 0, false
+						end
+						local ua = (p.*.uf_args as *const u32)[ue.args_off]
+						if ua >= p.*.vals_len then
+							return 0, false
+						end
+						if _val_eq(p, actx, ua, av, a) then
+							if p.*.fail ~= 0 then
+								return 0, false
+							end
+							found_sel = ue.ret_val
+							break
+						end
+						if p.*.fail ~= 0 then
+							return 0, false
+						end
+					end
+					ui = ui + 1
+				end
+			end
+			if found_sel ~= abi.ID_NONE then
+				if not _val_kind_ok(p, actx, found_sel, node.sort) then
+					return 0, false
+				end
+				return found_sel, true
+			end
+			local sdef = _default_val_for_sort(p, actx, node.sort, a)
+			if (sdef == abi.ID_NONE) or (p.*.fail ~= 0) then
+				return 0, false
+			end
+			return sdef, true
 		elseif (aux >= abi.ARITH_OP_MIN) and (aux <= abi.ARITH_OP_MAX) then
 			local av, aok = _arith_eval(p, actx, tid, a)
 			return av, aok
@@ -2507,6 +3416,43 @@ function _fmt_sort(actx: *const abi.AstContext, root_sid: u32, out: *abi.OutBuf,
 			if not hsh.out_smt_sym(out, sp, sl) then
 				return false
 			end
+		elseif nd.kind == abi.SORT_DATATYPE then
+			local sp, sl = ast.sym_bytes(actx, nd.name)
+			if (sl == 0) or ((sp as u64) == 0) then
+				return false
+			end
+			if nd.args_len == 0 then
+				if not hsh.out_smt_sym(out, sp, sl) then
+					return false
+				end
+			else
+				if actx.*.sort_args == 0 then
+					return false
+				end
+				if ((nd.args_off as u64) + (nd.args_len as u64)) > (actx.*.sort_args_len as u64) then
+					return false
+				end
+				local sargs = actx.*.sort_args as *const u32
+				if not hsh.out_byte(out, 40) then
+					return false
+				end
+				if not hsh.out_smt_sym(out, sp, sl) then
+					return false
+				end
+				if not _fmt_sort_push(&stk, a, FMT_ITEM_BYTE, 41) then
+					return false
+				end
+				local j: u32 = nd.args_len
+				while j > 0 do
+					j = j - 1
+					if not _fmt_sort_push(&stk, a, FMT_ITEM_SORT, sargs[nd.args_off + j]) then
+						return false
+					end
+					if not _fmt_sort_push(&stk, a, FMT_ITEM_BYTE, 32) then
+						return false
+					end
+				end
+			end
 		elseif nd.kind == abi.SORT_ARRAY then
 			if nd.args_len ~= 2 then
 				return false
@@ -2659,6 +3605,73 @@ function _fmt_val(p: *EvalPool, actx: *const abi.AstContext, root: u32, out: *ab
 				if not _fmt_stack_push(&stk, a, FMT_FRAME_VAL, e.default_val) then
 					return false
 				end
+			elseif v.kind == abi.AVAL_DT then
+				if (p.*.dts == 0) or (p.*.dts_len == 0) or (v.data >= (p.*.dts_len as u64)) then
+					return false
+				end
+				local dti = v.data as u32
+				local de = (p.*.dts as *const abi.AufliaDtEntry)[dti]
+				if de.sort_id ~= v.sort_id then
+					return false
+				end
+				if ((de.args_off as u64) + (de.args_len as u64)) > (p.*.dt_args_len as u64) then
+					return false
+				end
+				if (de.args_len > 0) and (p.*.dt_args == 0) then
+					return false
+				end
+				if (actx.*.dt_ctors == 0) or (de.ctor_id >= actx.*.dt_ctors_len) then
+					return false
+				end
+				local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[de.ctor_id]
+				local sp, sl = ast.sym_bytes(actx, cd.sym)
+				if (sl == 0) or ((sp as u64) == 0) then
+					return false
+				end
+				if de.args_len == 0 then
+					local parametric = false
+					if (actx.*.sorts ~= 0) and (v.sort_id < actx.*.sorts_len) then
+						local snd = (actx.*.sorts as *const abi.SortNode)[v.sort_id]
+						if snd.args_len > 0 then
+							parametric = true
+						end
+					end
+					if parametric then
+						local s_as = "(as "
+						if not hsh.out_cstr(out, &s_as[0]) then
+							return false
+						end
+						if not hsh.out_smt_sym(out, sp, sl) then
+							return false
+						end
+						if not hsh.out_byte(out, 32) then
+							return false
+						end
+						if not _fmt_sort(actx, v.sort_id, out, a) then
+							return false
+						end
+						if not hsh.out_byte(out, 41) then
+							return false
+						end
+					else
+						if not hsh.out_smt_sym(out, sp, sl) then
+							return false
+						end
+					end
+					stk.len = top
+				else
+					if not hsh.out_byte(out, 40) then
+						return false
+					end
+					if not hsh.out_smt_sym(out, sp, sl) then
+						return false
+					end
+					frames[top].kind = FMT_FRAME_DT
+					frames[top].state = 0
+					frames[top].val_idx = 0
+					frames[top].arr_idx = dti
+					frames[top].cur = 0
+				end
 			else
 				return false
 			end
@@ -2719,6 +3732,37 @@ function _fmt_val(p: *EvalPool, actx: *const abi.AstContext, root: u32, out: *ab
 				frames[top].cur = frames[top].cur + 1
 				frames[top].state = 3
 			else
+				return false
+			end
+		elseif fk == FMT_FRAME_DT then
+			local ddi = frames[top].arr_idx
+			if (p.*.dts == 0) or (ddi >= p.*.dts_len) then
+				return false
+			end
+			local dde = (p.*.dts as *const abi.AufliaDtEntry)[ddi]
+			if ((dde.args_off as u64) + (dde.args_len as u64)) > (p.*.dt_args_len as u64) then
+				return false
+			end
+			local dcur = frames[top].cur
+			if dcur >= dde.args_len then
+				if not hsh.out_byte(out, 41) then
+					return false
+				end
+				stk.len = top
+				continue
+			end
+			if p.*.dt_args == 0 then
+				return false
+			end
+			local dval = (p.*.dt_args as *const u32)[dde.args_off + dcur]
+			if dval >= p.*.vals_len then
+				return false
+			end
+			frames[top].cur = dcur + 1
+			if not hsh.out_byte(out, 32) then
+				return false
+			end
+			if not _fmt_stack_push(&stk, a, FMT_FRAME_VAL, dval) then
 				return false
 			end
 		else
@@ -2884,6 +3928,32 @@ export function sort_max_uninterp(mv: *const abi.AufliaModelView, sid: u32): u64
 			end
 		end
 		i = i + 1
+	end
+	// Walk nested AVAL_DT argument values as well so no U!val!k declaration is missed.
+	if (mv.*.dts_len > 0) and (mv.*.dts ~= 0) and (mv.*.dt_args_len > 0) and (mv.*.dt_args ~= 0) then
+		local dts = mv.*.dts as *const abi.AufliaDtEntry
+		local dargs = mv.*.dt_args as *const u32
+		local di: u32 = 0
+		while di < mv.*.dts_len do
+			local de = dts[di]
+			if ((de.args_off as u64) + (de.args_len as u64)) <= (mv.*.dt_args_len as u64) then
+				local dj: u32 = 0
+				while dj < de.args_len do
+					local av = dargs[de.args_off + dj]
+					if av < mv.*.vals_len then
+						local v2 = vals[av]
+						if (v2.kind == abi.AVAL_UNINTERP) and (v2.sort_id == sid) then
+							if (not found) or (v2.data > mx) then
+								mx = v2.data
+								found = true
+							end
+						end
+					end
+					dj = dj + 1
+				end
+			end
+			di = di + 1
+		end
 	end
 	if not found then
 		return 1

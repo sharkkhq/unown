@@ -124,10 +124,17 @@ printf '%s\n' "$OUT4B"
 printf '%s\n' "$OUT4B" | grep -qF '(error'
 OUT4C="$("$UNOWN" -smt2 -in <<'EOF'
 (set-logic QF_DT)
-; Mixed DT with Int field fails closed cleanly to unknown (zero crash!)
+; Mixed DT with Int field is now solved cleanly by C7 (QF_DTLIA)!
 (declare-datatype IntBox ((ib (v Int))))
 (declare-const ibx IntBox)
 (assert ((_ is ib) ibx))
+(check-sat)
+(reset)
+(set-logic QF_DT)
+; Unsupported DT with BitVec field fails closed cleanly to unknown (zero crash!)
+(declare-datatype BvBox ((bb (bv (_ BitVec 8)))))
+(declare-const bbx BvBox)
+(assert ((_ is bb) bbx))
 (check-sat)
 (reset)
 (set-logic QF_DT)
@@ -163,7 +170,7 @@ EOF
 )"
 printf '%s\n' "$OUT4C"
 test "$(printf '%s\n' "$OUT4C" | grep -c '^unknown$')" -eq 1
-test "$(printf '%s\n' "$OUT4C" | grep -c '^sat$')" -eq 4
+test "$(printf '%s\n' "$OUT4C" | grep -c '^sat$')" -eq 5
 printf '%s\n' "$OUT4C" | grep -qF '(declare-fun U!val!0 () U)'
 printf '%s\n' "$OUT4C" | grep -qF '(declare-fun U!val!1 () U)'
 echo "  PASS: all Hydrogen & DeepSeek adversarial M8B regressions verified"

@@ -7901,7 +7901,17 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					return false
 				end
 			elseif (fd.arity == 0) and (fd.ret_sort < sorts_len) and (sorts[fd.ret_sort].kind == abi.SORT_DATATYPE) then
-				local ok_dt = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32) and dteval.eval_dt_format(actx, &dmv_m, fd.const_term, out, a) and hsh.out_cstr(out, &s_end_nl[0])
+				local ok_dt = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32)
+				if ok_dt then
+					if dt_valid then
+						ok_dt = dteval.eval_dt_format(actx, &dmv_m, fd.const_term, out, a)
+					else
+						local empty_amv: abi.AufliaModelView
+						local _zem = smem.zero(&empty_amv as *u8, sizeof(abi.AufliaModelView) as usize)
+						ok_dt = aeval.eval_format_term(actx, &empty_amv, fd.const_term, out, a)
+					end
+				end
+				ok_dt = ok_dt and hsh.out_cstr(out, &s_end_nl[0])
 				if not ok_dt then
 					sess.*.oom = 1
 					local eo_dt = "out of memory formatting model"
