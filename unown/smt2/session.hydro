@@ -3181,7 +3181,7 @@ function _solve_silent(sess: *abi.SmtSession, assumps: *const u32, num_a: u32, f
 				return st
 			end
 			local svals = sat.model_ptr(sctx)
-			local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+			local tres = tbus.check_full_inc(bus, sctx)
 			if tres == abi.BUS_CONFLICT then
 				local larr = bus.*.lemma as *const u32
 				local pos: u32 = 0
@@ -4242,7 +4242,7 @@ function _solve_quant_ground(sess: *abi.SmtSession, g_terms: *const u32, g_len: 
 				return st
 			end
 			local svals = sat.model_ptr(sctx)
-			local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+			local tres = tbus.check_full_inc(bus, sctx)
 			if tres == abi.BUS_CONFLICT then
 				local larr = bus.*.lemma as *const u32
 				local pos: u32 = 0
@@ -6582,7 +6582,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 			end
 
 			local svals = sat.model_ptr(sctx)
-			local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+			local tres = tbus.check_full_inc(bus, sctx)
 			if tres == abi.BUS_CONFLICT then
 				local larr = bus.*.lemma as *const u32
 				local pos: u32 = 0
@@ -6662,7 +6662,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		end
 
 		local svals = sat.model_ptr(sctx)
-		local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+		local tres = tbus.check_full_inc(bus, sctx)
 		if tres == abi.BUS_CONFLICT then
 			local larr = bus.*.lemma as *const u32
 			local pos: u32 = 0
@@ -8579,7 +8579,7 @@ function _solve_mus_subset(sess: *abi.SmtSession, assumps: *const u32, num_a: u3
 				return st
 			end
 			local svals = sat.model_ptr(sctx)
-			local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+			local tres = tbus.check_full_inc(bus, sctx)
 			if tres == abi.BUS_CONFLICT then
 				local larr = bus.*.lemma as *const u32
 				local pos: u32 = 0

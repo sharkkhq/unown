@@ -19,6 +19,7 @@ const MAX_ITEMS: u32 = 0x1fffffff
 const INIT_HT_CAP: u32 = 128
 const MAX_BATCH_CONFLICTS: u32 = 64
 const UNSET_U64: u64 = 0xffffffffffffffff
+const ATOM_L0_COMMITTED: u32 = 0x80000000
 
 region text
 
@@ -536,6 +537,206 @@ export function check_full(bus: *abi.TheoryBus, sat_vals: *const u8, num_sat_var
 					return abi.BUS_ERR
 				end
 				// Negate every explained positive premise literal: (!l_1 v ... v !l_k v at.sat_lit)
+				local exp_len = bus.*.lemma_len - (len_idx + 1)
+				local larr = bus.*.lemma as *u32
+				local has_sat_lit = false
+				local k: u32 = 0
+				while k < exp_len do
+					local nl = larr[len_idx + 1 + k] ^ 1
+					larr[len_idx + 1 + k] = nl
+					if nl == at.sat_lit then
+						has_sat_lit = true
+					end
+					k = k + 1
+				end
+				if not has_sat_lit then
+					if not _lemma_push(bus, at.sat_lit) then
+						local _ = euf.pop(ec)
+						return abi.BUS_ERR
+					end
+				end
+				local larr2 = bus.*.lemma as *u32
+				larr2[len_idx] = bus.*.lemma_len - (len_idx + 1)
+				bus.*.theory_lemmas = bus.*.theory_lemmas + 1
+				conflicts = conflicts + 1
+				if conflicts >= MAX_BATCH_CONFLICTS then
+					break
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	if conflicts > 0 then
+		local _ = euf.pop(ec)
+		return abi.BUS_CONFLICT
+	end
+
+	bus.*.model_valid = 1
+	return abi.BUS_SAT
+end
+
+function _extract_bool_conflict(bus: *abi.TheoryBus, ec: *abi.EufSolver): bool
+	local len_idx = bus.*.lemma_len
+	if not _lemma_push(bus, 0) then
+		return false
+	end
+	if not euf.explain(ec, ec.*.true_node, ec.*.false_node, &bus.*.lemma, &bus.*.lemma_len, &bus.*.lemma_cap) then
+		bus.*.oom = 1
+		return false
+	end
+	local larr = bus.*.lemma as *u32
+	local cl_len = bus.*.lemma_len - (len_idx + 1)
+	local k: u32 = 0
+	while k < cl_len do
+		larr[len_idx + 1 + k] = larr[len_idx + 1 + k] ^ 1
+		k = k + 1
+	end
+	larr[len_idx] = cl_len
+	bus.*.theory_lemmas = bus.*.theory_lemmas + 1
+	return true
+end
+
+// Incremental consistency check: permanently commits SAT level-0/user-scope-0
+// atoms into EUF scope 0 once, then checks only the remaining atoms at scope 1.
+// On BUS_SAT, EUF remains pushed at scope 1 with `bus.model_valid = 1`.
+export function check_full_inc(bus: *abi.TheoryBus, sctx: *const abi.SatSolver): u32
+	if bus.*.oom ~= 0 then
+		return abi.BUS_ERR
+	end
+	invalidate_model(bus)
+	bus.*.lemma_len = 0
+	bus.*.theory_checks = bus.*.theory_checks + 1
+
+	local ec = bus.*.euf as *abi.EufSolver
+	local sat_vals = sctx.*.val as *const u8
+	local sat_lvl = sctx.*.level as *const u32
+	local num_sat_vars = sctx.*.num_vars
+
+	if ec.*.conflict_flag ~= 0 then
+		if not _extract_bool_conflict(bus, ec) then
+			return abi.BUS_ERR
+		end
+		return abi.BUS_CONFLICT
+	end
+
+	local atoms = bus.*.atoms as *abi.TheoryAtom
+	local n = bus.*.atoms_len
+
+	// Phase 0: Commit permanent SAT level-0, user-scope-0 atoms into EUF scope 0 once forever
+	local can_commit = (sctx.*.val ~= 0) and (sctx.*.level ~= 0)
+	if can_commit then
+		local i0: u32 = 0
+		while i0 < n do
+			local at = atoms[i0]
+			if at.scope_lvl == 0 then
+				local v = at.sat_lit >> 1
+				if (v < num_sat_vars) and (sat_lvl[v] == 0) and (sat_vals[v] ~= abi.VAL_UNDEF) then
+					if at.kind == abi.ATOM_EQ then
+						if _lit_is_true(sat_vals, num_sat_vars, at.sat_lit) then
+							if not euf.assert_eq(ec, at.u_node, at.v_node, at.sat_lit) then
+								bus.*.oom = 1
+								return abi.BUS_ERR
+							end
+							atoms[i0].scope_lvl = ATOM_L0_COMMITTED
+							if ec.*.conflict_flag ~= 0 then
+								if not _extract_bool_conflict(bus, ec) then
+									return abi.BUS_ERR
+								end
+								return abi.BUS_CONFLICT
+							end
+						end
+					elseif at.kind == abi.ATOM_BOOL_UF then
+						if _lit_is_true(sat_vals, num_sat_vars, at.sat_lit) then
+							if not euf.assert_eq(ec, at.u_node, ec.*.true_node, at.sat_lit) then
+								bus.*.oom = 1
+								return abi.BUS_ERR
+							end
+						else
+							if not euf.assert_eq(ec, at.u_node, ec.*.false_node, at.sat_lit ^ 1) then
+								bus.*.oom = 1
+								return abi.BUS_ERR
+							end
+						end
+						atoms[i0].scope_lvl = ATOM_L0_COMMITTED
+						if ec.*.conflict_flag ~= 0 then
+							if not _extract_bool_conflict(bus, ec) then
+								return abi.BUS_ERR
+							end
+							return abi.BUS_CONFLICT
+						end
+					end
+				end
+			end
+			i0 = i0 + 1
+		end
+	end
+
+	// Phase 1: Temporary EUF scope 1 for only non-committed atoms
+	if not euf.push(ec) then
+		bus.*.oom = 1
+		return abi.BUS_ERR
+	end
+
+	local i: u32 = 0
+	while i < n do
+		local at = atoms[i]
+		if (at.scope_lvl & ATOM_L0_COMMITTED) ~= 0 then
+			i = i + 1
+			continue
+		end
+		if at.kind == abi.ATOM_EQ then
+			if _lit_is_true(sat_vals, num_sat_vars, at.sat_lit) then
+				if not euf.assert_eq(ec, at.u_node, at.v_node, at.sat_lit) then
+					local _ = euf.pop(ec)
+					bus.*.oom = 1
+					return abi.BUS_ERR
+				end
+			end
+		elseif at.kind == abi.ATOM_BOOL_UF then
+			if _lit_is_true(sat_vals, num_sat_vars, at.sat_lit) then
+				if not euf.assert_eq(ec, at.u_node, ec.*.true_node, at.sat_lit) then
+					local _ = euf.pop(ec)
+					bus.*.oom = 1
+					return abi.BUS_ERR
+				end
+			else
+				if not euf.assert_eq(ec, at.u_node, ec.*.false_node, at.sat_lit ^ 1) then
+					local _ = euf.pop(ec)
+					bus.*.oom = 1
+					return abi.BUS_ERR
+				end
+			end
+		end
+
+		if ec.*.conflict_flag ~= 0 then
+			local ok = _extract_bool_conflict(bus, ec)
+			local _ = euf.pop(ec)
+			if not ok then
+				return abi.BUS_ERR
+			end
+			return abi.BUS_CONFLICT
+		end
+		i = i + 1
+	end
+
+	// Phase 2: Check all negative ATOM_EQ disequalities (batching up to MAX_BATCH_CONFLICTS)
+	local conflicts: u32 = 0
+	i = 0
+	while i < n do
+		local at = atoms[i]
+		if (at.kind == abi.ATOM_EQ) and (not _lit_is_true(sat_vals, num_sat_vars, at.sat_lit)) then
+			if euf.are_equal(ec, at.u_node, at.v_node) then
+				local len_idx = bus.*.lemma_len
+				if not _lemma_push(bus, 0) then
+					local _ = euf.pop(ec)
+					return abi.BUS_ERR
+				end
+				if not euf.explain(ec, at.u_node, at.v_node, &bus.*.lemma, &bus.*.lemma_len, &bus.*.lemma_cap) then
+					local _ = euf.pop(ec)
+					bus.*.oom = 1
+					return abi.BUS_ERR
+				end
 				local exp_len = bus.*.lemma_len - (len_idx + 1)
 				local larr = bus.*.lemma as *u32
 				local has_sat_lit = false

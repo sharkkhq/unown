@@ -268,26 +268,6 @@ function _heap_pop(s: *abi.SatSolver): u32
 	return top_v
 end
 
-function _heap_remove(s: *abi.SatSolver, v: u32)
-	local pos = s.*.heap_pos as *u32
-	local p = pos[v]
-	if p == abi.HEAP_NONE then
-		return
-	end
-	local hp = s.*.heap as *u32
-	local nlen = s.*.heap_len - 1
-	local last_v = hp[nlen]
-	s.*.heap_len = nlen
-	pos[v] = abi.HEAP_NONE
-	if p < nlen then
-		hp[p] = last_v
-		pos[last_v] = p
-		_heap_sift_up(s, p)
-		local np = pos[last_v]
-		_heap_sift_down(s, np)
-	end
-end
-
 function _rescale_var_activities(s: *abi.SatSolver)
 	local act = s.*.activity as *u64
 	local nv = s.*.num_vars
@@ -1012,6 +992,7 @@ function _compact_clauses(s: *abi.SatSolver): bool
 	if s.*.proof == 0 then
 		local vals = s.*.val as *const u8
 		local ph = s.*.saved_phase as *u8
+		local retired_any = false
 		local v: u32 = 0
 		while v < nv do
 			if (ph[v] == 255) and (live[v] == 0) then
@@ -1019,9 +1000,36 @@ function _compact_clauses(s: *abi.SatSolver): bool
 					_enqueue(s, (v << 1) | 1, abi.CREF_NONE)
 				end
 				ph[v] = abi.VAL_FALSE
-				_heap_remove(s, v)
+				retired_any = true
 			end
 			v = v + 1
+		end
+		// Linear O(heap_len) compaction + bottom-up Floyd heapify (avoids O(K log N) _heap_remove churn!)
+		if retired_any and (s.*.heap_len > 0) then
+			local hp = s.*.heap as *u32
+			local hpos = s.*.heap_pos as *u32
+			local hlen = s.*.heap_len
+			local hw: u32 = 0
+			local hr: u32 = 0
+			while hr < hlen do
+				local hv = hp[hr]
+				if vals[hv] == abi.VAL_UNDEF then
+					hp[hw] = hv
+					hpos[hv] = hw
+					hw = hw + 1
+				else
+					hpos[hv] = abi.HEAP_NONE
+				end
+				hr = hr + 1
+			end
+			s.*.heap_len = hw
+			if hw > 1 then
+				local hi: u32 = hw >> 1
+				while hi > 0 do
+					hi = hi - 1
+					_heap_sift_down(s, hi)
+				end
+			end
 		end
 	end
 	return true
@@ -1094,9 +1102,29 @@ export function scope_pop(s: *abi.SatSolver): bool
 		_drat_emit(s, false, 0 as *const u32, 0)
 		return true
 	end
-	// Amortized level-0 compaction: trigger once per 64 newly allocated variables (or large popped scope).
-	local span = s.*.num_vars - act_var
-	if (span >= 64) or (((s.*.num_vars - 1) >> 6) > (act_var >> 6)) then
+	// Every variable `mv > act_var` was allocated inside the popped scope, so every clause mentioning `mv`
+	// carries `~act_var` (now TRUE at level 0). Retiring `mv` immediately at level 0 prevents VSIDS heap churn!
+	if s.*.proof == 0 then
+		local vals = s.*.val as *const u8
+		local rv: u32 = act_var + 1
+		local retired = false
+		while rv < nv do
+			if vals[rv] == abi.VAL_UNDEF then
+				_enqueue(s, (rv << 1) | 1, abi.CREF_NONE)
+				retired = true
+			end
+			ph[rv] = abi.VAL_FALSE
+			rv = rv + 1
+		end
+		if retired then
+			if _propagate(s) ~= abi.CREF_NONE then
+				s.*.unsat_permanent = 1
+				return true
+			end
+		end
+	end
+	// Ratio-amortized level-0 arena compaction: reclaim dead clauses once per 2048-var stride.
+	if ((s.*.num_vars - 1) >> 11) > (act_var >> 11) then
 		if not _compact_clauses(s) then
 			return false
 		end
