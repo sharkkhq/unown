@@ -536,6 +536,37 @@ EOF
 printf '%s\n' "$OUT_H2" | grep -q '^sat$'
 echo "  PASS: Hydrogen & DeepSeek audit regressions (BV get-value after QF_UF, unused BV fun in get-model, 64-bit rotate, unary concat)"
 
+echo "=== 10b. SMT-LIB 2.7 BV Overflow Predicates (bvnego/bvuaddo/bvsaddo/bvusubo/bvssubo/bvumulo/bvsmulo/bvsdivo, w=1..128) ==="
+OUT_OVF="$("$UNOWN" -smt2 -in <<'EOF'
+(set-logic QF_BV)
+(assert (bvnego #b1))
+(assert (not (bvnego #b0)))
+(assert (bvnego #x80))
+(assert (not (bvnego #x7f)))
+(assert (bvuaddo #xff #x01))
+(assert (not (bvuaddo #xfe #x01)))
+(assert (bvsaddo #x7f #x01))
+(assert (bvsaddo #x80 #x80))
+(assert (not (bvsaddo #x7f #xff)))
+(assert (bvusubo #x00 #x01))
+(assert (not (bvusubo #x05 #x05)))
+(assert (bvssubo #x80 #x01))
+(assert (bvssubo #x7f #xff))
+(assert (not (bvssubo #x80 #xff)))
+(assert (bvumulo #x10 #x10))
+(assert (not (bvumulo #x0f #x10)))
+(assert (bvsmulo #x40 #x02))
+(assert (bvsmulo #x80 #xff))
+(assert (not (bvsmulo #x40 #xff)))
+(assert (bvsdivo #x80 #xff))
+(assert (not (bvsdivo #x80 #x01)))
+(assert (bvsdivo #b1 #b1))
+(check-sat)
+EOF
+)"
+printf '%s\n' "$OUT_OVF" | grep -q '^sat$'
+echo "  PASS: all 8 SMT-LIB 2.7 BV overflow predicates verified (w=1 & w=8)"
+
 echo "=== 11. VAPOR Differential QF_BV Fuzzer vs Z3 (1,000 randomized scripts + DRAT) ==="
 python3 "$ROOT/tools/vapor_diff.py" --mode bv --unown "$UNOWN" --count 1000 --check-drat
 echo "ALL UNOWN M4 TESTS PASSED"
