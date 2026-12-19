@@ -356,6 +356,7 @@ TERM_PURE_ABV   = 8
 TERM_PURE_ARITH = 16
 TERM_PURE_FP    = 32
 TERM_PURE_DT    = 64
+TERM_PURE_STR   = 128
 
 // Interned symbol span in AstContext.str_bytes (16 bytes)
 struct SymSpan, layout=c
@@ -504,8 +505,10 @@ struct ScopeFrame, layout=c
 	dt_sorts_len:        u32
 	dt_ctors_len:        u32
 	dt_sels_len:         u32
+	non_str_cnt:         u32
+	_pad_sf3:            u32
 end
-assert ScopeFrame.SIZE == 64
+assert ScopeFrame.SIZE == 72
 
 // Freestanding incremental SMT-LIB 2.6 session (288 bytes)
 struct SmtSession, layout=c
@@ -563,9 +566,10 @@ struct SmtSession, layout=c
 	fp:                  u64
 	dt:                  u64
 	non_dt_cnt:          u32
-	_pad_dt:             u32
+	non_str_cnt:         u32
+	str_st:              u64
 end
-assert SmtSession.SIZE == 312
+assert SmtSession.SIZE == 320
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
@@ -1464,3 +1468,104 @@ struct DtModelView, layout=c
 	_pad:         u32
 end
 assert DtModelView.SIZE == 88
+
+// ============================================================================
+// M8C: Strings & Regular Expressions (QF_S / QF_SLIA)
+// ============================================================================
+
+STR_MAX_CHAR = 196607 // 0x2ffff — SMT-LIB 2.6 Unicode scalar upper bound
+
+STR_OP_MIN        = 600
+STR_OP_CONCAT     = 600 // advise:ignore enum-opportunity
+STR_OP_LEN        = 601
+STR_OP_AT         = 602
+STR_OP_SUBSTR     = 603
+STR_OP_PREFIXOF   = 604
+STR_OP_SUFFIXOF   = 605
+STR_OP_CONTAINS   = 606
+STR_OP_INDEXOF    = 607
+STR_OP_REPLACE    = 608
+STR_OP_LT         = 609
+STR_OP_LE         = 610
+STR_OP_TO_INT     = 611
+STR_OP_FROM_INT   = 612
+STR_OP_TO_CODE    = 613
+STR_OP_FROM_CODE  = 614
+STR_OP_IS_DIGIT   = 615
+STR_OP_IN_RE      = 616
+STR_OP_TO_RE      = 617
+STR_OP_RE_NONE    = 618
+STR_OP_RE_ALL     = 619
+STR_OP_RE_ALLCHAR = 620
+STR_OP_RE_CONCAT  = 621
+STR_OP_RE_UNION   = 622
+STR_OP_RE_INTER   = 623
+STR_OP_RE_COMP    = 624
+STR_OP_RE_DIFF    = 625
+STR_OP_RE_STAR    = 626
+STR_OP_RE_PLUS    = 627
+STR_OP_RE_OPT     = 628
+STR_OP_RE_RANGE   = 629
+STR_OP_RE_POWER   = 630
+STR_OP_RE_LOOP    = 631
+STR_OP_MAX        = 631
+
+// Concrete String model entry (16 bytes): codepoints in StrState.model_chars[off..off+len-1]
+struct StrModelEntry, layout=c
+	term_id:   u32
+	chars_off: u32
+	chars_len: u32
+	_pad:      u32
+end
+assert StrModelEntry.SIZE == 16
+
+// Concrete Bool model entry for QF_SLIA (8 bytes)
+struct StrBoolEntry, layout=c
+	term_id: u32
+	val:     u32
+end
+assert StrBoolEntry.SIZE == 8
+
+// Concrete Int model entry for QF_SLIA (40 bytes: term_id + BigInt)
+struct StrIntEntry, layout=c
+	term_id: u32
+	_pad:    u32
+	val:     u8[32]
+end
+assert StrIntEntry.SIZE == 40
+
+// Read-only QF_S / QF_SLIA model view for independent AST str_eval (64 bytes)
+struct StrModelView, layout=c
+	str_entries:     u64 // *const StrModelEntry
+	chars:           u64 // *const u32
+	int_entries:     u64 // *const StrIntEntry
+	bool_entries:    u64 // *const StrBoolEntry
+	str_entries_len: u32
+	chars_len:       u32
+	int_entries_len: u32
+	bool_entries_len: u32
+	valid:           u32
+	_pad:            u32
+end
+assert StrModelView.SIZE == 56
+
+// Freestanding Strings & Regular Expressions (QF_S / QF_SLIA) state (104 bytes)
+struct StrState, layout=c
+	alloc:            u64
+	ast:              u64
+	str_entries:      u64
+	str_entries_len:  u32
+	str_entries_cap:  u32
+	chars:            u64
+	chars_len:        u32
+	chars_cap:        u32
+	int_entries:      u64
+	int_entries_len:  u32
+	int_entries_cap:  u32
+	bool_entries:     u64
+	bool_entries_len: u32
+	bool_entries_cap: u32
+	model_valid:      u32
+	oom:              u32
+end
+assert StrState.SIZE == 88

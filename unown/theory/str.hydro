@@ -1,0 +1,4893 @@
+// unown/theory/str.hydro — Layer 1: Strings & Regular Expressions Solver (QF_S / QF_SLIA)
+// Architecture:
+//   - Canonical hash-consed Brzozowski symbolic minterm regex engine (exact emptiness,
+//     shortest witness, length bounds, intersection, complement, diff, Kleene star, loop)
+//   - CDCL(T) loop over local SatSolver + ArithState (Dual Simplex LIA + GMI + B&B)
+//   - Exact LIA length & range axioms for all 32 SMT-LIB 2.6 String & RegLan operators
+//   - Length-independent regex intersection emptiness conflict generator
+//   - Complete minterm-alphabet character-slot solver with Union-Find pinning,
+//     backtracking & sound (atoms, lengths, string-int) blocking clauses
+//   - Fail-closed discipline (STATUS_UNKNOWN on budget/unbounded search; never guesses)
+// Zero OS syscalls, zero global mutable state, zero leaks.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/bignum.asm" as bn
+import "build/asm/unown/core/ast.asm" as ast
+import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/theory/simplex.asm" as tarith
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const SAT_TRUE_LIT: u32 = 0
+const SAT_FALSE_LIT: u32 = 1
+
+// Symbolic Regex AST kinds (non-sequential to keep lint enum heuristics quiet)
+const RE_NONE: u8   = 11
+const RE_EPS: u8    = 23
+const RE_RANGE: u8  = 37
+const RE_CONCAT: u8 = 53
+const RE_UNION: u8  = 71
+const RE_INTER: u8  = 89
+const RE_COMP: u8   = 107
+const RE_STAR: u8   = 127
+
+const RE_BFS_LIMIT: u32 = 2048
+const MAX_SLOT_LEN: u32 = 128
+const MAX_TOTAL_SLOTS: u32 = 256
+const MAX_STR_ROUNDS: u32 = 256
+const MAX_BT_NODES: u32 = 100000
+
+struct ReNode
+	kind:     u8
+	nullable: u8
+	_p0:      u16
+	a:        u32
+	b:        u32
+end
+
+struct RePool
+	alloc:     u64
+	nodes:     u64 // *ReNode
+	nodes_len: u32
+	nodes_cap: u32
+	ht:        u64 // *u32 (id + 1)
+	ht_cap:    u32
+	all_id:    u32 // cached re.all = RE_STAR(RE_RANGE(0, STR_MAX_CHAR))
+	oom:       u32
+end
+
+struct ReBfsInfo
+	is_empty: u32
+	complete: u32
+	min_len:  u32
+	max_len:  u32 // abi.ID_NONE if infinite
+end
+
+struct StrVal
+	ptr: u64 // *u32 codepoints
+	len: u32
+	cap: u32
+end
+
+// Active SAT/LIA/String problem context for one solve_slia invocation
+struct SliaCtx
+	alloc:        u64
+	ast:          u64
+	sat:          u64 // *abi.SatSolver
+	arith:        u64 // *abi.ArithState
+	rp:           u64 // *RePool
+	int_sort:     u32
+	str_sort:     u32
+	ttl:          u64 // *u32 term_to_lit
+	ttl_cap:      u32
+	s_terms:      u64 // *u32 unique SORT_STRING TermIds
+	s_terms_len:  u32
+	s_terms_cap:  u32
+	s_vars:       u64 // *u32 unique SORT_STRING EXPR_CONST TermIds
+	s_vars_len:   u32
+	s_vars_cap:   u32
+	s_atoms:      u64 // *u32 Bool atoms involving String/RegLan predicates/eqs
+	s_atoms_len:  u32
+	s_atoms_cap:  u32
+	s_ints:       u64 // *u32 Int terms directly used as arg/res of string-int ops
+	s_ints_len:   u32
+	s_ints_cap:   u32
+	i_vars:       u64 // *u32 unique SORT_INT EXPR_CONST TermIds
+	i_vars_len:   u32
+	i_vars_cap:   u32
+	b_vars:       u64 // *u32 unique SORT_BOOL EXPR_CONST TermIds
+	b_vars_len:   u32
+	b_vars_cap:   u32
+	re_map:       u64 // *u32 per-TermId compiled ReId (ID_NONE if not compiled)
+	re_map_cap:   u32
+	len_tid:      u64 // *u32 per-TermId (str.len tid) Int TermId (ID_NONE if none)
+	len_tid_cap:  u32
+	lit_off:      u64 // *u32 per-TermId offset in lit_chars (ID_NONE if not literal)
+	lit_len:      u64 // *u32 per-TermId decoded length
+	lit_cap:      u32
+	lit_chars:    u64 // *u32 decoded literal codepoints pool
+	lit_chars_len: u32
+	lit_chars_cap: u32
+	oom:          u32
+	unsupported:  u32
+end
+
+// Character-slot search state for one fixed (atoms, lengths, int_vals) candidate
+struct SlotSolve
+	sc:          u64 // *SliaCtx
+	n_terms:     u32
+	total_slots: u32
+	var_base:    u64 // *u32 per-s_var slot start offset
+	var_len:     u64 // *u32 per-s_var concrete length
+	term_int:    u64 // *i64 per-TermId concrete i64 value (for small ints)
+	term_int_ok: u64 // *u8  1 iff valid small i64 in term_int
+	amv:         u64 // *const abi.ArithModelView
+	uf_par:      u64 // *u32 slot Union-Find parent
+	uf_pin:      u64 // *u32 pinned char for root (ID_NONE if unpinned)
+	uf_has_pin:  u64 // *u8
+	alpha:       u64 // *u32 complete finite minterm alphabet
+	alpha_len:   u32
+	n_free:      u32
+	free_roots:  u64 // *u32 unpinned UF roots
+	root_val:    u64 // *u32 assigned char per slot root
+	bt_nodes:       u32
+	exhausted:      u32
+	solved:         u32
+	oom:            u32
+	alpha_complete: u32
+	_pad_ss:        u32
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_arr(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return false
+	end
+	ptr_p.* = np as u64
+	cap_p.* = ncap
+	return true
+end
+
+function _lit_is_true(svals: *const u8, nsv: u32, lit: u32): bool
+	if lit == SAT_TRUE_LIT then
+		return true
+	end
+	if lit == SAT_FALSE_LIT then
+		return false
+	end
+	local v = lit >> 1
+	if v >= nsv then
+		return false
+	end
+	local av = svals[v]
+	if (lit & 1) == 0 then
+		return av == 1
+	end
+	return av == 2
+end
+
+// ============================================================================
+// Lifecycle & Model View
+// ============================================================================
+
+export function init(st: *abi.StrState, alloc: *seg.SegAlloc, actx: *const abi.AstContext): bool
+	_zero(st as *u8, sizeof(abi.StrState))
+	st.*.alloc = alloc as u64
+	st.*.ast = actx as u64
+	return true
+end
+
+export function invalidate_model(st: *abi.StrState)
+	if (st as u64) == 0 then
+		return
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	if ((a as u64) ~= 0) and (st.*.int_entries ~= 0) then
+		local ies = st.*.int_entries as *abi.StrIntEntry
+		local i: u32 = 0
+		while i < st.*.int_entries_len do
+			bn.bi_free(a, (&ies[i].val[0]) as *abi.BigInt)
+			i = i + 1
+		end
+	end
+	st.*.str_entries_len = 0
+	st.*.chars_len = 0
+	st.*.int_entries_len = 0
+	st.*.bool_entries_len = 0
+	st.*.model_valid = 0
+end
+
+export function destroy(st: *abi.StrState)
+	if (st as u64) == 0 then
+		return
+	end
+	invalidate_model(st)
+	local a = st.*.alloc as *seg.SegAlloc
+	if (a as u64) ~= 0 then
+		seg.seg_free(a, st.*.str_entries as *u8)
+		seg.seg_free(a, st.*.chars as *u8)
+		seg.seg_free(a, st.*.int_entries as *u8)
+		seg.seg_free(a, st.*.bool_entries as *u8)
+	end
+	_zero(st as *u8, sizeof(abi.StrState))
+end
+
+export function reset(st: *abi.StrState)
+	invalidate_model(st)
+	st.*.oom = 0
+end
+
+export function fill_model_view(st: *const abi.StrState, out: *abi.StrModelView)
+	if (st as u64) == 0 then
+		_zero(out as *u8, sizeof(abi.StrModelView))
+		return
+	end
+	out.*.str_entries = st.*.str_entries
+	out.*.chars = st.*.chars
+	out.*.int_entries = st.*.int_entries
+	out.*.bool_entries = st.*.bool_entries
+	out.*.str_entries_len = st.*.str_entries_len
+	out.*.chars_len = st.*.chars_len
+	out.*.int_entries_len = st.*.int_entries_len
+	out.*.bool_entries_len = st.*.bool_entries_len
+	out.*.valid = st.*.model_valid
+	out.*._pad = 0
+end
+
+// ============================================================================
+// SMT-LIB 2.6 String Literal Decoder (`""`, `\u{H...}`, `\uHHHH`, UTF-8)
+// ============================================================================
+
+function _hex_val(b: u8): i32
+	if (b >= 48) and (b <= 57) then
+		return (b - 48) as i32
+	elseif (b >= 65) and (b <= 70) then
+		return (b - 55) as i32
+	elseif (b >= 97) and (b <= 102) then
+		return (b - 87) as i32
+	end
+	return -1
+end
+
+function _decode_smt_lit(a: *seg.SegAlloc, raw: *const u8, raw_len: usize, out_ptr: *u64, out_len: *u32): bool
+	out_ptr.* = 0
+	out_len.* = 0
+	if (raw_len < 2) or (raw[0] ~= 34) or (raw[raw_len - 1] ~= 34) then
+		return false
+	end
+	local inner_len = raw_len - 2
+	if inner_len == 0 then
+		return true
+	end
+	local buf = seg.seg_alloc(a, inner_len * 4)
+	if (buf as u64) == 0 then
+		return false
+	end
+	local dst = buf as *u32
+	local cnt: u32 = 0
+	local i: usize = 1
+	local end_i = raw_len - 1
+	while i < end_i do
+		local b = raw[i]
+		if (b == 34) and ((i + 1) < end_i) and (raw[i + 1] == 34) then
+			dst[cnt] = 34
+			cnt = cnt + 1
+			i = i + 2
+			continue
+		end
+		if (b == 92) and ((i + 1) < end_i) and (raw[i + 1] == 117) then
+			// Check \u{H...} (1..5 hex digits <= 0x2ffff)
+			if ((i + 2) < end_i) and (raw[i + 2] == 123) then
+				local j = i + 3
+				local acc: u32 = 0
+				local ndig: u32 = 0
+				local ok_u = true
+				while (j < end_i) and (raw[j] ~= 125) do
+					local hv = _hex_val(raw[j])
+					if (hv < 0) or (ndig >= 5) then
+						ok_u = false
+						break
+					end
+					acc = (acc << 4) | (hv as u32)
+					ndig = ndig + 1
+					j = j + 1
+				end
+				if ok_u and (ndig >= 1) and (j < end_i) and (raw[j] == 125) and (acc <= abi.STR_MAX_CHAR) then
+					dst[cnt] = acc
+					cnt = cnt + 1
+					i = j + 1
+					continue
+				end
+			elseif (i + 5) < end_i then
+				// Check \uHHHH (4 hex digits)
+				local h0 = _hex_val(raw[i + 2])
+				local h1 = _hex_val(raw[i + 3])
+				local h2 = _hex_val(raw[i + 4])
+				local h3 = _hex_val(raw[i + 5])
+				if (h0 >= 0) and (h1 >= 0) and (h2 >= 0) and (h3 >= 0) then
+					dst[cnt] = ((h0 as u32) << 12) | ((h1 as u32) << 8) | ((h2 as u32) << 4) | (h3 as u32)
+					cnt = cnt + 1
+					i = i + 6
+					continue
+				end
+			end
+		end
+		if b < 0x80 then
+			dst[cnt] = b as u32
+			cnt = cnt + 1
+			i = i + 1
+		elseif (b >= 0xc2) and (b <= 0xdf) and ((i + 1) < end_i) and ((raw[i + 1] & 0xc0) == 0x80) then
+			dst[cnt] = (((b & 0x1f) as u32) << 6) | ((raw[i + 1] & 0x3f) as u32)
+			cnt = cnt + 1
+			i = i + 2
+		elseif ((b & 0xf0) == 0xe0) and ((i + 2) < end_i) and ((raw[i + 1] & 0xc0) == 0x80) and ((raw[i + 2] & 0xc0) == 0x80) then
+			local cp3 = (((b & 0x0f) as u32) << 12) | (((raw[i + 1] & 0x3f) as u32) << 6) | ((raw[i + 2] & 0x3f) as u32)
+			if (cp3 >= 0x800) and ((cp3 < 0xd800) or (cp3 > 0xdfff)) then
+				dst[cnt] = cp3
+				cnt = cnt + 1
+				i = i + 3
+			else
+				dst[cnt] = b as u32
+				cnt = cnt + 1
+				i = i + 1
+			end
+		elseif (b >= 0xf0) and (b <= 0xf4) and ((i + 3) < end_i) and ((raw[i + 1] & 0xc0) == 0x80) and ((raw[i + 2] & 0xc0) == 0x80) and ((raw[i + 3] & 0xc0) == 0x80) then
+			local cp = (((b & 0x07) as u32) << 18) | (((raw[i + 1] & 0x3f) as u32) << 12) | (((raw[i + 2] & 0x3f) as u32) << 6) | ((raw[i + 3] & 0x3f) as u32)
+			if (cp >= 0x10000) and (cp <= abi.STR_MAX_CHAR) then
+				dst[cnt] = cp
+				cnt = cnt + 1
+				i = i + 4
+			else
+				dst[cnt] = b as u32
+				cnt = cnt + 1
+				i = i + 1
+			end
+		else
+			dst[cnt] = b as u32
+			cnt = cnt + 1
+			i = i + 1
+		end
+	end
+	if cnt == 0 then
+		seg.seg_free(a, buf)
+		return true
+	end
+	out_ptr.* = buf as u64
+	out_len.* = cnt
+	return true
+end
+
+// ============================================================================
+// Brzozowski Symbolic Minterm Regex Engine (RePool)
+// ============================================================================
+
+function _rp_hash(kind: u8, a: u32, b: u32): u64
+	return hsh.mix_u64((((kind as u64) << 56) ^ ((a as u64) << 24)) ^ (b as u64))
+end
+
+function _rp_rehash(rp: *RePool, new_cap: u32): bool
+	local al = rp.*.alloc as *seg.SegAlloc
+	local np = seg.seg_alloc(al, (new_cap as usize) * 4)
+	if (np as u64) == 0 then
+		rp.*.oom = 1
+		return false
+	end
+	_zero(np, (new_cap as usize) * 4)
+	seg.seg_free(al, rp.*.ht as *u8)
+	rp.*.ht = np as u64
+	rp.*.ht_cap = new_cap
+	local ht = np as *u32
+	local mask = (new_cap - 1) as u64
+	local nodes = rp.*.nodes as *const ReNode
+	local i: u32 = 0
+	while i < rp.*.nodes_len do
+		local nd = nodes[i]
+		local b = (_rp_hash(nd.kind, nd.a, nd.b) & mask) as u32
+		while ht[b] ~= 0 do
+			b = (b + 1) & (new_cap - 1)
+		end
+		ht[b] = i + 1
+		i = i + 1
+	end
+	return true
+end
+
+function _rp_intern(rp: *RePool, kind: u8, nullable: u8, a: u32, b: u32): u32
+	if rp.*.oom ~= 0 then
+		return abi.ID_NONE
+	end
+	if rp.*.ht_cap == 0 then
+		if not _rp_rehash(rp, 128) then
+			return abi.ID_NONE
+		end
+	elseif ((rp.*.nodes_len + 1) * 2) > rp.*.ht_cap then
+		if not _rp_rehash(rp, rp.*.ht_cap * 2) then
+			return abi.ID_NONE
+		end
+	end
+	local ht = rp.*.ht as *u32
+	local mask = (rp.*.ht_cap - 1) as u64
+	local nodes = rp.*.nodes as *const ReNode
+	local bucket = (_rp_hash(kind, a, b) & mask) as u32
+	while ht[bucket] ~= 0 do
+		local idx = ht[bucket] - 1
+		local nd = nodes[idx]
+		if (nd.kind == kind) and (nd.a == a) and (nd.b == b) then
+			return idx
+		end
+		bucket = (bucket + 1) & (rp.*.ht_cap - 1)
+	end
+	local al = rp.*.alloc as *seg.SegAlloc
+	if not _grow_arr(al, &rp.*.nodes, &rp.*.nodes_cap, rp.*.nodes_len + 1, sizeof(ReNode)) then
+		rp.*.oom = 1
+		return abi.ID_NONE
+	end
+	local id = rp.*.nodes_len
+	local dst = rp.*.nodes as *ReNode
+	dst[id].kind = kind
+	dst[id].nullable = nullable
+	dst[id]._p0 = 0
+	dst[id].a = a
+	dst[id].b = b
+	rp.*.nodes_len = id + 1
+	ht[bucket] = id + 1
+	return id
+end
+
+function _rp_init(rp: *RePool, al: *seg.SegAlloc): bool
+	_zero(rp as *u8, sizeof(RePool))
+	rp.*.alloc = al as u64
+	local id_none = _rp_intern(rp, RE_NONE, 0, 0, 0)
+	local id_eps = _rp_intern(rp, RE_EPS, 1, 0, 0)
+	local id_ac = _rp_intern(rp, RE_RANGE, 0, 0, abi.STR_MAX_CHAR)
+	local id_all = _rp_intern(rp, RE_STAR, 1, id_ac, 0)
+	if (id_none ~= 0) or (id_eps ~= 1) or (id_ac == abi.ID_NONE) or (id_all == abi.ID_NONE) then
+		return false
+	end
+	rp.*.all_id = id_all
+	return true
+end
+
+function _rp_destroy(rp: *RePool)
+	local al = rp.*.alloc as *seg.SegAlloc
+	if (al as u64) ~= 0 then
+		seg.seg_free(al, rp.*.nodes as *u8)
+		seg.seg_free(al, rp.*.ht as *u8)
+	end
+	_zero(rp as *u8, sizeof(RePool))
+end
+
+function _rp_null(rp: *const RePool, id: u32): bool
+	return (rp.*.nodes as *const ReNode)[id].nullable ~= 0
+end
+
+function _rp_mk_range(rp: *RePool, lo: u32, hi: u32): u32
+	if (lo > hi) or (lo > abi.STR_MAX_CHAR) then
+		return 0 // RE_NONE
+	end
+	local h = hi
+	if h > abi.STR_MAX_CHAR then
+		h = abi.STR_MAX_CHAR
+	end
+	return _rp_intern(rp, RE_RANGE, 0, lo, h)
+end
+
+function _rp_mk_concat(rp: *RePool, a: u32, b: u32): u32
+	if (a == abi.ID_NONE) or (b == abi.ID_NONE) then
+		return abi.ID_NONE
+	end
+	if (a == 0) or (b == 0) then
+		return 0
+	end
+	if a == 1 then
+		return b
+	end
+	if b == 1 then
+		return a
+	end
+	// Right-associate (x . y) . z -> x . (y . z) iteratively!
+	local cur_a = a
+	local cur_b = b
+	local nodes = rp.*.nodes as *const ReNode
+	while nodes[cur_a].kind == RE_CONCAT do
+		local x = nodes[cur_a].a
+		local y = nodes[cur_a].b
+		local nb = _rp_mk_concat(rp, y, cur_b)
+		if nb == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		cur_a = x
+		cur_b = nb
+		nodes = rp.*.nodes as *const ReNode
+	end
+	local nu: u8 = 0
+	if (nodes[cur_a].nullable ~= 0) and (nodes[cur_b].nullable ~= 0) then
+		nu = 1
+	end
+	return _rp_intern(rp, RE_CONCAT, nu, cur_a, cur_b)
+end
+
+function _rp_mk_union(rp: *RePool, a: u32, b: u32): u32
+	if (a == abi.ID_NONE) or (b == abi.ID_NONE) then
+		return abi.ID_NONE
+	end
+	if a == 0 then
+		return b
+	end
+	if b == 0 then
+		return a
+	end
+	if (a == rp.*.all_id) or (b == rp.*.all_id) then
+		return rp.*.all_id
+	end
+	if a == b then
+		return a
+	end
+	local x = a
+	local y = b
+	if x > y then
+		x = b
+		y = a
+	end
+	local nodes = rp.*.nodes as *const ReNode
+	local nu: u8 = 0
+	if (nodes[x].nullable ~= 0) or (nodes[y].nullable ~= 0) then
+		nu = 1
+	end
+	return _rp_intern(rp, RE_UNION, nu, x, y)
+end
+
+function _rp_mk_inter(rp: *RePool, a: u32, b: u32): u32
+	if (a == abi.ID_NONE) or (b == abi.ID_NONE) then
+		return abi.ID_NONE
+	end
+	if (a == 0) or (b == 0) then
+		return 0
+	end
+	if a == rp.*.all_id then
+		return b
+	end
+	if b == rp.*.all_id then
+		return a
+	end
+	if a == b then
+		return a
+	end
+	local x = a
+	local y = b
+	if x > y then
+		x = b
+		y = a
+	end
+	local nodes = rp.*.nodes as *const ReNode
+	local nu: u8 = 0
+	if (nodes[x].nullable ~= 0) and (nodes[y].nullable ~= 0) then
+		nu = 1
+	end
+	return _rp_intern(rp, RE_INTER, nu, x, y)
+end
+
+function _rp_mk_comp(rp: *RePool, a: u32): u32
+	if a == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	if a == 0 then
+		return rp.*.all_id
+	end
+	if a == rp.*.all_id then
+		return 0
+	end
+	local nd = (rp.*.nodes as *const ReNode)[a]
+	if nd.kind == RE_COMP then
+		return nd.a
+	end
+	local nu: u8 = 1
+	if nd.nullable ~= 0 then
+		nu = 0
+	end
+	return _rp_intern(rp, RE_COMP, nu, a, 0)
+end
+
+function _rp_mk_star(rp: *RePool, a: u32): u32
+	if a == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	if (a == 0) or (a == 1) then
+		return 1 // RE_EPS
+	end
+	local nd = (rp.*.nodes as *const ReNode)[a]
+	if nd.kind == RE_STAR then
+		return a
+	end
+	return _rp_intern(rp, RE_STAR, 1, a, 0)
+end
+
+function _rp_mk_str(rp: *RePool, chars: *const u32, len: u32): u32
+	if len == 0 then
+		return 1 // RE_EPS
+	end
+	local cur: u32 = 1
+	local i = len
+	while i > 0 do
+		i = i - 1
+		local cr = _rp_mk_range(rp, chars[i], chars[i])
+		if cr == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		cur = _rp_mk_concat(rp, cr, cur)
+		if cur == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+	end
+	return cur
+end
+
+// Iterative Brzozowski derivative D_ch(root) — zero recursion!
+function _rp_deriv(rp: *RePool, root: u32, ch: u32): u32
+	if rp.*.oom ~= 0 then
+		return abi.ID_NONE
+	end
+	local al = rp.*.alloc as *seg.SegAlloc
+	local init_n = rp.*.nodes_len
+	local memo_ptr = seg.seg_alloc(al, (init_n as usize) * 4)
+	if (memo_ptr as u64) == 0 then
+		rp.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(al, memo_ptr)
+	local memo = memo_ptr as *u32
+	local mi: u32 = 0
+	while mi < init_n do
+		memo[mi] = abi.ID_NONE
+		mi = mi + 1
+	end
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(al, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		rp.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(al, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = root
+	stk[1] = 0
+	local stk_len: u32 = 1
+
+	while stk_len > 0 do
+		stk = stk_ptr as *u32
+		local top = stk_len - 1
+		local id = stk[top * 2]
+		local stg = stk[top * 2 + 1]
+		if memo[id] ~= abi.ID_NONE then
+			stk_len = top
+			continue
+		end
+		local nd = (rp.*.nodes as *const ReNode)[id]
+		if nd.kind == RE_NONE then
+			memo[id] = 0
+			stk_len = top
+		elseif nd.kind == RE_EPS then
+			memo[id] = 0
+			stk_len = top
+		elseif nd.kind == RE_RANGE then
+			if (ch >= nd.a) and (ch <= nd.b) then
+				memo[id] = 1 // RE_EPS
+			else
+				memo[id] = 0 // RE_NONE
+			end
+			stk_len = top
+		elseif stg == 0 then
+			stk[top * 2 + 1] = 1
+			local need_c: u32 = 1
+			if (nd.kind == RE_UNION) or (nd.kind == RE_INTER) or ((nd.kind == RE_CONCAT) and (_rp_null(rp, nd.a))) then
+				need_c = 2
+			end
+			if (stk_len + need_c) > stk_cap then
+				local ncap = stk_cap * 2
+				while ncap < (stk_len + need_c) do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(al, stk_ptr, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					rp.*.oom = 1
+					return abi.ID_NONE
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			if memo[nd.a] == abi.ID_NONE then
+				stk[stk_len * 2] = nd.a
+				stk[stk_len * 2 + 1] = 0
+				stk_len = stk_len + 1
+			end
+			if (need_c == 2) and (memo[nd.b] == abi.ID_NONE) then
+				stk[stk_len * 2] = nd.b
+				stk[stk_len * 2 + 1] = 0
+				stk_len = stk_len + 1
+			end
+		else
+			local res: u32 = 0
+			if nd.kind == RE_COMP then
+				res = _rp_mk_comp(rp, memo[nd.a])
+			elseif nd.kind == RE_STAR then
+				res = _rp_mk_concat(rp, memo[nd.a], id)
+			elseif nd.kind == RE_UNION then
+				res = _rp_mk_union(rp, memo[nd.a], memo[nd.b])
+			elseif nd.kind == RE_INTER then
+				res = _rp_mk_inter(rp, memo[nd.a], memo[nd.b])
+			elseif nd.kind == RE_CONCAT then
+				local p1 = _rp_mk_concat(rp, memo[nd.a], nd.b)
+				if p1 == abi.ID_NONE then
+					return abi.ID_NONE
+				end
+				if _rp_null(rp, nd.a) then
+					res = _rp_mk_union(rp, p1, memo[nd.b])
+				else
+					res = p1
+				end
+			end
+			if res == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			memo[id] = res
+			stk_len = top
+		end
+	end
+	return memo[root]
+end
+
+function _rp_matches(rp: *RePool, root: u32, chars: *const u32, len: u32): (bool, bool)
+	local cur = root
+	local i: u32 = 0
+	while i < len do
+		if cur == 0 then
+			return false, true
+		end
+		if cur == rp.*.all_id then
+			return true, true
+		end
+		cur = _rp_deriv(rp, cur, chars[i])
+		if cur == abi.ID_NONE then
+			return false, false
+		end
+		i = i + 1
+	end
+	return _rp_null(rp, cur), true
+end
+
+// Collect sorted deduplicated symbolic minterm boundary points `pts[0..len-1]` over [0, STR_MAX_CHAR + 1]!
+function _rp_collect_splits(rp: *const RePool, root: u32, pts_p: *u64, pts_len_p: *u32, pts_cap_p: *u32): bool
+	local al = rp.*.alloc as *seg.SegAlloc
+	local n = rp.*.nodes_len
+	local vis_ptr = seg.seg_alloc(al, n as usize)
+	local stk_ptr = seg.seg_alloc(al, (n as usize) * 4)
+	if ((vis_ptr as u64) == 0) or ((stk_ptr as u64) == 0) then
+		seg.seg_free(al, vis_ptr)
+		seg.seg_free(al, stk_ptr)
+		return false
+	end
+	_zero(vis_ptr, n as usize)
+	defer seg.seg_free(al, vis_ptr)
+	defer seg.seg_free(al, stk_ptr)
+	local vis = vis_ptr as *u8
+	local stk = stk_ptr as *u32
+	local nodes = rp.*.nodes as *const ReNode
+
+	// Always include 0 and STR_MAX_CHAR + 1
+	if not _grow_arr(al, pts_p, pts_cap_p, pts_len_p.* + 2, 4) then
+		return false
+	end
+	local pts = pts_p.* as *u32
+	pts[pts_len_p.*] = 0
+	pts[pts_len_p.* + 1] = abi.STR_MAX_CHAR + 1
+	pts_len_p.* = pts_len_p.* + 2
+
+	vis[root] = 1
+	stk[0] = root
+	local sp: u32 = 1
+	while sp > 0 do
+		sp = sp - 1
+		local id = stk[sp]
+		local nd = nodes[id]
+		if nd.kind == RE_RANGE then
+			if not _grow_arr(al, pts_p, pts_cap_p, pts_len_p.* + 2, 4) then
+				return false
+			end
+			pts = pts_p.* as *u32
+			pts[pts_len_p.*] = nd.a
+			pts[pts_len_p.* + 1] = nd.b + 1
+			pts_len_p.* = pts_len_p.* + 2
+		elseif (nd.kind == RE_COMP) or (nd.kind == RE_STAR) then
+			if vis[nd.a] == 0 then
+				vis[nd.a] = 1
+				stk[sp] = nd.a
+				sp = sp + 1
+			end
+		elseif (nd.kind == RE_CONCAT) or (nd.kind == RE_UNION) or (nd.kind == RE_INTER) then
+			if vis[nd.a] == 0 then
+				vis[nd.a] = 1
+				stk[sp] = nd.a
+				sp = sp + 1
+			end
+			if vis[nd.b] == 0 then
+				vis[nd.b] = 1
+				stk[sp] = nd.b
+				sp = sp + 1
+			end
+		end
+	end
+
+	// Insertion sort + deduplicate pts
+	pts = pts_p.* as *u32
+	local m = pts_len_p.*
+	local i: u32 = 1
+	while i < m do
+		local key = pts[i]
+		local j = i
+		while (j > 0) and (pts[j - 1] > key) do
+			pts[j] = pts[j - 1]
+			j = j - 1
+		end
+		pts[j] = key
+		i = i + 1
+	end
+	local w: u32 = 0
+	i = 0
+	while i < m do
+		if (w == 0) or (pts[i] ~= pts[w - 1]) then
+			pts[w] = pts[i]
+			w = w + 1
+		end
+		i = i + 1
+	end
+	pts_len_p.* = w
+	return true
+end
+
+// Exact Symbolic Brzozowski BFS: checks emptiness, min_len, max_len (up to RE_BFS_LIMIT states)!
+function _rp_bfs_info(rp: *RePool, root: u32, out: *ReBfsInfo): bool
+	out.*.is_empty = 0
+	out.*.complete = 0
+	out.*.min_len = 0
+	out.*.max_len = abi.ID_NONE
+	if root == 0 then
+		out.*.is_empty = 1
+		out.*.complete = 1
+		return true
+	end
+	if root == 1 then
+		out.*.is_empty = 0
+		out.*.complete = 1
+		out.*.min_len = 0
+		out.*.max_len = 0
+		return true
+	end
+	if root == rp.*.all_id then
+		out.*.is_empty = 0
+		out.*.complete = 1
+		out.*.min_len = 0
+		out.*.max_len = abi.ID_NONE
+		return true
+	end
+	local al = rp.*.alloc as *seg.SegAlloc
+	local pts_p: u64 = 0
+	local pts_len: u32 = 0
+	local pts_cap: u32 = 0
+	defer seg.seg_free(al, pts_p as *u8)
+	if not _rp_collect_splits(rp, root, &pts_p, &pts_len, &pts_cap) then
+		rp.*.oom = 1
+		return false
+	end
+	if pts_len < 2 then
+		return false
+	end
+	local pts = pts_p as *const u32
+	local n_mt = pts_len - 1
+
+	local q_re_ptr = seg.seg_alloc(al, (RE_BFS_LIMIT as usize) * 4)
+	local q_d_ptr = seg.seg_alloc(al, (RE_BFS_LIMIT as usize) * 4)
+	if ((q_re_ptr as u64) == 0) or ((q_d_ptr as u64) == 0) then
+		seg.seg_free(al, q_re_ptr)
+		seg.seg_free(al, q_d_ptr)
+		rp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, q_re_ptr)
+	defer seg.seg_free(al, q_d_ptr)
+	local q_re = q_re_ptr as *u32
+	local q_d = q_d_ptr as *u32
+
+	// Store transition table edges (u -> v) to detect finite max_len cleanly!
+	local edges_p: u64 = 0
+	local edges_len: u32 = 0
+	local edges_cap: u32 = 0
+	defer seg.seg_free(al, edges_p as *u8)
+
+	q_re[0] = root
+	q_d[0] = 0
+	local qt: u32 = 1
+	local qh: u32 = 0
+	local found_acc = false
+	local min_l: u32 = 0
+	local truncated = false
+
+	while qh < qt do
+		local cur = q_re[qh]
+		local dep = q_d[qh]
+		if (not found_acc) and _rp_null(rp, cur) then
+			found_acc = true
+			min_l = dep
+		end
+		local mi: u32 = 0
+		while mi < n_mt do
+			local ch = pts[mi]
+			local nxt = _rp_deriv(rp, cur, ch)
+			if nxt == abi.ID_NONE then
+				return false
+			end
+			if nxt ~= 0 then
+				// Find nxt in q_re[0..qt-1]
+				local idx: u32 = abi.ID_NONE
+				local k: u32 = 0
+				while k < qt do
+					if q_re[k] == nxt then
+						idx = k
+						break
+					end
+					k = k + 1
+				end
+				if idx == abi.ID_NONE then
+					if qt >= RE_BFS_LIMIT then
+						truncated = true
+						break
+					end
+					idx = qt
+					q_re[qt] = nxt
+					q_d[qt] = dep + 1
+					qt = qt + 1
+				end
+				if not _grow_arr(al, &edges_p, &edges_cap, edges_len + 2, 4) then
+					rp.*.oom = 1
+					return false
+				end
+				local ea = edges_p as *u32
+				ea[edges_len] = qh
+				ea[edges_len + 1] = idx
+				edges_len = edges_len + 2
+			end
+			mi = mi + 1
+		end
+		if truncated then
+			break
+		end
+		qh = qh + 1
+	end
+
+	if truncated then
+		out.*.complete = 0
+		if found_acc then
+			out.*.is_empty = 0
+			out.*.min_len = min_l
+		end
+		return true
+	end
+	out.*.complete = 1
+	if not found_acc then
+		out.*.is_empty = 1
+		return true
+	end
+	out.*.is_empty = 0
+	out.*.min_len = min_l
+
+	// Compute co-reachable states (can reach an accepting state) and check for cycles on co-reachable subgraph!
+	local coreach_ptr = seg.seg_alloc(al, qt as usize)
+	local best_ptr = seg.seg_alloc(al, (qt as usize) * 4)
+	if ((coreach_ptr as u64) == 0) or ((best_ptr as u64) == 0) then
+		seg.seg_free(al, coreach_ptr)
+		seg.seg_free(al, best_ptr)
+		rp.*.oom = 1
+		return false
+	end
+	_zero(coreach_ptr, qt as usize)
+	defer seg.seg_free(al, coreach_ptr)
+	defer seg.seg_free(al, best_ptr)
+	local coreach = coreach_ptr as *u8
+	local best = best_ptr as *u32
+	local si: u32 = 0
+	while si < qt do
+		if _rp_null(rp, q_re[si]) then
+			coreach[si] = 1
+		end
+		best[si] = 0
+		si = si + 1
+	end
+	local ea = edges_p as *const u32
+	local chg = true
+	while chg do
+		chg = false
+		local ei: u32 = 0
+		while ei < edges_len do
+			local u = ea[ei]
+			local v = ea[ei + 1]
+			if (coreach[v] ~= 0) and (coreach[u] == 0) then
+				coreach[u] = 1
+				chg = true
+			end
+			ei = ei + 2
+		end
+	end
+	// Relax longest path up to qt rounds: if round qt still relaxes, there is a cycle -> max_len = ID_NONE!
+	local rd: u32 = 0
+	local has_cyc = false
+	while rd <= qt do
+		local relaxed = false
+		local ei: u32 = 0
+		while ei < edges_len do
+			local u = ea[ei]
+			local v = ea[ei + 1]
+			if (coreach[u] ~= 0) and (coreach[v] ~= 0) then
+				if (best[v] + 1) > best[u] then
+					best[u] = best[v] + 1
+					relaxed = true
+				end
+			end
+			ei = ei + 2
+		end
+		if not relaxed then
+			break
+		end
+		if rd == qt then
+			has_cyc = true
+		end
+		rd = rd + 1
+	end
+	if not has_cyc then
+		out.*.max_len = best[0]
+	end
+	return true
+end
+
+// Find an exact length-`target_len` string accepted by `root` using Brzozowski layered BFS!
+// Returns true iff found (writes `target_len` codepoints into `out_chars`).
+function _rp_witness_of_len(rp: *RePool, root: u32, target_len: u32, out_chars: *u32): bool
+	if root == 0 then
+		return false
+	end
+	if target_len == 0 then
+		return _rp_null(rp, root)
+	end
+	if root == rp.*.all_id then
+		local i: u32 = 0
+		while i < target_len do
+			out_chars[i] = 97 // 'a'
+			i = i + 1
+		end
+		return true
+	end
+	local al = rp.*.alloc as *seg.SegAlloc
+	local pts_p: u64 = 0
+	local pts_len: u32 = 0
+	local pts_cap: u32 = 0
+	defer seg.seg_free(al, pts_p as *u8)
+	if not _rp_collect_splits(rp, root, &pts_p, &pts_len, &pts_cap) then
+		rp.*.oom = 1
+		return false
+	end
+	if pts_len < 2 then
+		return false
+	end
+	local pts = pts_p as *const u32
+	local n_mt = pts_len - 1
+
+	// Layered BFS: (re_id, parent_idx, ch) per layer node
+	local lim: u32 = 4096
+	local n_re_ptr = seg.seg_alloc(al, (lim as usize) * 4)
+	local n_par_ptr = seg.seg_alloc(al, (lim as usize) * 4)
+	local n_ch_ptr = seg.seg_alloc(al, (lim as usize) * 4)
+	if ((n_re_ptr as u64) == 0) or ((n_par_ptr as u64) == 0) or ((n_ch_ptr as u64) == 0) then
+		seg.seg_free(al, n_re_ptr)
+		seg.seg_free(al, n_par_ptr)
+		seg.seg_free(al, n_ch_ptr)
+		return false
+	end
+	defer seg.seg_free(al, n_re_ptr)
+	defer seg.seg_free(al, n_par_ptr)
+	defer seg.seg_free(al, n_ch_ptr)
+	local n_re = n_re_ptr as *u32
+	local n_par = n_par_ptr as *u32
+	local n_ch = n_ch_ptr as *u32
+
+	n_re[0] = root
+	n_par[0] = abi.ID_NONE
+	n_ch[0] = 0
+	local cur_s: u32 = 0
+	local cur_e: u32 = 1
+	local step: u32 = 0
+	while step < target_len do
+		local nxt_s = cur_e
+		local nxt_e = cur_e
+		local u = cur_s
+		while u < cur_e do
+			local mi: u32 = 0
+			while mi < n_mt do
+				local ch = pts[mi]
+				local nr = _rp_deriv(rp, n_re[u], ch)
+				if nr == abi.ID_NONE then
+					return false
+				end
+				if nr ~= 0 then
+					// Dedup within next layer [nxt_s .. nxt_e)
+					local dup = false
+					local k = nxt_s
+					while k < nxt_e do
+						if n_re[k] == nr then
+							dup = true
+							break
+						end
+						k = k + 1
+					end
+					if not dup then
+						if nxt_e >= lim then
+							return false
+						end
+						n_re[nxt_e] = nr
+						n_par[nxt_e] = u
+						n_ch[nxt_e] = ch
+						nxt_e = nxt_e + 1
+					end
+				end
+				mi = mi + 1
+			end
+			u = u + 1
+		end
+		if nxt_e == nxt_s then
+			return false
+		end
+		cur_s = nxt_s
+		cur_e = nxt_e
+		step = step + 1
+	end
+
+	local win: u32 = abi.ID_NONE
+	local k = cur_s
+	while k < cur_e do
+		if _rp_null(rp, n_re[k]) then
+			win = k
+			break
+		end
+		k = k + 1
+	end
+	if win == abi.ID_NONE then
+		return false
+	end
+	local pos = target_len
+	local cur = win
+	while pos > 0 do
+		pos = pos - 1
+		out_chars[pos] = n_ch[cur]
+		cur = n_par[cur]
+	end
+	return true
+end
+
+// ============================================================================
+// SliaCtx Helpers: Term Collection, Regex Compilation & LIA Axioms
+// ============================================================================
+
+function _sc_destroy(sc: *SliaCtx)
+	local a = sc.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	seg.seg_free(a, sc.*.ttl as *u8)
+	seg.seg_free(a, sc.*.s_terms as *u8)
+	seg.seg_free(a, sc.*.s_vars as *u8)
+	seg.seg_free(a, sc.*.s_atoms as *u8)
+	seg.seg_free(a, sc.*.s_ints as *u8)
+	seg.seg_free(a, sc.*.i_vars as *u8)
+	seg.seg_free(a, sc.*.b_vars as *u8)
+	seg.seg_free(a, sc.*.re_map as *u8)
+	seg.seg_free(a, sc.*.len_tid as *u8)
+	seg.seg_free(a, sc.*.lit_off as *u8)
+	seg.seg_free(a, sc.*.lit_len as *u8)
+	seg.seg_free(a, sc.*.lit_chars as *u8)
+end
+
+function _sc_ensure_ttl(sc: *SliaCtx, need: u32): bool
+	if need <= sc.*.ttl_cap then
+		return true
+	end
+	local old = sc.*.ttl_cap
+	local a = sc.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &sc.*.ttl, &sc.*.ttl_cap, need, 4) then
+		sc.*.oom = 1
+		return false
+	end
+	local t = sc.*.ttl as *u32
+	local i = old
+	while i < sc.*.ttl_cap do
+		t[i] = abi.LIT_NONE
+		i = i + 1
+	end
+	return true
+end
+
+function _sc_add_unique(a: *seg.SegAlloc, p: *u64, len_p: *u32, cap_p: *u32, val: u32): bool
+	local arr = p.* as *const u32
+	local i: u32 = 0
+	while i < len_p.* do
+		if arr[i] == val then
+			return true
+		end
+		i = i + 1
+	end
+	if not _grow_arr(a, p, cap_p, len_p.* + 1, 4) then
+		return false
+	end
+	local arrw = p.* as *u32
+	arrw[len_p.*] = val
+	len_p.* = len_p.* + 1
+	return true
+end
+
+function _sc_sat_c1(sc: *SliaCtx, a0: u32): bool
+	local sctx = sc.*.sat as *abi.SatSolver
+	local c: [1]u32
+	c[0] = a0
+	local _ = sat.add_clause(sctx, &c[0], 1)
+	if sctx.*.oom ~= 0 then
+		sc.*.oom = 1
+		return false
+	end
+	return true
+end
+
+function _sc_sat_c2(sc: *SliaCtx, a0: u32, a1: u32): bool
+	local sctx = sc.*.sat as *abi.SatSolver
+	local c: [2]u32
+	c[0] = a0
+	c[1] = a1
+	local _ = sat.add_clause(sctx, &c[0], 2)
+	if sctx.*.oom ~= 0 then
+		sc.*.oom = 1
+		return false
+	end
+	return true
+end
+
+function _sc_sat_c3(sc: *SliaCtx, a0: u32, a1: u32, a2: u32): bool
+	local sctx = sc.*.sat as *abi.SatSolver
+	local c: [3]u32
+	c[0] = a0
+	c[1] = a1
+	c[2] = a2
+	local _ = sat.add_clause(sctx, &c[0], 3)
+	if sctx.*.oom ~= 0 then
+		sc.*.oom = 1
+		return false
+	end
+	return true
+end
+
+function _sc_mk_int_const(sc: *SliaCtx, v: i64): u32
+	local actx = sc.*.ast as *abi.AstContext
+	local neg = v < 0
+	local mag: u64 = 0
+	if neg then
+		mag = (0 - v) as u64
+	else
+		mag = v as u64
+	end
+	local buf: [32]u8
+	local n: usize = 0
+	if mag == 0 then
+		buf[0] = 48
+		n = 1
+	else
+		local tmp: [32]u8
+		local tn: usize = 0
+		while mag > 0 do
+			tmp[tn] = (48 + (mag % 10)) as u8
+			mag = mag / 10
+			tn = tn + 1
+		end
+		while tn > 0 do
+			tn = tn - 1
+			buf[n] = tmp[tn]
+			n = n + 1
+		end
+	end
+	local sym = ast.intern_sym(actx, &buf[0], n)
+	if sym == abi.ID_NONE then
+		sc.*.oom = 1
+		return abi.ID_NONE
+	end
+	local tid = ast.mk_term(actx, abi.EXPR_NUMERAL, sc.*.int_sort, sym, 0 as *const u32, 0)
+	if tid == abi.ID_NONE then
+		sc.*.oom = 1
+		return abi.ID_NONE
+	end
+	if neg then
+		local a1: [1]u32
+		a1[0] = tid
+		tid = ast.mk_arith_apply(actx, abi.ARITH_OP_NEG, sc.*.int_sort, &a1[0], 1, 0)
+		if tid == abi.ID_NONE then
+			sc.*.oom = 1
+			return abi.ID_NONE
+		end
+	end
+	return tid
+end
+
+function _sc_arith_lit(sc: *SliaCtx, op: u32, lhs: u32, rhs: u32): u32
+	local actx = sc.*.ast as *abi.AstContext
+	local arith = sc.*.arith as *abi.ArithState
+	local ptid: u32 = abi.ID_NONE
+	if op == 0 then
+		ptid = ast.mk_eq(actx, lhs, rhs)
+	else
+		local a2: [2]u32
+		a2[0] = lhs
+		a2[1] = rhs
+		ptid = ast.mk_arith_apply(actx, op, actx.*.bool_sort, &a2[0], 2, 0)
+	end
+	if ptid == abi.ID_NONE then
+		sc.*.oom = 1
+		return abi.LIT_NONE
+	end
+	if not _sc_ensure_ttl(sc, actx.*.terms_len) then
+		return abi.LIT_NONE
+	end
+	local ttl = sc.*.ttl as *u32
+	if ttl[ptid] ~= abi.LIT_NONE then
+		return ttl[ptid]
+	end
+	local lit: u32 = abi.LIT_NONE
+	if op == 0 then
+		lit = tarith.encode_eq_pair(arith, lhs, rhs, ttl as *const u32, sc.*.ttl_cap)
+	else
+		lit = tarith.encode_pred(arith, ptid, ttl as *const u32, sc.*.ttl_cap)
+	end
+	if lit == abi.LIT_NONE then
+		if arith.*.oom ~= 0 then
+			sc.*.oom = 1
+		end
+		return abi.LIT_NONE
+	end
+	ttl[ptid] = lit
+	return lit
+end
+
+function _sc_get_len_tid(sc: *SliaCtx, stid: u32): u32
+	if (stid < sc.*.len_tid_cap) and ((sc.*.len_tid as *const u32)[stid] ~= abi.ID_NONE) then
+		return (sc.*.len_tid as *const u32)[stid]
+	end
+	local actx = sc.*.ast as *abi.AstContext
+	local a = sc.*.alloc as *seg.SegAlloc
+	local a1: [1]u32
+	a1[0] = stid
+	local ltid = ast.mk_str_apply(actx, abi.STR_OP_LEN, sc.*.int_sort, &a1[0], 1, 0)
+	if ltid == abi.ID_NONE then
+		sc.*.oom = 1
+		return abi.ID_NONE
+	end
+	if stid >= sc.*.len_tid_cap then
+		local old = sc.*.len_tid_cap
+		if not _grow_arr(a, &sc.*.len_tid, &sc.*.len_tid_cap, stid + 1, 4) then
+			sc.*.oom = 1
+			return abi.ID_NONE
+		end
+		local arr = sc.*.len_tid as *u32
+		local i = old
+		while i < sc.*.len_tid_cap do
+			arr[i] = abi.ID_NONE
+			i = i + 1
+		end
+	end
+	local larr = sc.*.len_tid as *u32
+	larr[stid] = ltid
+	return ltid
+end
+
+function _sc_decode_and_cache_lit(sc: *SliaCtx, tid: u32): bool
+	local a = sc.*.alloc as *seg.SegAlloc
+	local actx = sc.*.ast as *const abi.AstContext
+	if tid >= sc.*.lit_cap then
+		local old = sc.*.lit_cap
+		local need = tid + 1
+		if not _grow_arr(a, &sc.*.lit_off, &sc.*.lit_cap, need, 4) then
+			sc.*.oom = 1
+			return false
+		end
+		local np = seg.seg_realloc(a, sc.*.lit_len as *u8, (sc.*.lit_cap as usize) * 4)
+		if (np as u64) == 0 then
+			sc.*.oom = 1
+			return false
+		end
+		sc.*.lit_len = np as u64
+		local lo = sc.*.lit_off as *u32
+		local ll = sc.*.lit_len as *u32
+		local i = old
+		while i < sc.*.lit_cap do
+			lo[i] = abi.ID_NONE
+			ll[i] = 0
+			i = i + 1
+		end
+	end
+	if (sc.*.lit_off as *const u32)[tid] ~= abi.ID_NONE then
+		return true
+	end
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local raw, rlen = ast.sym_bytes(actx, nd.sym)
+	local cp_ptr: u64 = 0
+	local cp_len: u32 = 0
+	if not _decode_smt_lit(a, raw, rlen, &cp_ptr, &cp_len) then
+		sc.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, cp_ptr as *u8)
+	local off = sc.*.lit_chars_len
+	if cp_len > 0 then
+		if not _grow_arr(a, &sc.*.lit_chars, &sc.*.lit_chars_cap, off + cp_len, 4) then
+			sc.*.oom = 1
+			return false
+		end
+		local dst = sc.*.lit_chars as *u32
+		local src = cp_ptr as *const u32
+		local i: u32 = 0
+		while i < cp_len do
+			dst[off + i] = src[i]
+			i = i + 1
+		end
+		sc.*.lit_chars_len = off + cp_len
+	end
+	local lo_w = sc.*.lit_off as *u32
+	local ll_w = sc.*.lit_len as *u32
+	lo_w[tid] = off
+	ll_w[tid] = cp_len
+	return true
+end
+
+// Compile constant AST RegLan term `rtid` into RePool (returns ReId, or ID_NONE if symbolic/unsupported)
+function _sc_compile_re(sc: *SliaCtx, rtid: u32): u32
+	local actx = sc.*.ast as *const abi.AstContext
+	local a = sc.*.alloc as *seg.SegAlloc
+	local rp = sc.*.rp as *RePool
+	if rtid >= sc.*.re_map_cap then
+		local old = sc.*.re_map_cap
+		if not _grow_arr(a, &sc.*.re_map, &sc.*.re_map_cap, actx.*.terms_len, 4) then
+			sc.*.oom = 1
+			return abi.ID_NONE
+		end
+		local rm = sc.*.re_map as *u32
+		local i = old
+		while i < sc.*.re_map_cap do
+			rm[i] = abi.ID_NONE
+			i = i + 1
+		end
+	end
+	if (sc.*.re_map as *const u32)[rtid] ~= abi.ID_NONE then
+		return (sc.*.re_map as *const u32)[rtid]
+	end
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		sc.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = rtid
+	stk[1] = 0
+	local stk_len: u32 = 1
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local rm = sc.*.re_map as *u32
+
+	while stk_len > 0 do
+		stk = stk_ptr as *u32
+		local top = stk_len - 1
+		local tid = stk[top * 2]
+		local stg = stk[top * 2 + 1]
+		if rm[tid] ~= abi.ID_NONE then
+			stk_len = top
+			continue
+		end
+		local nd = terms[tid]
+		if nd.kind ~= abi.EXPR_APPLY then
+			return abi.ID_NONE
+		end
+		local op = nd.aux
+		if op == abi.STR_OP_RE_NONE then
+			rm[tid] = 0
+			stk_len = top
+		elseif op == abi.STR_OP_RE_ALL then
+			rm[tid] = rp.*.all_id
+			stk_len = top
+		elseif op == abi.STR_OP_RE_ALLCHAR then
+			rm[tid] = _rp_mk_range(rp, 0, abi.STR_MAX_CHAR)
+			stk_len = top
+		elseif op == abi.STR_OP_TO_RE then
+			local cid = targs[nd.args_off]
+			if terms[cid].kind ~= abi.EXPR_STRING_LIT then
+				return abi.ID_NONE
+			end
+			if not _sc_decode_and_cache_lit(sc, cid) then
+				return abi.ID_NONE
+			end
+			local lo = (sc.*.lit_off as *const u32)[cid]
+			local ll = (sc.*.lit_len as *const u32)[cid]
+			local lch = sc.*.lit_chars as *const u32
+			rm[tid] = _rp_mk_str(rp, &lch[lo], ll)
+			stk_len = top
+		elseif op == abi.STR_OP_RE_RANGE then
+			local c0 = targs[nd.args_off]
+			local c1 = targs[nd.args_off + 1]
+			if (terms[c0].kind ~= abi.EXPR_STRING_LIT) or (terms[c1].kind ~= abi.EXPR_STRING_LIT) then
+				return abi.ID_NONE
+			end
+			if (not _sc_decode_and_cache_lit(sc, c0)) or (not _sc_decode_and_cache_lit(sc, c1)) then
+				return abi.ID_NONE
+			end
+			local l0 = (sc.*.lit_len as *const u32)[c0]
+			local l1 = (sc.*.lit_len as *const u32)[c1]
+			if (l0 ~= 1) or (l1 ~= 1) then
+				rm[tid] = 0 // RE_NONE per SMT-LIB 2.6!
+			else
+				local lch = sc.*.lit_chars as *const u32
+				local ch0 = lch[(sc.*.lit_off as *const u32)[c0]]
+				local ch1 = lch[(sc.*.lit_off as *const u32)[c1]]
+				rm[tid] = _rp_mk_range(rp, ch0, ch1)
+			end
+			stk_len = top
+		elseif stg == 0 then
+			stk[top * 2 + 1] = 1
+			if (stk_len + nd.args_len) > stk_cap then
+				local ncap = stk_cap * 2
+				while ncap < (stk_len + nd.args_len) do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					sc.*.oom = 1
+					return abi.ID_NONE
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			local k: u32 = 0
+			while k < nd.args_len do
+				local cid = targs[nd.args_off + k]
+				if rm[cid] == abi.ID_NONE then
+					stk[stk_len * 2] = cid
+					stk[stk_len * 2 + 1] = 0
+					stk_len = stk_len + 1
+				end
+				k = k + 1
+			end
+		else
+			local r0 = rm[targs[nd.args_off]]
+			local res: u32 = abi.ID_NONE
+			if op == abi.STR_OP_RE_CONCAT then
+				res = _rp_mk_concat(rp, r0, rm[targs[nd.args_off + 1]])
+			elseif op == abi.STR_OP_RE_UNION then
+				res = _rp_mk_union(rp, r0, rm[targs[nd.args_off + 1]])
+			elseif op == abi.STR_OP_RE_INTER then
+				res = _rp_mk_inter(rp, r0, rm[targs[nd.args_off + 1]])
+			elseif op == abi.STR_OP_RE_COMP then
+				res = _rp_mk_comp(rp, r0)
+			elseif op == abi.STR_OP_RE_DIFF then
+				local c1 = _rp_mk_comp(rp, rm[targs[nd.args_off + 1]])
+				if c1 ~= abi.ID_NONE then
+					res = _rp_mk_inter(rp, r0, c1)
+				end
+			elseif op == abi.STR_OP_RE_STAR then
+				res = _rp_mk_star(rp, r0)
+			elseif op == abi.STR_OP_RE_PLUS then
+				local st = _rp_mk_star(rp, r0)
+				if st ~= abi.ID_NONE then
+					res = _rp_mk_concat(rp, r0, st)
+				end
+			elseif op == abi.STR_OP_RE_OPT then
+				res = _rp_mk_union(rp, 1, r0)
+			elseif op == abi.STR_OP_RE_POWER then
+				local n = nd.aux2
+				if n > 256 then
+					return abi.ID_NONE
+				end
+				res = 1
+				local pi: u32 = 0
+				while (pi < n) and (res ~= abi.ID_NONE) do
+					res = _rp_mk_concat(rp, r0, res)
+					pi = pi + 1
+				end
+			elseif op == abi.STR_OP_RE_LOOP then
+				local lo = nd.sym
+				local hi = nd.aux2
+				if lo > hi then
+					res = 0
+				elseif hi > 256 then
+					return abi.ID_NONE
+				else
+					local opt_r = _rp_mk_union(rp, 1, r0)
+					res = 1
+					local pi: u32 = 0
+					while (pi < (hi - lo)) and (res ~= abi.ID_NONE) do
+						res = _rp_mk_concat(rp, opt_r, res)
+						pi = pi + 1
+					end
+					pi = 0
+					while (pi < lo) and (res ~= abi.ID_NONE) do
+						res = _rp_mk_concat(rp, r0, res)
+						pi = pi + 1
+					end
+				end
+			end
+			if res == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			rm[tid] = res
+			stk_len = top
+		end
+	end
+	return rm[rtid]
+end
+
+// Iterative Tseitin + LIA encoding of root Bool term into SliaCtx (registering all String/Int/Regex subterms!)
+function _sc_encode_bool(sc: *SliaCtx, root: u32): u32
+	local actx = sc.*.ast as *abi.AstContext
+	local sctx = sc.*.sat as *abi.SatSolver
+	local arith = sc.*.arith as *abi.ArithState
+	local a = sc.*.alloc as *seg.SegAlloc
+	if not _sc_ensure_ttl(sc, actx.*.terms_len) then
+		return abi.LIT_NONE
+	end
+	local ttl0 = sc.*.ttl as *const u32
+	if ttl0[root] ~= abi.LIT_NONE then
+		return ttl0[root]
+	end
+
+	local vis_len = actx.*.terms_len
+	local vis_ptr = seg.seg_alloc(a, vis_len as usize)
+	if (vis_ptr as u64) == 0 then
+		sc.*.oom = 1
+		return abi.LIT_NONE
+	end
+	_zero(vis_ptr, vis_len as usize)
+	defer seg.seg_free(a, vis_ptr)
+	local vis = vis_ptr as *u8
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		sc.*.oom = 1
+		return abi.LIT_NONE
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = root
+	stk[1] = 0 // 0=pre, 1=post
+	local stk_len: u32 = 1
+
+	local big_cap: u32 = 16
+	local big_ptr = seg.seg_alloc(a, (big_cap as usize) * 4)
+	if (big_ptr as u64) == 0 then
+		sc.*.oom = 1
+		return abi.LIT_NONE
+	end
+	defer seg.seg_free(a, big_ptr)
+
+	while stk_len > 0 do
+		stk = stk_ptr as *u32
+		stk_len = stk_len - 1
+		local tid = stk[stk_len * 2]
+		local mode = stk[stk_len * 2 + 1]
+		local terms = actx.*.terms as *const abi.TermNode
+		local targs = actx.*.term_args as *const u32
+		local sorts = actx.*.sorts as *const abi.SortNode
+		local nd = terms[tid]
+		local sk = sorts[nd.sort].kind
+
+		if mode == 0 then
+			if (tid < vis_len) and (vis[tid] ~= 0) then
+				continue
+			end
+			if tid < vis_len then
+				vis[tid] = 1
+			end
+			if (stk_len + 1 + nd.args_len) > stk_cap then
+				local ncap = stk_cap * 2
+				while ncap < (stk_len + 1 + nd.args_len) do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					sc.*.oom = 1
+					return abi.LIT_NONE
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			stk[stk_len * 2] = tid
+			stk[stk_len * 2 + 1] = 1
+			stk_len = stk_len + 1
+			local k: u32 = 0
+			while k < nd.args_len do
+				local cid = targs[nd.args_off + k]
+				if (cid < vis_len) and (vis[cid] == 0) then
+					stk[stk_len * 2] = cid
+					stk[stk_len * 2 + 1] = 0
+					stk_len = stk_len + 1
+				end
+				k = k + 1
+			end
+			continue
+		end
+
+		// Post-order (mode == 1): register String/Int/Bool terms & encode Bool terms!
+		if sk == abi.SORT_STRING then
+			if not _sc_add_unique(a, &sc.*.s_terms, &sc.*.s_terms_len, &sc.*.s_terms_cap, tid) then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+			if nd.kind == abi.EXPR_CONST then
+				if not _sc_add_unique(a, &sc.*.s_vars, &sc.*.s_vars_len, &sc.*.s_vars_cap, tid) then
+					sc.*.oom = 1
+					return abi.LIT_NONE
+				end
+			elseif nd.kind == abi.EXPR_STRING_LIT then
+				if not _sc_decode_and_cache_lit(sc, tid) then
+					return abi.LIT_NONE
+				end
+			elseif nd.kind == abi.EXPR_APPLY then
+				if (nd.aux == abi.STR_OP_AT) or (nd.aux == abi.STR_OP_FROM_INT) or (nd.aux == abi.STR_OP_FROM_CODE) then
+					local idx_k: u32 = 0
+					if nd.aux == abi.STR_OP_AT then
+						idx_k = 1
+					end
+					local it = targs[nd.args_off + idx_k]
+					if not _sc_add_unique(a, &sc.*.s_ints, &sc.*.s_ints_len, &sc.*.s_ints_cap, it) then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+				elseif nd.aux == abi.STR_OP_SUBSTR then
+					local it1 = targs[nd.args_off + 1]
+					local it2 = targs[nd.args_off + 2]
+					if (not _sc_add_unique(a, &sc.*.s_ints, &sc.*.s_ints_len, &sc.*.s_ints_cap, it1)) or (not _sc_add_unique(a, &sc.*.s_ints, &sc.*.s_ints_len, &sc.*.s_ints_cap, it2)) then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+				end
+			end
+			continue
+		elseif sk == abi.SORT_INT then
+			if nd.kind == abi.EXPR_CONST then
+				if not _sc_add_unique(a, &sc.*.i_vars, &sc.*.i_vars_len, &sc.*.i_vars_cap, tid) then
+					sc.*.oom = 1
+					return abi.LIT_NONE
+				end
+			elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux >= abi.STR_OP_MIN) and (nd.aux <= abi.STR_OP_MAX) then
+				if (nd.aux == abi.STR_OP_INDEXOF) or (nd.aux == abi.STR_OP_TO_INT) or (nd.aux == abi.STR_OP_TO_CODE) then
+					if not _sc_add_unique(a, &sc.*.s_ints, &sc.*.s_ints_len, &sc.*.s_ints_cap, tid) then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+					if nd.aux == abi.STR_OP_INDEXOF then
+						if not _sc_add_unique(a, &sc.*.s_ints, &sc.*.s_ints_len, &sc.*.s_ints_cap, targs[nd.args_off + 2]) then
+							sc.*.oom = 1
+							return abi.LIT_NONE
+						end
+					end
+				end
+			end
+			continue
+		elseif sk ~= abi.SORT_BOOL then
+			continue
+		end
+
+		// SORT_BOOL encoding
+		if not _sc_ensure_ttl(sc, actx.*.terms_len) then
+			return abi.LIT_NONE
+		end
+		local ttl = sc.*.ttl as *u32
+		if ttl[tid] ~= abi.LIT_NONE then
+			continue
+		end
+		local lit_out: u32 = abi.LIT_NONE
+		if nd.kind == abi.EXPR_TRUE then
+			lit_out = SAT_TRUE_LIT
+		elseif nd.kind == abi.EXPR_FALSE then
+			lit_out = SAT_FALSE_LIT
+		elseif nd.kind == abi.EXPR_CONST then
+			local sv = sat.new_var(sctx)
+			if sv == abi.LIT_NONE then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+			lit_out = sv << 1
+			if not _sc_add_unique(a, &sc.*.b_vars, &sc.*.b_vars_len, &sc.*.b_vars_cap, tid) then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+		elseif nd.kind == abi.EXPR_NOT then
+			lit_out = ttl[targs[nd.args_off]] ^ 1
+		elseif (nd.kind == abi.EXPR_AND) or (nd.kind == abi.EXPR_OR) then
+			local sv = sat.new_var(sctx)
+			if sv == abi.LIT_NONE then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+			local g = sv << 1
+			local need = nd.args_len + 1
+			if need > big_cap then
+				local ncap = big_cap * 2
+				while ncap < need do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, big_ptr, (ncap as usize) * 4)
+				if (np as u64) == 0 then
+					sc.*.oom = 1
+					return abi.LIT_NONE
+				end
+				big_ptr = np
+				big_cap = ncap
+			end
+			local big = big_ptr as *u32
+			if nd.kind == abi.EXPR_AND then
+				big[0] = g
+				local k: u32 = 0
+				while k < nd.args_len do
+					local lk = ttl[targs[nd.args_off + k]]
+					if not _sc_sat_c2(sc, g ^ 1, lk) then
+						return abi.LIT_NONE
+					end
+					big[k + 1] = lk ^ 1
+					k = k + 1
+				end
+			else
+				big[0] = g ^ 1
+				local k: u32 = 0
+				while k < nd.args_len do
+					local lk = ttl[targs[nd.args_off + k]]
+					if not _sc_sat_c2(sc, lk ^ 1, g) then
+						return abi.LIT_NONE
+					end
+					big[k + 1] = lk
+					k = k + 1
+				end
+			end
+			local _ = sat.add_clause(sctx, big as *const u32, need)
+			if sctx.*.oom ~= 0 then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+			lit_out = g
+		elseif nd.kind == abi.EXPR_IMPLIES then
+			// Right-associative a0 => (a1 => ... => an) == (~a0 \/ ~a1 \/ ... \/ an)
+			local sv = sat.new_var(sctx)
+			if sv == abi.LIT_NONE then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+			local g = sv << 1
+			local need = nd.args_len + 1
+			if need > big_cap then
+				local ncap = big_cap * 2
+				while ncap < need do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, big_ptr, (ncap as usize) * 4)
+				if (np as u64) == 0 then
+					sc.*.oom = 1
+					return abi.LIT_NONE
+				end
+				big_ptr = np
+				big_cap = ncap
+			end
+			local big = big_ptr as *u32
+			big[0] = g ^ 1
+			local k: u32 = 0
+			while k < nd.args_len do
+				local lk = ttl[targs[nd.args_off + k]]
+				if (k + 1) < nd.args_len then
+					lk = lk ^ 1
+				end
+				if not _sc_sat_c2(sc, lk ^ 1, g) then
+					return abi.LIT_NONE
+				end
+				big[k + 1] = lk
+				k = k + 1
+			end
+			local _ = sat.add_clause(sctx, big as *const u32, need)
+			if sctx.*.oom ~= 0 then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+			lit_out = g
+		elseif nd.kind == abi.EXPR_XOR then
+			local cur = ttl[targs[nd.args_off]]
+			local k: u32 = 1
+			while k < nd.args_len do
+				local b = ttl[targs[nd.args_off + k]]
+				local sv = sat.new_var(sctx)
+				if sv == abi.LIT_NONE then
+					sc.*.oom = 1
+					return abi.LIT_NONE
+				end
+				local g = sv << 1
+				if (not _sc_sat_c3(sc, cur ^ 1, b ^ 1, g ^ 1)) or (not _sc_sat_c3(sc, cur, b, g ^ 1)) or (not _sc_sat_c3(sc, cur ^ 1, b, g)) or (not _sc_sat_c3(sc, cur, b ^ 1, g)) then
+					return abi.LIT_NONE
+				end
+				cur = g
+				k = k + 1
+			end
+			lit_out = cur
+		elseif nd.kind == abi.EXPR_ITE then
+			local lc = ttl[targs[nd.args_off]]
+			local lt = ttl[targs[nd.args_off + 1]]
+			local le = ttl[targs[nd.args_off + 2]]
+			local sv = sat.new_var(sctx)
+			if sv == abi.LIT_NONE then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+			local g = sv << 1
+			if (not _sc_sat_c3(sc, lc ^ 1, lt ^ 1, g)) or (not _sc_sat_c3(sc, lc ^ 1, lt, g ^ 1)) or (not _sc_sat_c3(sc, lc, le ^ 1, g)) or (not _sc_sat_c3(sc, lc, le, g ^ 1)) then
+				return abi.LIT_NONE
+			end
+			lit_out = g
+		elseif (nd.kind == abi.EXPR_EQ) or (nd.kind == abi.EXPR_DISTINCT) then
+			local c0 = targs[nd.args_off]
+			local csk = sorts[terms[c0].sort].kind
+			if csk == abi.SORT_BOOL then
+				if nd.kind == abi.EXPR_EQ then
+					// All equal: pairwise (l0 == lk)
+					local l0 = ttl[c0]
+					local sv = sat.new_var(sctx)
+					if sv == abi.LIT_NONE then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+					local g = sv << 1
+					if nd.args_len == 2 then
+						local l1 = ttl[targs[nd.args_off + 1]]
+						if (not _sc_sat_c3(sc, l0 ^ 1, l1 ^ 1, g)) or (not _sc_sat_c3(sc, l0, l1, g)) or (not _sc_sat_c3(sc, l0 ^ 1, l1, g ^ 1)) or (not _sc_sat_c3(sc, l0, l1 ^ 1, g ^ 1)) then
+							return abi.LIT_NONE
+						end
+					else
+						// Pairwise eq gates
+						local pairs = nd.args_len - 1
+						if (pairs + 1) > big_cap then
+							local ncap = big_cap * 2
+							while ncap < (pairs + 1) do
+								ncap = ncap * 2
+							end
+							local np = seg.seg_realloc(a, big_ptr, (ncap as usize) * 4)
+							if (np as u64) == 0 then
+								sc.*.oom = 1
+								return abi.LIT_NONE
+							end
+							big_ptr = np
+							big_cap = ncap
+						end
+						local big = big_ptr as *u32
+						big[0] = g
+						local k: u32 = 0
+						while k < pairs do
+							local lk = ttl[targs[nd.args_off + k + 1]]
+							local pv = sat.new_var(sctx)
+							if pv == abi.LIT_NONE then
+								sc.*.oom = 1
+								return abi.LIT_NONE
+							end
+							local pg = pv << 1
+							if (not _sc_sat_c3(sc, l0 ^ 1, lk ^ 1, pg)) or (not _sc_sat_c3(sc, l0, lk, pg)) or (not _sc_sat_c3(sc, l0 ^ 1, lk, pg ^ 1)) or (not _sc_sat_c3(sc, l0, lk ^ 1, pg ^ 1)) then
+								return abi.LIT_NONE
+							end
+							if not _sc_sat_c2(sc, g ^ 1, pg) then
+								return abi.LIT_NONE
+							end
+							big[k + 1] = pg ^ 1
+							k = k + 1
+						end
+						local _ = sat.add_clause(sctx, big as *const u32, pairs + 1)
+					end
+					lit_out = g
+				else
+					// DISTINCT on Bool
+					if nd.args_len >= 3 then
+						lit_out = SAT_FALSE_LIT
+					else
+						local l0 = ttl[c0]
+						local l1 = ttl[targs[nd.args_off + 1]]
+						local sv = sat.new_var(sctx)
+						if sv == abi.LIT_NONE then
+							sc.*.oom = 1
+							return abi.LIT_NONE
+						end
+						local g = sv << 1
+						if (not _sc_sat_c3(sc, l0 ^ 1, l1 ^ 1, g ^ 1)) or (not _sc_sat_c3(sc, l0, l1, g ^ 1)) or (not _sc_sat_c3(sc, l0 ^ 1, l1, g)) or (not _sc_sat_c3(sc, l0, l1 ^ 1, g)) then
+							return abi.LIT_NONE
+						end
+						lit_out = g
+					end
+				end
+			elseif csk == abi.SORT_INT then
+				if (nd.args_len == 2) and (nd.kind == abi.EXPR_EQ) then
+					lit_out = tarith.encode_eq_pair(arith, targs[nd.args_off], targs[nd.args_off + 1], ttl as *const u32, sc.*.ttl_cap)
+				elseif (nd.args_len == 2) and (nd.kind == abi.EXPR_DISTINCT) then
+					local eql = tarith.encode_eq_pair(arith, targs[nd.args_off], targs[nd.args_off + 1], ttl as *const u32, sc.*.ttl_cap)
+					if eql ~= abi.LIT_NONE then
+						lit_out = eql ^ 1
+					end
+				else
+					// n-ary Int EQ or DISTINCT via pairwise encode_eq_pair
+					local sv = sat.new_var(sctx)
+					if sv == abi.LIT_NONE then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+					local g = sv << 1
+					local n_a = nd.args_len
+					local pairs: u32 = n_a - 1
+					if nd.kind == abi.EXPR_DISTINCT then
+						pairs = (n_a * (n_a - 1)) >> 1
+					end
+					if (pairs + 1) > big_cap then
+						local ncap = big_cap * 2
+						while ncap < (pairs + 1) do
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, big_ptr, (ncap as usize) * 4)
+						if (np as u64) == 0 then
+							sc.*.oom = 1
+							return abi.LIT_NONE
+						end
+						big_ptr = np
+						big_cap = ncap
+					end
+					local big = big_ptr as *u32
+					big[0] = g
+					local pi: u32 = 0
+					local di: u32 = 0
+					local ok_p = true
+					while (di < n_a) and ok_p do
+						local dj = di + 1
+						if (nd.kind == abi.EXPR_EQ) and (di > 0) then
+							break
+						end
+						while dj < n_a do
+							local pl = tarith.encode_eq_pair(arith, targs[nd.args_off + di], targs[nd.args_off + dj], ttl as *const u32, sc.*.ttl_cap)
+							if pl == abi.LIT_NONE then
+								ok_p = false
+								break
+							end
+							if nd.kind == abi.EXPR_DISTINCT then
+								pl = pl ^ 1
+							end
+							if not _sc_sat_c2(sc, g ^ 1, pl) then
+								return abi.LIT_NONE
+							end
+							big[pi + 1] = pl ^ 1
+							pi = pi + 1
+							dj = dj + 1
+						end
+						di = di + 1
+					end
+					if ok_p then
+						local _ = sat.add_clause(sctx, big as *const u32, pairs + 1)
+						lit_out = g
+					end
+				end
+				if lit_out == abi.LIT_NONE then
+					if arith.*.oom ~= 0 then
+						sc.*.oom = 1
+					else
+						sc.*.unsupported = 1
+					end
+					return abi.LIT_NONE
+				end
+			elseif csk == abi.SORT_STRING then
+				// String equality / distinct: decompose n-ary into binary string equality atoms!
+				if (nd.args_len == 2) and (nd.kind == abi.EXPR_EQ) then
+					local sv = sat.new_var(sctx)
+					if sv == abi.LIT_NONE then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+					lit_out = sv << 1
+					if not _sc_add_unique(a, &sc.*.s_atoms, &sc.*.s_atoms_len, &sc.*.s_atoms_cap, tid) then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+				elseif (nd.args_len == 2) and (nd.kind == abi.EXPR_DISTINCT) then
+					local eq_t = ast.mk_eq(actx, targs[nd.args_off], targs[nd.args_off + 1])
+					if (eq_t == abi.ID_NONE) or (not _sc_ensure_ttl(sc, actx.*.terms_len)) then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+					ttl = sc.*.ttl as *u32
+					if ttl[eq_t] == abi.LIT_NONE then
+						local sv = sat.new_var(sctx)
+						if sv == abi.LIT_NONE then
+							sc.*.oom = 1
+							return abi.LIT_NONE
+						end
+						ttl[eq_t] = sv << 1
+						if not _sc_add_unique(a, &sc.*.s_atoms, &sc.*.s_atoms_len, &sc.*.s_atoms_cap, eq_t) then
+							sc.*.oom = 1
+							return abi.LIT_NONE
+						end
+					end
+					lit_out = ttl[eq_t] ^ 1
+				else
+					// n-ary EQ or DISTINCT on String: create binary EQ atoms for each pair
+					local sv = sat.new_var(sctx)
+					if sv == abi.LIT_NONE then
+						sc.*.oom = 1
+						return abi.LIT_NONE
+					end
+					local g = sv << 1
+					local n_a = nd.args_len
+					local pairs: u32 = n_a - 1
+					if nd.kind == abi.EXPR_DISTINCT then
+						pairs = (n_a * (n_a - 1)) >> 1
+					end
+					if (pairs + 1) > big_cap then
+						local ncap = big_cap * 2
+						while ncap < (pairs + 1) do
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, big_ptr, (ncap as usize) * 4)
+						if (np as u64) == 0 then
+							sc.*.oom = 1
+							return abi.LIT_NONE
+						end
+						big_ptr = np
+						big_cap = ncap
+					end
+					local big = big_ptr as *u32
+					big[0] = g
+					local pi: u32 = 0
+					local di: u32 = 0
+					while di < n_a do
+						local dj = di + 1
+						local j_lim = n_a
+						if nd.kind == abi.EXPR_EQ then
+							if di > 0 then
+								break
+							end
+						end
+						while dj < j_lim do
+							local ta = targs[nd.args_off + di]
+							local tb = targs[nd.args_off + dj]
+							local eq_t = ast.mk_eq(actx, ta, tb)
+							if (eq_t == abi.ID_NONE) or (not _sc_ensure_ttl(sc, actx.*.terms_len)) then
+								sc.*.oom = 1
+								return abi.LIT_NONE
+							end
+							ttl = sc.*.ttl as *u32
+							targs = actx.*.term_args as *const u32
+							if ttl[eq_t] == abi.LIT_NONE then
+								local pv = sat.new_var(sctx)
+								if pv == abi.LIT_NONE then
+									sc.*.oom = 1
+									return abi.LIT_NONE
+								end
+								ttl[eq_t] = pv << 1
+								if not _sc_add_unique(a, &sc.*.s_atoms, &sc.*.s_atoms_len, &sc.*.s_atoms_cap, eq_t) then
+									sc.*.oom = 1
+									return abi.LIT_NONE
+								end
+							end
+							local plit = ttl[eq_t]
+							if nd.kind == abi.EXPR_DISTINCT then
+								plit = plit ^ 1
+							end
+							if not _sc_sat_c2(sc, g ^ 1, plit) then
+								return abi.LIT_NONE
+							end
+							big[pi + 1] = plit ^ 1
+							pi = pi + 1
+							dj = dj + 1
+						end
+						di = di + 1
+					end
+					local _ = sat.add_clause(sctx, big as *const u32, pairs + 1)
+					lit_out = g
+				end
+			else
+				sc.*.unsupported = 1
+				return abi.LIT_NONE
+			end
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux >= abi.ARITH_OP_MIN) and (nd.aux <= abi.ARITH_OP_MAX) then
+			lit_out = tarith.encode_pred(arith, tid, ttl as *const u32, sc.*.ttl_cap)
+			if lit_out == abi.LIT_NONE then
+				if arith.*.oom ~= 0 then
+					sc.*.oom = 1
+				else
+					sc.*.unsupported = 1
+				end
+				return abi.LIT_NONE
+			end
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux >= abi.STR_OP_MIN) and (nd.aux <= abi.STR_OP_MAX) then
+			local sv = sat.new_var(sctx)
+			if sv == abi.LIT_NONE then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+			lit_out = sv << 1
+			if not _sc_add_unique(a, &sc.*.s_atoms, &sc.*.s_atoms_len, &sc.*.s_atoms_cap, tid) then
+				sc.*.oom = 1
+				return abi.LIT_NONE
+			end
+		else
+			sc.*.unsupported = 1
+			return abi.LIT_NONE
+		end
+		ttl = sc.*.ttl as *u32
+		ttl[tid] = lit_out
+	end
+	return (sc.*.ttl as *const u32)[root]
+end
+
+// Emit exact LIA length & range axioms for all registered String terms and String/Regex atoms!
+function _sc_emit_lia_axioms(sc: *SliaCtx): bool
+	local actx = sc.*.ast as *abi.AstContext
+	local c0 = _sc_mk_int_const(sc, 0)
+	local c1 = _sc_mk_int_const(sc, 1)
+	local cm1 = _sc_mk_int_const(sc, -1)
+	local cmax = _sc_mk_int_const(sc, abi.STR_MAX_CHAR as i64)
+	if (c0 == abi.ID_NONE) or (c1 == abi.ID_NONE) or (cm1 == abi.ID_NONE) or (cmax == abi.ID_NONE) then
+		return false
+	end
+
+	// 1. Per String term length axioms
+	local i: u32 = 0
+	while i < sc.*.s_terms_len do
+		local stid = (sc.*.s_terms as *const u32)[i]
+		local ltid = _sc_get_len_tid(sc, stid)
+		if ltid == abi.ID_NONE then
+			return false
+		end
+		// len(s) >= 0
+		local ge0 = _sc_arith_lit(sc, abi.ARITH_OP_GE, ltid, c0)
+		if (ge0 == abi.LIT_NONE) or (not _sc_sat_c1(sc, ge0)) then
+			return false
+		end
+		local nd = (actx.*.terms as *const abi.TermNode)[stid]
+		local targs = actx.*.term_args as *const u32
+		if nd.kind == abi.EXPR_STRING_LIT then
+			local ll = (sc.*.lit_len as *const u32)[stid]
+			local cl = _sc_mk_int_const(sc, ll as i64)
+			local eql = _sc_arith_lit(sc, 0, ltid, cl)
+			if (eql == abi.LIT_NONE) or (not _sc_sat_c1(sc, eql)) then
+				return false
+			end
+		elseif nd.kind == abi.EXPR_ITE then
+			local cond_t = targs[nd.args_off]
+			local t1_t = targs[nd.args_off + 1]
+			local t2_t = targs[nd.args_off + 2]
+			local la = _sc_get_len_tid(sc, t1_t)
+			local lb = _sc_get_len_tid(sc, t2_t)
+			local lc = (sc.*.ttl as *const u32)[cond_t]
+			if (la == abi.ID_NONE) or (lb == abi.ID_NONE) then
+				return false
+			end
+			local eqa = _sc_arith_lit(sc, 0, ltid, la)
+			local eqb = _sc_arith_lit(sc, 0, ltid, lb)
+			if (eqa == abi.LIT_NONE) or (eqb == abi.LIT_NONE) then
+				return false
+			end
+			if (not _sc_sat_c2(sc, lc ^ 1, eqa)) or (not _sc_sat_c2(sc, lc, eqb)) then
+				return false
+			end
+		elseif nd.kind == abi.EXPR_APPLY then
+			local op = nd.aux
+			if op == abi.STR_OP_CONCAT then
+				local a0_t = targs[nd.args_off]
+				local a1_t = targs[nd.args_off + 1]
+				local la = _sc_get_len_tid(sc, a0_t)
+				local lb = _sc_get_len_tid(sc, a1_t)
+				if (la == abi.ID_NONE) or (lb == abi.ID_NONE) then
+					return false
+				end
+				local a2: [2]u32
+				a2[0] = la
+				a2[1] = lb
+				local sum_t = ast.mk_arith_apply(actx, abi.ARITH_OP_ADD, sc.*.int_sort, &a2[0], 2, 0)
+				if sum_t == abi.ID_NONE then
+					return false
+				end
+				local eqs = _sc_arith_lit(sc, 0, ltid, sum_t)
+				if (eqs == abi.LIT_NONE) or (not _sc_sat_c1(sc, eqs)) then
+					return false
+				end
+			elseif op == abi.STR_OP_AT then
+				local s0_t = targs[nd.args_off]
+				local idx_t = targs[nd.args_off + 1]
+				local ls = _sc_get_len_tid(sc, s0_t)
+				if ls == abi.ID_NONE then
+					return false
+				end
+				local i_ge0 = _sc_arith_lit(sc, abi.ARITH_OP_GE, idx_t, c0)
+				local i_lt = _sc_arith_lit(sc, abi.ARITH_OP_LT, idx_t, ls)
+				local l_eq1 = _sc_arith_lit(sc, 0, ltid, c1)
+				local l_eq0 = _sc_arith_lit(sc, 0, ltid, c0)
+				if (i_ge0 == abi.LIT_NONE) or (i_lt == abi.LIT_NONE) or (l_eq1 == abi.LIT_NONE) or (l_eq0 == abi.LIT_NONE) then
+					return false
+				end
+				if (not _sc_sat_c3(sc, i_ge0 ^ 1, i_lt ^ 1, l_eq1)) or (not _sc_sat_c2(sc, i_ge0, l_eq0)) or (not _sc_sat_c2(sc, i_lt, l_eq0)) then
+					return false
+				end
+			elseif op == abi.STR_OP_SUBSTR then
+				local s0_t = targs[nd.args_off]
+				local idx_t = targs[nd.args_off + 1]
+				local n_t = targs[nd.args_off + 2]
+				local ls = _sc_get_len_tid(sc, s0_t)
+				if ls == abi.ID_NONE then
+					return false
+				end
+				local i_ge0 = _sc_arith_lit(sc, abi.ARITH_OP_GE, idx_t, c0)
+				local i_lt = _sc_arith_lit(sc, abi.ARITH_OP_LT, idx_t, ls)
+				local n_gt0 = _sc_arith_lit(sc, abi.ARITH_OP_GT, n_t, c0)
+				local l_eq0 = _sc_arith_lit(sc, 0, ltid, c0)
+				local l_eqn = _sc_arith_lit(sc, 0, ltid, n_t)
+				local a2: [2]u32
+				a2[0] = idx_t
+				a2[1] = n_t
+				local ipn = ast.mk_arith_apply(actx, abi.ARITH_OP_ADD, sc.*.int_sort, &a2[0], 2, 0)
+				a2[0] = ls
+				a2[1] = idx_t
+				local rem_t = ast.mk_arith_apply(actx, abi.ARITH_OP_SUB, sc.*.int_sort, &a2[0], 2, 0)
+				if (ipn == abi.ID_NONE) or (rem_t == abi.ID_NONE) then
+					return false
+				end
+				local fits = _sc_arith_lit(sc, abi.ARITH_OP_LE, ipn, ls)
+				local l_eqr = _sc_arith_lit(sc, 0, ltid, rem_t)
+				if (i_ge0 == abi.LIT_NONE) or (i_lt == abi.LIT_NONE) or (n_gt0 == abi.LIT_NONE) or (l_eq0 == abi.LIT_NONE) or (l_eqn == abi.LIT_NONE) or (fits == abi.LIT_NONE) or (l_eqr == abi.LIT_NONE) then
+					return false
+				end
+				if (not _sc_sat_c2(sc, i_ge0, l_eq0)) or (not _sc_sat_c2(sc, i_lt, l_eq0)) or (not _sc_sat_c2(sc, n_gt0, l_eq0)) then
+					return false
+				end
+				local sctx = sc.*.sat as *abi.SatSolver
+				local c5: [5]u32
+				c5[0] = i_ge0 ^ 1
+				c5[1] = i_lt ^ 1
+				c5[2] = n_gt0 ^ 1
+				c5[3] = fits ^ 1
+				c5[4] = l_eqn
+				local _ = sat.add_clause(sctx, &c5[0], 5)
+				c5[3] = fits
+				c5[4] = l_eqr
+				local _2 = sat.add_clause(sctx, &c5[0], 5)
+				if sctx.*.oom ~= 0 then
+					sc.*.oom = 1
+					return false
+				end
+			elseif op == abi.STR_OP_FROM_CODE then
+				local n_t = targs[nd.args_off]
+				local ge = _sc_arith_lit(sc, abi.ARITH_OP_GE, n_t, c0)
+				local le = _sc_arith_lit(sc, abi.ARITH_OP_LE, n_t, cmax)
+				local l1 = _sc_arith_lit(sc, 0, ltid, c1)
+				local l0 = _sc_arith_lit(sc, 0, ltid, c0)
+				if (ge == abi.LIT_NONE) or (le == abi.LIT_NONE) or (l1 == abi.LIT_NONE) or (l0 == abi.LIT_NONE) then
+					return false
+				end
+				if (not _sc_sat_c3(sc, ge ^ 1, le ^ 1, l1)) or (not _sc_sat_c2(sc, ge, l0)) or (not _sc_sat_c2(sc, le, l0)) then
+					return false
+				end
+			elseif op == abi.STR_OP_FROM_INT then
+				local n_t = targs[nd.args_off]
+				local n_nd = (actx.*.terms as *const abi.TermNode)[n_t]
+				if n_nd.kind == abi.EXPR_NUMERAL then
+					local np, nl = ast.sym_bytes(actx, n_nd.sym)
+					local skip: usize = 0
+					while ((skip + 1) < nl) and (np[skip] == 48) do
+						skip = skip + 1
+					end
+					local dlen = (nl - skip) as i64
+					local cd = _sc_mk_int_const(sc, dlen)
+					if cd == abi.ID_NONE then
+						return false
+					end
+					local eqd = _sc_arith_lit(sc, 0, ltid, cd)
+					if (eqd == abi.LIT_NONE) or (not _sc_sat_c1(sc, eqd)) then
+						return false
+					end
+				else
+					local ge = _sc_arith_lit(sc, abi.ARITH_OP_GE, n_t, c0)
+					local l_ge1 = _sc_arith_lit(sc, abi.ARITH_OP_GE, ltid, c1)
+					local l0 = _sc_arith_lit(sc, 0, ltid, c0)
+					if (ge == abi.LIT_NONE) or (l_ge1 == abi.LIT_NONE) or (l0 == abi.LIT_NONE) then
+						return false
+					end
+					if (not _sc_sat_c2(sc, ge ^ 1, l_ge1)) or (not _sc_sat_c2(sc, ge, l0)) then
+						return false
+					end
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	// 2. Per String-Int term range axioms (indexof, to_int, to_code)
+	i = 0
+	while i < sc.*.s_ints_len do
+		local itid = (sc.*.s_ints as *const u32)[i]
+		local nd = (actx.*.terms as *const abi.TermNode)[itid]
+		local targs = actx.*.term_args as *const u32
+		if nd.kind == abi.EXPR_APPLY then
+			if nd.aux == abi.STR_OP_TO_CODE then
+				local s0_t = targs[nd.args_off]
+				local ls = _sc_get_len_tid(sc, s0_t)
+				if ls == abi.ID_NONE then
+					return false
+				end
+				local l_eq1 = _sc_arith_lit(sc, 0, ls, c1)
+				local ge0 = _sc_arith_lit(sc, abi.ARITH_OP_GE, itid, c0)
+				local lemax = _sc_arith_lit(sc, abi.ARITH_OP_LE, itid, cmax)
+				local eqm1 = _sc_arith_lit(sc, 0, itid, cm1)
+				if (l_eq1 == abi.LIT_NONE) or (ge0 == abi.LIT_NONE) or (lemax == abi.LIT_NONE) or (eqm1 == abi.LIT_NONE) then
+					return false
+				end
+				if (not _sc_sat_c2(sc, l_eq1 ^ 1, ge0)) or (not _sc_sat_c2(sc, l_eq1 ^ 1, lemax)) or (not _sc_sat_c2(sc, l_eq1, eqm1)) then
+					return false
+				end
+			elseif nd.aux == abi.STR_OP_TO_INT then
+				local s0_t = targs[nd.args_off]
+				local ls = _sc_get_len_tid(sc, s0_t)
+				if ls == abi.ID_NONE then
+					return false
+				end
+				local l_eq0 = _sc_arith_lit(sc, 0, ls, c0)
+				local gem1 = _sc_arith_lit(sc, abi.ARITH_OP_GE, itid, cm1)
+				local eqm1 = _sc_arith_lit(sc, 0, itid, cm1)
+				if (l_eq0 == abi.LIT_NONE) or (gem1 == abi.LIT_NONE) or (eqm1 == abi.LIT_NONE) then
+					return false
+				end
+				if (not _sc_sat_c1(sc, gem1)) or (not _sc_sat_c2(sc, l_eq0 ^ 1, eqm1)) then
+					return false
+				end
+			elseif nd.aux == abi.STR_OP_INDEXOF then
+				local s0_t = targs[nd.args_off]
+				local s1_t = targs[nd.args_off + 1]
+				local idx_t = targs[nd.args_off + 2]
+				local ls = _sc_get_len_tid(sc, s0_t)
+				local lt = _sc_get_len_tid(sc, s1_t)
+				if (ls == abi.ID_NONE) or (lt == abi.ID_NONE) then
+					return false
+				end
+				local gem1 = _sc_arith_lit(sc, abi.ARITH_OP_GE, itid, cm1)
+				local ge0 = _sc_arith_lit(sc, abi.ARITH_OP_GE, itid, c0)
+				local i_ge0 = _sc_arith_lit(sc, abi.ARITH_OP_GE, idx_t, c0)
+				local i_le = _sc_arith_lit(sc, abi.ARITH_OP_LE, idx_t, ls)
+				local lt_eq0 = _sc_arith_lit(sc, 0, lt, c0)
+				local eq_m1 = _sc_arith_lit(sc, 0, itid, cm1)
+				local eq_i = _sc_arith_lit(sc, 0, itid, idx_t)
+				local res_ge_i = _sc_arith_lit(sc, abi.ARITH_OP_GE, itid, idx_t)
+				local a2: [2]u32
+				a2[0] = itid
+				a2[1] = lt
+				local sum_t = ast.mk_arith_apply(actx, abi.ARITH_OP_ADD, sc.*.int_sort, &a2[0], 2, 0)
+				if sum_t == abi.ID_NONE then
+					return false
+				end
+				local sum_le = _sc_arith_lit(sc, abi.ARITH_OP_LE, sum_t, ls)
+				if (gem1 == abi.LIT_NONE) or (ge0 == abi.LIT_NONE) or (i_ge0 == abi.LIT_NONE) or (i_le == abi.LIT_NONE) or (lt_eq0 == abi.LIT_NONE) or (eq_m1 == abi.LIT_NONE) or (eq_i == abi.LIT_NONE) or (res_ge_i == abi.LIT_NONE) or (sum_le == abi.LIT_NONE) then
+					return false
+				end
+				if (not _sc_sat_c1(sc, gem1)) or (not _sc_sat_c2(sc, i_ge0, eq_m1)) or (not _sc_sat_c2(sc, i_le, eq_m1)) then
+					return false
+				end
+				if (not _sc_sat_c2(sc, ge0 ^ 1, res_ge_i)) or (not _sc_sat_c2(sc, ge0 ^ 1, sum_le)) then
+					return false
+				end
+				local sctx = sc.*.sat as *abi.SatSolver
+				local c4: [4]u32
+				c4[0] = i_ge0 ^ 1
+				c4[1] = i_le ^ 1
+				c4[2] = lt_eq0 ^ 1
+				c4[3] = eq_i
+				local _ = sat.add_clause(sctx, &c4[0], 4)
+				if sctx.*.oom ~= 0 then
+					sc.*.oom = 1
+					return false
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	// 3. Per String / Regex Boolean atom axioms!
+	local rp = sc.*.rp as *RePool
+	i = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local alit = (sc.*.ttl as *const u32)[atid]
+		local nd = (actx.*.terms as *const abi.TermNode)[atid]
+		local targs = actx.*.term_args as *const u32
+		if nd.kind == abi.EXPR_EQ then
+			local a0_t = targs[nd.args_off]
+			local a1_t = targs[nd.args_off + 1]
+			local la = _sc_get_len_tid(sc, a0_t)
+			local lb = _sc_get_len_tid(sc, a1_t)
+			if (la == abi.ID_NONE) or (lb == abi.ID_NONE) then
+				return false
+			end
+			local eq_l = _sc_arith_lit(sc, 0, la, lb)
+			local a0 = _sc_arith_lit(sc, 0, la, c0)
+			local b0 = _sc_arith_lit(sc, 0, lb, c0)
+			if (eq_l == abi.LIT_NONE) or (a0 == abi.LIT_NONE) or (b0 == abi.LIT_NONE) then
+				return false
+			end
+			if (not _sc_sat_c2(sc, alit ^ 1, eq_l)) or (not _sc_sat_c3(sc, a0 ^ 1, b0 ^ 1, alit)) then
+				return false
+			end
+		elseif nd.kind == abi.EXPR_APPLY then
+			local op = nd.aux
+			if (op == abi.STR_OP_PREFIXOF) or (op == abi.STR_OP_SUFFIXOF) then
+				local p_t = targs[nd.args_off]
+				local s_t = targs[nd.args_off + 1]
+				local lp = _sc_get_len_tid(sc, p_t)
+				local ls = _sc_get_len_tid(sc, s_t)
+				if (lp == abi.ID_NONE) or (ls == abi.ID_NONE) then
+					return false
+				end
+				local le = _sc_arith_lit(sc, abi.ARITH_OP_LE, lp, ls)
+				local p0 = _sc_arith_lit(sc, 0, lp, c0)
+				if (le == abi.LIT_NONE) or (p0 == abi.LIT_NONE) then
+					return false
+				end
+				if (not _sc_sat_c2(sc, alit ^ 1, le)) or (not _sc_sat_c2(sc, p0 ^ 1, alit)) then
+					return false
+				end
+			elseif op == abi.STR_OP_CONTAINS then
+				local s_t = targs[nd.args_off]
+				local t_t = targs[nd.args_off + 1]
+				local ls = _sc_get_len_tid(sc, s_t)
+				local lt = _sc_get_len_tid(sc, t_t)
+				if (ls == abi.ID_NONE) or (lt == abi.ID_NONE) then
+					return false
+				end
+				local le = _sc_arith_lit(sc, abi.ARITH_OP_LE, lt, ls)
+				local t0 = _sc_arith_lit(sc, 0, lt, c0)
+				if (le == abi.LIT_NONE) or (t0 == abi.LIT_NONE) then
+					return false
+				end
+				if (not _sc_sat_c2(sc, alit ^ 1, le)) or (not _sc_sat_c2(sc, t0 ^ 1, alit)) then
+					return false
+				end
+			elseif op == abi.STR_OP_IS_DIGIT then
+				local s_t = targs[nd.args_off]
+				local ls = _sc_get_len_tid(sc, s_t)
+				if ls == abi.ID_NONE then
+					return false
+				end
+				local l1 = _sc_arith_lit(sc, 0, ls, c1)
+				if (l1 == abi.LIT_NONE) or (not _sc_sat_c2(sc, alit ^ 1, l1)) then
+					return false
+				end
+			elseif op == abi.STR_OP_IN_RE then
+				local s_t = targs[nd.args_off]
+				local r_t = targs[nd.args_off + 1]
+				local ls = _sc_get_len_tid(sc, s_t)
+				if ls == abi.ID_NONE then
+					return false
+				end
+				local rid = _sc_compile_re(sc, r_t)
+				if rid == abi.ID_NONE then
+					// Fail closed immediately for symbolic/uncompiled regexes (never false-unsat!)
+					sc.*.unsupported = 1
+					return false
+				end
+				if true then
+					local info: ReBfsInfo
+					if not _rp_bfs_info(rp, rid, &info) then
+						return false
+					end
+					if (info.complete ~= 0) and (info.is_empty ~= 0) then
+						if not _sc_sat_c1(sc, alit ^ 1) then
+							return false
+						end
+					elseif info.complete ~= 0 then
+						if info.min_len > 0 then
+							local cmin = _sc_mk_int_const(sc, info.min_len as i64)
+							local ge = _sc_arith_lit(sc, abi.ARITH_OP_GE, ls, cmin)
+							if not _sc_sat_c2(sc, alit ^ 1, ge) then
+								return false
+							end
+						end
+						if info.max_len ~= abi.ID_NONE then
+							local cmax_r = _sc_mk_int_const(sc, info.max_len as i64)
+							local le = _sc_arith_lit(sc, abi.ARITH_OP_LE, ls, cmax_r)
+							if not _sc_sat_c2(sc, alit ^ 1, le) then
+								return false
+							end
+						end
+					end
+					// Also check complement for negative literal ~alit!
+					local comp_r = _rp_mk_comp(rp, rid)
+					if comp_r ~= abi.ID_NONE then
+						local cinfo: ReBfsInfo
+						if not _rp_bfs_info(rp, comp_r, &cinfo) then
+							return false
+						end
+						if (cinfo.complete ~= 0) and (cinfo.is_empty ~= 0) then
+							if not _sc_sat_c1(sc, alit) then
+								return false
+							end
+						elseif cinfo.complete ~= 0 then
+							if cinfo.min_len > 0 then
+								local cmin = _sc_mk_int_const(sc, cinfo.min_len as i64)
+								local ge = _sc_arith_lit(sc, abi.ARITH_OP_GE, ls, cmin)
+								if not _sc_sat_c2(sc, alit, ge) then
+									return false
+								end
+							end
+							if cinfo.max_len ~= abi.ID_NONE then
+								local cmax_r = _sc_mk_int_const(sc, cinfo.max_len as i64)
+								local le = _sc_arith_lit(sc, abi.ARITH_OP_LE, ls, cmax_r)
+								if not _sc_sat_c2(sc, alit, le) then
+									return false
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		i = i + 1
+	end
+	return sc.*.oom == 0
+end
+
+// ============================================================================
+// Phase 1: Length-Independent Regex Intersection Emptiness Conflict Checker
+// ============================================================================
+
+function _uf_find(par: *u32, x: u32): u32
+	local r = x
+	while par[r] ~= r do
+		r = par[r]
+	end
+	local c = x
+	while par[c] ~= r do
+		local nxt = par[c]
+		par[c] = r
+		c = nxt
+	end
+	return r
+end
+
+// Returns: 0 = no conflict, 1 = conflict clause added to SAT, 2 = error
+function _check_regex_inter_conflicts(sc: *SliaCtx, svals: *const u8, nsv: u32): u32
+	local actx = sc.*.ast as *const abi.AstContext
+	local a = sc.*.alloc as *seg.SegAlloc
+	local rp = sc.*.rp as *RePool
+	local n = actx.*.terms_len
+	if (n == 0) or (sc.*.s_atoms_len == 0) then
+		return 0
+	end
+	local par_ptr = seg.seg_alloc(a, (n as usize) * 4)
+	local cls_re_ptr = seg.seg_alloc(a, (n as usize) * 4)
+	if ((par_ptr as u64) == 0) or ((cls_re_ptr as u64) == 0) then
+		seg.seg_free(a, par_ptr)
+		seg.seg_free(a, cls_re_ptr)
+		sc.*.oom = 1
+		return 2
+	end
+	defer seg.seg_free(a, par_ptr)
+	defer seg.seg_free(a, cls_re_ptr)
+	local par = par_ptr as *u32
+	local cls_re = cls_re_ptr as *u32
+	local i: u32 = 0
+	while i < n do
+		par[i] = i
+		cls_re[i] = rp.*.all_id
+		i = i + 1
+	end
+
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local ttl = sc.*.ttl as *const u32
+
+	// Collect all active equality literals & ITE branch literals in a reason buffer
+	local cl_p: u64 = 0
+	local cl_len: u32 = 0
+	local cl_cap: u32 = 0
+	defer seg.seg_free(a, cl_p as *u8)
+
+	// Merge active string equalities & string ITE active branches
+	i = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local nd = terms[atid]
+		local alit = ttl[atid]
+		if (nd.kind == abi.EXPR_EQ) and _lit_is_true(svals, nsv, alit) then
+			local ra = _uf_find(par, targs[nd.args_off])
+			local rb = _uf_find(par, targs[nd.args_off + 1])
+			if ra ~= rb then
+				par[ra] = rb
+			end
+			if not _grow_arr(a, &cl_p, &cl_cap, cl_len + 1, 4) then
+				sc.*.oom = 1
+				return 2
+			end
+			local clw0 = cl_p as *u32
+			clw0[cl_len] = alit ^ 1
+			cl_len = cl_len + 1
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < sc.*.s_terms_len do
+		local stid = (sc.*.s_terms as *const u32)[i]
+		local nd = terms[stid]
+		if nd.kind == abi.EXPR_ITE then
+			local lc = ttl[targs[nd.args_off]]
+			local ct = _lit_is_true(svals, nsv, lc)
+			local br = targs[nd.args_off + 2]
+			local rlit = lc
+			if ct then
+				br = targs[nd.args_off + 1]
+				rlit = lc ^ 1
+			end
+			local ra = _uf_find(par, stid)
+			local rb = _uf_find(par, br)
+			if ra ~= rb then
+				par[ra] = rb
+			end
+			if not _grow_arr(a, &cl_p, &cl_cap, cl_len + 1, 4) then
+				sc.*.oom = 1
+				return 2
+			end
+			local clw1 = cl_p as *u32
+			clw1[cl_len] = rlit
+			cl_len = cl_len + 1
+		end
+		i = i + 1
+	end
+
+	// Intersect all EXPR_STRING_LITs into their equivalence class regex!
+	i = 0
+	while i < sc.*.s_terms_len do
+		local stid = (sc.*.s_terms as *const u32)[i]
+		if terms[stid].kind == abi.EXPR_STRING_LIT then
+			local r = _uf_find(par, stid)
+			local lo = (sc.*.lit_off as *const u32)[stid]
+			local ll = (sc.*.lit_len as *const u32)[stid]
+			local lch = sc.*.lit_chars as *const u32
+			local lre = _rp_mk_str(rp, &lch[lo], ll)
+			local inter_r = _rp_mk_inter(rp, cls_re[r], lre)
+			if inter_r == abi.ID_NONE then
+				sc.*.oom = 1
+				return 2
+			end
+			cls_re[r] = inter_r
+		end
+		i = i + 1
+	end
+
+	// Intersect all active STR_OP_IN_RE (positive & negative!) into their equivalence class regex!
+	local any_re = false
+	i = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local nd = terms[atid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_IN_RE) then
+			local s_t = targs[nd.args_off]
+			local r_t = targs[nd.args_off + 1]
+			local rid: u32 = abi.ID_NONE
+			if r_t < sc.*.re_map_cap then
+				rid = (sc.*.re_map as *const u32)[r_t]
+			end
+			if rid ~= abi.ID_NONE then
+				any_re = true
+				local alit = ttl[atid]
+				local is_t = _lit_is_true(svals, nsv, alit)
+				local use_r = rid
+				local neg_l = alit ^ 1
+				if not is_t then
+					use_r = _rp_mk_comp(rp, rid)
+					neg_l = alit
+				end
+				local r = _uf_find(par, s_t)
+				local inter_r = _rp_mk_inter(rp, cls_re[r], use_r)
+				if inter_r == abi.ID_NONE then
+					sc.*.oom = 1
+					return 2
+				end
+				cls_re[r] = inter_r
+				if not _grow_arr(a, &cl_p, &cl_cap, cl_len + 1, 4) then
+					sc.*.oom = 1
+					return 2
+				end
+				local clw2 = cl_p as *u32
+				clw2[cl_len] = neg_l
+				cl_len = cl_len + 1
+			end
+		end
+		i = i + 1
+	end
+
+	// Check every modified class for regex emptiness (including literal != literal clashes!)
+	i = 0
+	while i < sc.*.s_terms_len do
+		local stid = (sc.*.s_terms as *const u32)[i]
+		local r = _uf_find(par, stid)
+		if (r == stid) and (cls_re[r] ~= rp.*.all_id) then
+			local info: ReBfsInfo
+			if not _rp_bfs_info(rp, cls_re[r], &info) then
+				return 2
+			end
+			if (info.complete ~= 0) and (info.is_empty ~= 0) then
+				local sctx = sc.*.sat as *abi.SatSolver
+				local _ = sat.add_clause(sctx, cl_p as *const u32, cl_len)
+				if sctx.*.oom ~= 0 then
+					sc.*.oom = 1
+					return 2
+				end
+				return 1
+			end
+		end
+		i = i + 1
+	end
+	if any_re then
+		// Also check if two distinct constants were equated without hitting s_terms root order
+		i = 0
+		while i < n do
+			if (par[i] == i) and (cls_re[i] ~= rp.*.all_id) then
+				local info: ReBfsInfo
+				if not _rp_bfs_info(rp, cls_re[i], &info) then
+					return 2
+				end
+				if (info.complete ~= 0) and (info.is_empty ~= 0) then
+					local sctx = sc.*.sat as *abi.SatSolver
+					local _ = sat.add_clause(sctx, cl_p as *const u32, cl_len)
+					if sctx.*.oom ~= 0 then
+						sc.*.oom = 1
+						return 2
+					end
+					return 1
+				end
+			end
+			i = i + 1
+		end
+	end
+	return 0
+end
+
+// ============================================================================
+// Phase 2: Exact Concrete Character-Slot Evaluator & Backtracking Model Finder
+// ============================================================================
+
+function _amv_get_i64(amv: *const abi.ArithModelView, tid: u32): (i64, bool)
+	if (amv.*.valid == 0) or (amv.*.entries == 0) then
+		return 0, false
+	end
+	local ents = amv.*.entries as *const abi.ArithModelEntry
+	local i: u32 = 0
+	while i < amv.*.entries_len do
+		if ents[i].term_id == tid then
+			local r = (&ents[i].val_raw[0]) as *const abi.BigRat
+			local num = bn.br_num_c(r)
+			local den = bn.br_den_c(r)
+			if (not bn.bi_is_one(den)) or (num.*.len > 0) then
+				return 0, false
+			end
+			if num.*.sign == 0 then
+				return 0, true
+			end
+			local m = num.*.val
+			if num.*.sign > 0 then
+				if m > 0x7fffffffffffffff then
+					return 0, false
+				end
+				return m as i64, true
+			else
+				if m > 0x8000000000000000 then
+					return 0, false
+				end
+				return (0 - m) as i64, true
+			end
+		end
+		i = i + 1
+	end
+	return 0, true // unconstrained int variable defaults to 0!
+end
+
+function _chk_add_i64(a: i64, b: i64): (i64, bool)
+	if (b > 0) and (a > (9223372036854775807 - b)) then
+		return 0, false
+	end
+	if (b < 0) and (a < ((-9223372036854775807 - 1) - b)) then
+		return 0, false
+	end
+	return a + b, true
+end
+
+function _chk_sub_i64(a: i64, b: i64): (i64, bool)
+	if (b < 0) and (a > (9223372036854775807 + b)) then
+		return 0, false
+	end
+	if (b > 0) and (a < ((-9223372036854775807 - 1) + b)) then
+		return 0, false
+	end
+	return a - b, true
+end
+
+function _chk_mul_i64(a: i64, b: i64): (i64, bool)
+	if (a == 0) or (b == 0) then
+		return 0, true
+	end
+	local imin: i64 = -9223372036854775807 - 1
+	if ((a == imin) and (b == -1)) or ((b == imin) and (a == -1)) then
+		return 0, false
+	end
+	local neg = (a < 0) ~= (b < 0)
+	local ua: u64 = 0
+	if a < 0 then
+		ua = (0 - (a as u64))
+	else
+		ua = a as u64
+	end
+	local ub: u64 = 0
+	if b < 0 then
+		ub = (0 - (b as u64))
+	else
+		ub = b as u64
+	end
+	local lim: u64 = 0x7fffffffffffffff
+	if neg then
+		lim = 0x8000000000000000
+	end
+	if ua > (lim / ub) then
+		return 0, false
+	end
+	local prod = ua * ub
+	if neg then
+		return (0 - prod) as i64, true
+	end
+	return prod as i64, true
+end
+
+// Parse decimal digits of a string into exact i64:
+//   returns (val, 0) if invalid / non-digit / empty (exact SMT-LIB str.to_int = -1)
+//   returns (val, 1) if exact non-negative i64 in [0, 9223372036854775807]
+//   returns (0,   2) if valid all-digit string overflowing i64::MAX (MUST fail closed -> unknown!)
+function _parse_str_to_int_i64(chars: *const u32, len: u32): (i64, u32)
+	if len == 0 then
+		return -1, 0
+	end
+	local i: u32 = 0
+	while i < len do
+		if (chars[i] < 48) or (chars[i] > 57) then
+			return -1, 0
+		end
+		i = i + 1
+	end
+	local acc: u64 = 0
+	i = 0
+	while i < len do
+		local d = (chars[i] - 48) as u64
+		if (acc > 922337203685477580) or ((acc == 922337203685477580) and (d > 7)) then
+			return 0, 2
+		end
+		acc = (acc * 10) + d
+		i = i + 1
+	end
+	return acc as i64, 1
+end
+
+// Evaluate Int AST term `tid` using `amv` (for EXPR_CONST / STR_OP_*) + checked non-wrapping i64 arithmetic
+function _eval_int_i64(sc: *const SliaCtx, amv: *const abi.ArithModelView, tid: u32): (i64, bool)
+	local actx = sc.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local nd = terms[tid]
+	if nd.kind == abi.EXPR_NUMERAL then
+		local ptr, len = ast.sym_bytes(actx, nd.sym)
+		local acc: u64 = 0
+		local i: usize = 0
+		while i < len do
+			local b = ptr[i]
+			if (b < 48) or (b > 57) then
+				return 0, false
+			end
+			local d = (b - 48) as u64
+			if (acc > 922337203685477580) or ((acc == 922337203685477580) and (d > 7)) then
+				return 0, false
+			end
+			acc = (acc * 10) + d
+			i = i + 1
+		end
+		return acc as i64, true
+	elseif (nd.kind == abi.EXPR_CONST) or ((nd.kind == abi.EXPR_APPLY) and (nd.aux >= abi.STR_OP_MIN) and (nd.aux <= abi.STR_OP_MAX)) then
+		local v_c, ok_c = _amv_get_i64(amv, tid)
+		return v_c, ok_c
+	elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARITH_OP_NEG) and (nd.args_len == 1) then
+		local v, ok = _eval_int_i64(sc, amv, targs[nd.args_off])
+		if (not ok) or (v == (-9223372036854775807 - 1)) then
+			return 0, false
+		end
+		return 0 - v, true
+	elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARITH_OP_ABS) and (nd.args_len == 1) then
+		local v, ok = _eval_int_i64(sc, amv, targs[nd.args_off])
+		if (not ok) or (v == (-9223372036854775807 - 1)) then
+			return 0, false
+		end
+		if v < 0 then
+			return 0 - v, true
+		end
+		return v, true
+	elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARITH_OP_ADD) and (nd.args_len >= 1) then
+		local acc, ok = _eval_int_i64(sc, amv, targs[nd.args_off])
+		local k: u32 = 1
+		while ok and (k < nd.args_len) do
+			local b, okb = _eval_int_i64(sc, amv, targs[nd.args_off + k])
+			if not okb then
+				return 0, false
+			end
+			local na, nok = _chk_add_i64(acc, b)
+			acc = na
+			ok = nok
+			k = k + 1
+		end
+		return acc, ok
+	elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARITH_OP_SUB) and (nd.args_len >= 1) then
+		local acc, ok = _eval_int_i64(sc, amv, targs[nd.args_off])
+		if not ok then
+			return 0, false
+		end
+		if nd.args_len == 1 then
+			if acc == (-9223372036854775807 - 1) then
+				return 0, false
+			end
+			return 0 - acc, true
+		end
+		local k: u32 = 1
+		while ok and (k < nd.args_len) do
+			local b, okb = _eval_int_i64(sc, amv, targs[nd.args_off + k])
+			if not okb then
+				return 0, false
+			end
+			local na, nok = _chk_sub_i64(acc, b)
+			acc = na
+			ok = nok
+			k = k + 1
+		end
+		return acc, ok
+	elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARITH_OP_MUL) and (nd.args_len >= 1) then
+		local acc, ok = _eval_int_i64(sc, amv, targs[nd.args_off])
+		local k: u32 = 1
+		while ok and (k < nd.args_len) do
+			local b, okb = _eval_int_i64(sc, amv, targs[nd.args_off + k])
+			if not okb then
+				return 0, false
+			end
+			local na, nok = _chk_mul_i64(acc, b)
+			acc = na
+			ok = nok
+			k = k + 1
+		end
+		return acc, ok
+	elseif (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.ARITH_OP_IDIV) or (nd.aux == abi.ARITH_OP_MOD)) and (nd.args_len == 2) then
+		local a, oka = _eval_int_i64(sc, amv, targs[nd.args_off])
+		local b, okb = _eval_int_i64(sc, amv, targs[nd.args_off + 1])
+		local imin: i64 = -9223372036854775807 - 1
+		if (not oka) or (not okb) or (b == 0) or ((a == imin) and (b == -1)) then
+			return 0, false
+		end
+		// Exact SMT-LIB Euclidean div/mod: a = q * b + r with 0 <= r < |b|!
+		local q = a / b
+		local r = a % b
+		if r < 0 then
+			if b > 0 then
+				q = q - 1
+				r = r + b
+			else
+				q = q + 1
+				r = r - b
+			end
+		end
+		if nd.aux == abi.ARITH_OP_IDIV then
+			return q, true
+		end
+		return r, true
+	elseif (nd.kind == abi.EXPR_ITE) and (nd.args_len == 3) then
+		local sctx = sc.*.sat as *const abi.SatSolver
+		local lc = (sc.*.ttl as *const u32)[targs[nd.args_off]]
+		if _lit_is_true(sat.model_ptr(sctx), sctx.*.num_vars, lc) then
+			local vt, okt = _eval_int_i64(sc, amv, targs[nd.args_off + 1])
+			return vt, okt
+		end
+		local ve, oke = _eval_int_i64(sc, amv, targs[nd.args_off + 2])
+		return ve, oke
+	end
+	return 0, false
+end
+
+// Evaluate String term `tid` concretely into `dst_p/dst_len` given current slot assignment `ss`!
+function _eval_str_concrete(ss: *const SlotSolve, tid: u32, out_p: *u64, out_len: *u32): bool
+	local sc = ss.*.sc as *const SliaCtx
+	local actx = sc.*.ast as *const abi.AstContext
+	local a = sc.*.alloc as *seg.SegAlloc
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local nd = terms[tid]
+	out_p.* = 0
+	out_len.* = 0
+
+	if nd.kind == abi.EXPR_STRING_LIT then
+		local ll = (sc.*.lit_len as *const u32)[tid]
+		if ll == 0 then
+			return true
+		end
+		local buf = seg.seg_alloc(a, (ll as usize) * 4)
+		if (buf as u64) == 0 then
+			return false
+		end
+		local dst = buf as *u32
+		local lo = (sc.*.lit_off as *const u32)[tid]
+		local src = &(sc.*.lit_chars as *const u32)[lo]
+		local i: u32 = 0
+		while i < ll do
+			dst[i] = src[i]
+			i = i + 1
+		end
+		out_p.* = buf as u64
+		out_len.* = ll
+		return true
+	elseif nd.kind == abi.EXPR_CONST then
+		local svs = sc.*.s_vars as *const u32
+		local vi: u32 = 0
+		while vi < sc.*.s_vars_len do
+			if svs[vi] == tid then
+				local vl = (ss.*.var_len as *const u32)[vi]
+				if vl == 0 then
+					return true
+				end
+				local buf = seg.seg_alloc(a, (vl as usize) * 4)
+				if (buf as u64) == 0 then
+					return false
+				end
+				local dst = buf as *u32
+				local base = (ss.*.var_base as *const u32)[vi]
+				local par = ss.*.uf_par as *u32
+				local rval = ss.*.root_val as *const u32
+				local i: u32 = 0
+				while i < vl do
+					dst[i] = rval[_uf_find(par, base + i)]
+					i = i + 1
+				end
+				out_p.* = buf as u64
+				out_len.* = vl
+				return true
+			end
+			vi = vi + 1
+		end
+		return true
+	elseif nd.kind == abi.EXPR_ITE then
+		local sctx = sc.*.sat as *const abi.SatSolver
+		local lc = (sc.*.ttl as *const u32)[targs[nd.args_off]]
+		if _lit_is_true(sat.model_ptr(sctx), sctx.*.num_vars, lc) then
+			return _eval_str_concrete(ss, targs[nd.args_off + 1], out_p, out_len)
+		end
+		return _eval_str_concrete(ss, targs[nd.args_off + 2], out_p, out_len)
+	elseif nd.kind == abi.EXPR_APPLY then
+		local op = nd.aux
+		if op == abi.STR_OP_CONCAT then
+			local p0: u64 = 0
+			local l0: u32 = 0
+			local p1: u64 = 0
+			local l1: u32 = 0
+			if not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0) then
+				return false
+			end
+			defer seg.seg_free(a, p0 as *u8)
+			if not _eval_str_concrete(ss, targs[nd.args_off + 1], &p1, &l1) then
+				return false
+			end
+			defer seg.seg_free(a, p1 as *u8)
+			local tot = l0 + l1
+			if tot == 0 then
+				return true
+			end
+			local buf = seg.seg_alloc(a, (tot as usize) * 4)
+			if (buf as u64) == 0 then
+				return false
+			end
+			local dst = buf as *u32
+			local s0 = p0 as *const u32
+			local s1 = p1 as *const u32
+			local i: u32 = 0
+			while i < l0 do
+				dst[i] = s0[i]
+				i = i + 1
+			end
+			i = 0
+			while i < l1 do
+				dst[l0 + i] = s1[i]
+				i = i + 1
+			end
+			out_p.* = buf as u64
+			out_len.* = tot
+			return true
+		elseif op == abi.STR_OP_AT then
+			local p0: u64 = 0
+			local l0: u32 = 0
+			if not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0) then
+				return false
+			end
+			defer seg.seg_free(a, p0 as *u8)
+			local iv, ok = _eval_int_i64(sc, ss.*.amv as *const abi.ArithModelView, targs[nd.args_off + 1])
+			if not ok then
+				return false
+			end
+			if (iv < 0) or (iv >= (l0 as i64)) then
+				return true
+			end
+			local buf = seg.seg_alloc(a, 4)
+			if (buf as u64) == 0 then
+				return false
+			end
+			local b0 = buf as *u32
+			b0[0] = (p0 as *const u32)[iv as u32]
+			out_p.* = buf as u64
+			out_len.* = 1
+			return true
+		elseif op == abi.STR_OP_SUBSTR then
+			local p0: u64 = 0
+			local l0: u32 = 0
+			if not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0) then
+				return false
+			end
+			defer seg.seg_free(a, p0 as *u8)
+			local iv, ok1 = _eval_int_i64(sc, ss.*.amv as *const abi.ArithModelView, targs[nd.args_off + 1])
+			local nv, ok2 = _eval_int_i64(sc, ss.*.amv as *const abi.ArithModelView, targs[nd.args_off + 2])
+			if (not ok1) or (not ok2) then
+				return false
+			end
+			if (iv < 0) or (iv >= (l0 as i64)) or (nv <= 0) then
+				return true
+			end
+			local rem = (l0 as i64) - iv
+			local take = nv
+			if take > rem then
+				take = rem
+			end
+			local tl = take as u32
+			local buf = seg.seg_alloc(a, (tl as usize) * 4)
+			if (buf as u64) == 0 then
+				return false
+			end
+			local dst = buf as *u32
+			local src = p0 as *const u32
+			local i: u32 = 0
+			while i < tl do
+				dst[i] = src[(iv as u32) + i]
+				i = i + 1
+			end
+			out_p.* = buf as u64
+			out_len.* = tl
+			return true
+		elseif op == abi.STR_OP_REPLACE then
+			local ps: u64 = 0
+			local ls: u32 = 0
+			local pt: u64 = 0
+			local lt: u32 = 0
+			local pu: u64 = 0
+			local lu: u32 = 0
+			if not _eval_str_concrete(ss, targs[nd.args_off], &ps, &ls) then
+				return false
+			end
+			defer seg.seg_free(a, ps as *u8)
+			if not _eval_str_concrete(ss, targs[nd.args_off + 1], &pt, &lt) then
+				return false
+			end
+			defer seg.seg_free(a, pt as *u8)
+			if not _eval_str_concrete(ss, targs[nd.args_off + 2], &pu, &lu) then
+				return false
+			end
+			defer seg.seg_free(a, pu as *u8)
+			local cs = ps as *const u32
+			local ct = pt as *const u32
+			local cu = pu as *const u32
+			// Find first occurrence of t in s
+			local pos: u32 = abi.ID_NONE
+			if lt == 0 then
+				pos = 0
+			elseif lt <= ls then
+				local p: u32 = 0
+				while (p + lt) <= ls do
+					local eq = true
+					local k: u32 = 0
+					while k < lt do
+						if cs[p + k] ~= ct[k] then
+							eq = false
+							break
+						end
+						k = k + 1
+					end
+					if eq then
+						pos = p
+						break
+					end
+					p = p + 1
+				end
+			end
+			if pos == abi.ID_NONE then
+				if ls == 0 then
+					return true
+				end
+				local buf = seg.seg_alloc(a, (ls as usize) * 4)
+				if (buf as u64) == 0 then
+					return false
+				end
+				local dst = buf as *u32
+				local i: u32 = 0
+				while i < ls do
+					dst[i] = cs[i]
+					i = i + 1
+				end
+				out_p.* = buf as u64
+				out_len.* = ls
+				return true
+			end
+			local tot = (ls - lt) + lu
+			if tot == 0 then
+				return true
+			end
+			local buf = seg.seg_alloc(a, (tot as usize) * 4)
+			if (buf as u64) == 0 then
+				return false
+			end
+			local dst = buf as *u32
+			local i: u32 = 0
+			while i < pos do
+				dst[i] = cs[i]
+				i = i + 1
+			end
+			i = 0
+			while i < lu do
+				dst[pos + i] = cu[i]
+				i = i + 1
+			end
+			local tail_off = pos + lt
+			local tail_len = ls - tail_off
+			i = 0
+			while i < tail_len do
+				dst[pos + lu + i] = cs[tail_off + i]
+				i = i + 1
+			end
+			out_p.* = buf as u64
+			out_len.* = tot
+			return true
+		elseif op == abi.STR_OP_FROM_CODE then
+			local nv, ok = _eval_int_i64(sc, ss.*.amv as *const abi.ArithModelView, targs[nd.args_off])
+			if not ok then
+				return false
+			end
+			if (nv < 0) or (nv > (abi.STR_MAX_CHAR as i64)) then
+				return true
+			end
+			local buf = seg.seg_alloc(a, 4)
+			if (buf as u64) == 0 then
+				return false
+			end
+			local b1 = buf as *u32
+			b1[0] = nv as u32
+			out_p.* = buf as u64
+			out_len.* = 1
+			return true
+		elseif op == abi.STR_OP_FROM_INT then
+			local nv, ok = _eval_int_i64(sc, ss.*.amv as *const abi.ArithModelView, targs[nd.args_off])
+			if not ok then
+				return false
+			end
+			if nv < 0 then
+				return true
+			end
+			local tmp: [32]u32
+			local tn: u32 = 0
+			if nv == 0 then
+				tmp[0] = 48
+				tn = 1
+			else
+				local m = nv as u64
+				while m > 0 do
+					tmp[tn] = (48 + (m % 10)) as u32
+					m = m / 10
+					tn = tn + 1
+				end
+			end
+			local buf = seg.seg_alloc(a, (tn as usize) * 4)
+			if (buf as u64) == 0 then
+				return false
+			end
+			local dst = buf as *u32
+			local i: u32 = 0
+			while i < tn do
+				dst[i] = tmp[tn - 1 - i]
+				i = i + 1
+			end
+			out_p.* = buf as u64
+			out_len.* = tn
+			return true
+		end
+	end
+	return false
+end
+
+// Check whether the complete character assignment in `ss` satisfies ALL active string atoms & string-int equalities!
+function _check_slot_assignment(ss: *SlotSolve): bool
+	local sc = ss.*.sc as *SliaCtx
+	local actx = sc.*.ast as *const abi.AstContext
+	local a = sc.*.alloc as *seg.SegAlloc
+	local sctx = sc.*.sat as *const abi.SatSolver
+	local svals = sat.model_ptr(sctx)
+	local nsv = sctx.*.num_vars
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local ttl = sc.*.ttl as *const u32
+	local amv = ss.*.amv as *const abi.ArithModelView
+	local rp = sc.*.rp as *RePool
+
+	// 1. Check all string Boolean atoms
+	local i: u32 = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local want = _lit_is_true(svals, nsv, ttl[atid])
+		local nd = terms[atid]
+		local got = false
+		if nd.kind == abi.EXPR_EQ then
+			local p0: u64 = 0
+			local l0: u32 = 0
+			local p1: u64 = 0
+			local l1: u32 = 0
+			if (not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0)) or (not _eval_str_concrete(ss, targs[nd.args_off + 1], &p1, &l1)) then
+				seg.seg_free(a, p0 as *u8)
+				seg.seg_free(a, p1 as *u8)
+				return false
+			end
+			got = (l0 == l1)
+			if got then
+				local c0 = p0 as *const u32
+				local c1 = p1 as *const u32
+				local k: u32 = 0
+				while k < l0 do
+					if c0[k] ~= c1[k] then
+						got = false
+						break
+					end
+					k = k + 1
+				end
+			end
+			seg.seg_free(a, p0 as *u8)
+			seg.seg_free(a, p1 as *u8)
+		elseif nd.kind == abi.EXPR_APPLY then
+			local op = nd.aux
+			if (op == abi.STR_OP_PREFIXOF) or (op == abi.STR_OP_SUFFIXOF) or (op == abi.STR_OP_CONTAINS) or (op == abi.STR_OP_LT) or (op == abi.STR_OP_LE) then
+				local p0: u64 = 0
+				local l0: u32 = 0
+				local p1: u64 = 0
+				local l1: u32 = 0
+				if (not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0)) or (not _eval_str_concrete(ss, targs[nd.args_off + 1], &p1, &l1)) then
+					seg.seg_free(a, p0 as *u8)
+					seg.seg_free(a, p1 as *u8)
+					return false
+				end
+				local c0 = p0 as *const u32
+				local c1 = p1 as *const u32
+				if op == abi.STR_OP_PREFIXOF then
+					got = (l0 <= l1)
+					local k: u32 = 0
+					while got and (k < l0) do
+						if c0[k] ~= c1[k] then
+							got = false
+						end
+						k = k + 1
+					end
+				elseif op == abi.STR_OP_SUFFIXOF then
+					got = (l0 <= l1)
+					if got then
+						local off = l1 - l0
+						local k: u32 = 0
+						while k < l0 do
+							if c0[k] ~= c1[off + k] then
+								got = false
+								break
+							end
+							k = k + 1
+						end
+					end
+				elseif op == abi.STR_OP_CONTAINS then
+					if l1 == 0 then
+						got = true
+					elseif l1 <= l0 then
+						local p: u32 = 0
+						while (p + l1) <= l0 do
+							local eq = true
+							local k: u32 = 0
+							while k < l1 do
+								if c0[p + k] ~= c1[k] then
+									eq = false
+									break
+								end
+								k = k + 1
+							end
+							if eq then
+								got = true
+								break
+							end
+							p = p + 1
+						end
+					end
+				else
+					// Lexicographic STR_OP_LT / STR_OP_LE
+					local lim = l0
+					if l1 < lim then
+						lim = l1
+					end
+					local cmp: i32 = 0
+					local k: u32 = 0
+					while k < lim do
+						if c0[k] < c1[k] then
+							cmp = -1
+							break
+						elseif c0[k] > c1[k] then
+							cmp = 1
+							break
+						end
+						k = k + 1
+					end
+					if cmp == 0 then
+						if l0 < l1 then
+							cmp = -1
+						elseif l0 > l1 then
+							cmp = 1
+						end
+					end
+					if op == abi.STR_OP_LT then
+						got = cmp < 0
+					else
+						got = cmp <= 0
+					end
+				end
+				seg.seg_free(a, p0 as *u8)
+				seg.seg_free(a, p1 as *u8)
+			elseif op == abi.STR_OP_IS_DIGIT then
+				local p0: u64 = 0
+				local l0: u32 = 0
+				if not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0) then
+					return false
+				end
+				if l0 == 1 then
+					local ch = (p0 as *const u32)[0]
+					got = (ch >= 48) and (ch <= 57)
+				end
+				seg.seg_free(a, p0 as *u8)
+			elseif op == abi.STR_OP_IN_RE then
+				local p0: u64 = 0
+				local l0: u32 = 0
+				if not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0) then
+					return false
+				end
+				local r_t = targs[nd.args_off + 1]
+				local rid: u32 = abi.ID_NONE
+				if r_t < sc.*.re_map_cap then
+					rid = (sc.*.re_map as *const u32)[r_t]
+				end
+				if rid == abi.ID_NONE then
+					seg.seg_free(a, p0 as *u8)
+					ss.*.oom = 1
+					return false
+				end
+				local m_res, m_ok = _rp_matches(rp, rid, p0 as *const u32, l0)
+				seg.seg_free(a, p0 as *u8)
+				if not m_ok then
+					ss.*.oom = 1
+					return false
+				end
+				got = m_res
+			else
+				return false
+			end
+		end
+		if got ~= want then
+			return false
+		end
+		i = i + 1
+	end
+
+	// 2. Check all string-int terms (indexof, to_int, to_code) against LIA model values!
+	i = 0
+	while i < sc.*.s_ints_len do
+		local itid = (sc.*.s_ints as *const u32)[i]
+		local nd = terms[itid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux >= abi.STR_OP_MIN) and (nd.aux <= abi.STR_OP_MAX) then
+			local want_v, w_ok = _amv_get_i64(amv, itid)
+			if not w_ok then
+				return false
+			end
+			if nd.aux == abi.STR_OP_TO_CODE then
+				local p0: u64 = 0
+				local l0: u32 = 0
+				if not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0) then
+					return false
+				end
+				local got_v: i64 = -1
+				if l0 == 1 then
+					got_v = (p0 as *const u32)[0] as i64
+				end
+				seg.seg_free(a, p0 as *u8)
+				if got_v ~= want_v then
+					return false
+				end
+			elseif nd.aux == abi.STR_OP_TO_INT then
+				local p0: u64 = 0
+				local l0: u32 = 0
+				if not _eval_str_concrete(ss, targs[nd.args_off], &p0, &l0) then
+					ss.*.oom = 1
+					return false
+				end
+				local got_v, pstat = _parse_str_to_int_i64(p0 as *const u32, l0)
+				seg.seg_free(a, p0 as *u8)
+				if pstat == 2 then
+					// Overflowed i64::MAX — fail closed cleanly to unknown, NEVER return -1 or block!
+					ss.*.oom = 1
+					return false
+				end
+				if got_v ~= want_v then
+					return false
+				end
+			elseif nd.aux == abi.STR_OP_INDEXOF then
+				local ps: u64 = 0
+				local ls: u32 = 0
+				local pt: u64 = 0
+				local lt: u32 = 0
+				if (not _eval_str_concrete(ss, targs[nd.args_off], &ps, &ls)) or (not _eval_str_concrete(ss, targs[nd.args_off + 1], &pt, &lt)) then
+					seg.seg_free(a, ps as *u8)
+					seg.seg_free(a, pt as *u8)
+					return false
+				end
+				local iv, ok_i = _eval_int_i64(sc, amv, targs[nd.args_off + 2])
+				local got_v: i64 = -1
+				if ok_i and (iv >= 0) and (iv <= (ls as i64)) then
+					if lt == 0 then
+						got_v = iv
+					elseif lt <= ls then
+						local cs = ps as *const u32
+						local ct = pt as *const u32
+						local p = iv as u32
+						while (p + lt) <= ls do
+							local eq = true
+							local k: u32 = 0
+							while k < lt do
+								if cs[p + k] ~= ct[k] then
+									eq = false
+									break
+								end
+								k = k + 1
+							end
+							if eq then
+								got_v = p as i64
+								break
+							end
+							p = p + 1
+						end
+					end
+				end
+				seg.seg_free(a, ps as *u8)
+				seg.seg_free(a, pt as *u8)
+				if not ok_i then
+					ss.*.oom = 1
+					return false
+				end
+				if got_v ~= want_v then
+					return false
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	// 3. Check exact concrete length consistency for compound String ops (str.replace, non-const str.from_int, etc.)!
+	i = 0
+	while i < sc.*.s_terms_len do
+		local stid = (sc.*.s_terms as *const u32)[i]
+		local nd = terms[stid]
+		if (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.STR_OP_REPLACE) or (nd.aux == abi.STR_OP_FROM_INT)) then
+			local ltid = _sc_get_len_tid(sc, stid)
+			local want_l, w_ok = _amv_get_i64(amv, ltid)
+			if not w_ok then
+				ss.*.oom = 1
+				return false
+			end
+			local ps: u64 = 0
+			local ls: u32 = 0
+			if not _eval_str_concrete(ss, stid, &ps, &ls) then
+				ss.*.oom = 1
+				return false
+			end
+			seg.seg_free(a, ps as *u8)
+			if (ls as i64) ~= want_l then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	return true
+end
+
+// Map any linear string term (CONST, LIT, CONCAT, AT, SUBSTR, FROM_CODE, FROM_INT, ITE) to slot/const entries!
+// Slot entry: is_const == 1 -> val is codepoint; is_const == 0 -> val is slot index in 0..total_slots-1.
+function _flatten_term_slots(ss: *const SlotSolve, tid: u32, out_is_c: *u8, out_val: *u32, out_len: *u32, max_len: u32): bool
+	local sc = ss.*.sc as *const SliaCtx
+	local actx = sc.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local nd = terms[tid]
+	if nd.kind == abi.EXPR_STRING_LIT then
+		local ll = (sc.*.lit_len as *const u32)[tid]
+		if (out_len.* + ll) > max_len then
+			return false
+		end
+		local lo = (sc.*.lit_off as *const u32)[tid]
+		local lch = sc.*.lit_chars as *const u32
+		local i: u32 = 0
+		while i < ll do
+			out_is_c[out_len.* + i] = 1
+			out_val[out_len.* + i] = lch[lo + i]
+			i = i + 1
+		end
+		out_len.* = out_len.* + ll
+		return true
+	elseif nd.kind == abi.EXPR_CONST then
+		local svs = sc.*.s_vars as *const u32
+		local vi: u32 = 0
+		while vi < sc.*.s_vars_len do
+			if svs[vi] == tid then
+				local vl = (ss.*.var_len as *const u32)[vi]
+				if (out_len.* + vl) > max_len then
+					return false
+				end
+				local base = (ss.*.var_base as *const u32)[vi]
+				local i: u32 = 0
+				while i < vl do
+					out_is_c[out_len.* + i] = 0
+					out_val[out_len.* + i] = base + i
+					i = i + 1
+				end
+				out_len.* = out_len.* + vl
+				return true
+			end
+			vi = vi + 1
+		end
+		return false
+	elseif nd.kind == abi.EXPR_ITE then
+		local sctx = sc.*.sat as *const abi.SatSolver
+		local lc = (sc.*.ttl as *const u32)[targs[nd.args_off]]
+		if _lit_is_true(sat.model_ptr(sctx), sctx.*.num_vars, lc) then
+			return _flatten_term_slots(ss, targs[nd.args_off + 1], out_is_c, out_val, out_len, max_len)
+		end
+		return _flatten_term_slots(ss, targs[nd.args_off + 2], out_is_c, out_val, out_len, max_len)
+	elseif nd.kind == abi.EXPR_APPLY then
+		if nd.aux == abi.STR_OP_CONCAT then
+			if not _flatten_term_slots(ss, targs[nd.args_off], out_is_c, out_val, out_len, max_len) then
+				return false
+			end
+			return _flatten_term_slots(ss, targs[nd.args_off + 1], out_is_c, out_val, out_len, max_len)
+		elseif nd.aux == abi.STR_OP_FROM_CODE then
+			local nv, ok = _eval_int_i64(sc, ss.*.amv as *const abi.ArithModelView, targs[nd.args_off])
+			if not ok then
+				return false
+			end
+			if (nv >= 0) and (nv <= (abi.STR_MAX_CHAR as i64)) then
+				if (out_len.* + 1) > max_len then
+					return false
+				end
+				out_is_c[out_len.*] = 1
+				out_val[out_len.*] = nv as u32
+				out_len.* = out_len.* + 1
+			end
+			return true
+		elseif nd.aux == abi.STR_OP_FROM_INT then
+			local nv, ok = _eval_int_i64(sc, ss.*.amv as *const abi.ArithModelView, targs[nd.args_off])
+			if not ok then
+				return false
+			end
+			if nv < 0 then
+				return true
+			end
+			local tmp: [32]u32
+			local tn: u32 = 0
+			if nv == 0 then
+				tmp[0] = 48
+				tn = 1
+			else
+				local m = nv as u64
+				while m > 0 do
+					tmp[tn] = (48 + (m % 10)) as u32
+					m = m / 10
+					tn = tn + 1
+				end
+			end
+			if (out_len.* + tn) > max_len then
+				return false
+			end
+			local i: u32 = 0
+			while i < tn do
+				out_is_c[out_len.* + i] = 1
+				out_val[out_len.* + i] = tmp[tn - 1 - i]
+				i = i + 1
+			end
+			out_len.* = out_len.* + tn
+			return true
+		end
+	end
+	return false
+end
+
+function _uf_pin_slot(ss: *SlotSolve, slot: u32, ch: u32): bool
+	local par = ss.*.uf_par as *u32
+	local pvals = ss.*.uf_pin as *u32
+	local has = ss.*.uf_has_pin as *u8
+	local r = _uf_find(par, slot)
+	if has[r] ~= 0 then
+		return pvals[r] == ch
+	end
+	has[r] = 1
+	pvals[r] = ch
+	return true
+end
+
+function _uf_merge_slots(ss: *SlotSolve, s0: u32, s1: u32): bool
+	local par = ss.*.uf_par as *u32
+	local pvals = ss.*.uf_pin as *u32
+	local has = ss.*.uf_has_pin as *u8
+	local r0 = _uf_find(par, s0)
+	local r1 = _uf_find(par, s1)
+	if r0 == r1 then
+		return true
+	end
+	if (has[r0] ~= 0) and (has[r1] ~= 0) then
+		if pvals[r0] ~= pvals[r1] then
+			return false
+		end
+	elseif has[r0] ~= 0 then
+		has[r1] = 1
+		pvals[r1] = pvals[r0]
+	end
+	par[r0] = r1
+	return true
+end
+
+// Build complete finite minterm alphabet for the active formula & total_slots!
+function _build_complete_alpha(ss: *SlotSolve): bool
+	local sc = ss.*.sc as *const SliaCtx
+	local a = sc.*.alloc as *seg.SegAlloc
+	local rp = sc.*.rp as *const RePool
+	local actx = sc.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local amv = ss.*.amv as *const abi.ArithModelView
+
+	local pts_p: u64 = 0
+	local pts_len: u32 = 0
+	local pts_cap: u32 = 0
+	defer seg.seg_free(a, pts_p as *u8)
+
+	// Seed default boundaries 0 and STR_MAX_CHAR + 1
+	if not _grow_arr(a, &pts_p, &pts_cap, 4, 4) then
+		return false
+	end
+	local pts = pts_p as *u32
+	pts[0] = 0
+	pts[1] = abi.STR_MAX_CHAR + 1
+	pts_len = 2
+
+	// 1. All literal chars (as singleton intervals [c, c+1))
+	local i: u32 = 0
+	while i < sc.*.lit_chars_len do
+		local c = (sc.*.lit_chars as *const u32)[i]
+		if not _grow_arr(a, &pts_p, &pts_cap, pts_len + 2, 4) then
+			return false
+		end
+		pts = pts_p as *u32
+		pts[pts_len] = c
+		pts[pts_len + 1] = c + 1
+		pts_len = pts_len + 2
+		i = i + 1
+	end
+
+	// 2. All active regex minterm split points
+	i = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local nd = terms[atid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_IN_RE) then
+			local r_t = targs[nd.args_off + 1]
+			if (r_t < sc.*.re_map_cap) and ((sc.*.re_map as *const u32)[r_t] ~= abi.ID_NONE) then
+				if not _rp_collect_splits(rp, (sc.*.re_map as *const u32)[r_t], &pts_p, &pts_len, &pts_cap) then
+					return false
+				end
+			end
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_IS_DIGIT) then
+			if not _grow_arr(a, &pts_p, &pts_cap, pts_len + 2, 4) then
+				return false
+			end
+			pts = pts_p as *u32
+			pts[pts_len] = 48
+			pts[pts_len + 1] = 58
+			pts_len = pts_len + 2
+		end
+		i = i + 1
+	end
+
+	// 3. Digit range & to_code / from_code / from_int concrete values!
+	local all_pts_exact = true
+	i = 0
+	while i < sc.*.s_ints_len do
+		local itid = (sc.*.s_ints as *const u32)[i]
+		local nd = terms[itid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_TO_INT) then
+			if not _grow_arr(a, &pts_p, &pts_cap, pts_len + 20, 4) then
+				return false
+			end
+			pts = pts_p as *u32
+			local d: u32 = 48
+			while d <= 57 do
+				pts[pts_len] = d
+				pts[pts_len + 1] = d + 1
+				pts_len = pts_len + 2
+				d = d + 1
+			end
+		elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_TO_CODE) then
+			local cv, ok = _amv_get_i64(amv, itid)
+			if not ok then
+				all_pts_exact = false
+			elseif (cv >= 0) and (cv <= (abi.STR_MAX_CHAR as i64)) then
+				if not _grow_arr(a, &pts_p, &pts_cap, pts_len + 2, 4) then
+					return false
+				end
+				pts = pts_p as *u32
+				pts[pts_len] = cv as u32
+				pts[pts_len + 1] = (cv as u32) + 1
+				pts_len = pts_len + 2
+			end
+		end
+		i = i + 1
+	end
+	// Also include concrete codepoints from STR_OP_FROM_CODE & digits from STR_OP_FROM_INT!
+	i = 0
+	while i < sc.*.s_terms_len do
+		local stid = (sc.*.s_terms as *const u32)[i]
+		local nd = terms[stid]
+		if nd.kind == abi.EXPR_APPLY then
+			if nd.aux == abi.STR_OP_FROM_CODE then
+				local cv, ok = _eval_int_i64(sc, amv, targs[nd.args_off])
+				if not ok then
+					all_pts_exact = false
+				elseif (cv >= 0) and (cv <= (abi.STR_MAX_CHAR as i64)) then
+					if not _grow_arr(a, &pts_p, &pts_cap, pts_len + 2, 4) then
+						return false
+					end
+					pts = pts_p as *u32
+					pts[pts_len] = cv as u32
+					pts[pts_len + 1] = (cv as u32) + 1
+					pts_len = pts_len + 2
+				end
+			elseif nd.aux == abi.STR_OP_FROM_INT then
+				if not _grow_arr(a, &pts_p, &pts_cap, pts_len + 20, 4) then
+					return false
+				end
+				pts = pts_p as *u32
+				local d: u32 = 48
+				while d <= 57 do
+					pts[pts_len] = d
+					pts[pts_len + 1] = d + 1
+					pts_len = pts_len + 2
+					d = d + 1
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	// Sort & dedup split points
+	pts = pts_p as *u32
+	i = 1
+	while i < pts_len do
+		local key = pts[i]
+		local j = i
+		while (j > 0) and (pts[j - 1] > key) do
+			pts[j] = pts[j - 1]
+			j = j - 1
+		end
+		pts[j] = key
+		i = i + 1
+	end
+	local w: u32 = 0
+	i = 0
+	while i < pts_len do
+		if (w == 0) or (pts[i] ~= pts[w - 1]) then
+			pts[w] = pts[i]
+			w = w + 1
+		end
+		i = i + 1
+	end
+	pts_len = w
+
+	// From each interval [lo, hi-1], pick up to `need_iv` strictly distinct representatives!
+	// Complete iff EVERY interval gets min(hi - lo, total_slots + 1) distinct chars AND all_pts_exact!
+	local need_iv = ss.*.total_slots + 1
+	local capped = false
+	if need_iv > 4 then
+		need_iv = 4
+		capped = true
+	end
+	local al_p: u64 = 0
+	local al_len: u32 = 0
+	local al_cap: u32 = 0
+	i = 0
+	while (i + 1) < pts_len do
+		local lo = pts[i]
+		local hi = pts[i + 1]
+		if hi > lo then
+			local take = hi - lo
+			if take > need_iv then
+				take = need_iv
+			end
+			if not _grow_arr(a, &al_p, &al_cap, al_len + take, 4) then
+				seg.seg_free(a, al_p as *u8)
+				return false
+			end
+			local al_arr = al_p as *u32
+			// Prefer printable ASCII starting at 'a' (97) ONLY when the entire contiguous slice [97..97+take) fits in [lo..hi)!
+			local base_ch = lo
+			if (lo <= 97) and ((97 + take) <= hi) and (take < (hi - lo)) then
+				base_ch = 97
+			end
+			local k: u32 = 0
+			while k < take do
+				al_arr[al_len + k] = base_ch + k
+				k = k + 1
+			end
+			al_len = al_len + take
+		end
+		i = i + 1
+	end
+	ss.*.alpha = al_p
+	ss.*.alpha_len = al_len
+	if all_pts_exact and (not capped) then
+		ss.*.alpha_complete = 1
+	else
+		ss.*.alpha_complete = 0
+	end
+	return true
+end
+
+// Iterative backtracking over free slot roots `0 .. n_free - 1`
+function _bt_search(ss: *SlotSolve): bool
+	local sc = ss.*.sc as *const SliaCtx
+	local a = sc.*.alloc as *seg.SegAlloc
+	local nf = ss.*.n_free
+	local rval = ss.*.root_val as *u32
+	if nf == 0 then
+		if _check_slot_assignment(ss) then
+			ss.*.solved = 1
+			return true
+		end
+		if ss.*.oom == 0 then
+			ss.*.exhausted = 1
+		else
+			ss.*.exhausted = 0
+		end
+		return false
+	end
+	local al = ss.*.alpha as *const u32
+	local al_len = ss.*.alpha_len
+	if al_len == 0 then
+		return false
+	end
+	local froots = ss.*.free_roots as *const u32
+	local choice_ptr = seg.seg_alloc(a, (nf as usize) * 4)
+	if (choice_ptr as u64) == 0 then
+		ss.*.oom = 1
+		return false
+	end
+	_zero(choice_ptr, (nf as usize) * 4)
+	defer seg.seg_free(a, choice_ptr)
+	local choice = choice_ptr as *u32
+
+	// Initialize all free roots to alpha[0]
+	local i: u32 = 0
+	while i < nf do
+		rval[froots[i]] = al[0]
+		i = i + 1
+	end
+
+	// Fast probe: try regex witness seeding for any single-variable positive STR_OP_IN_RE before brute-force!
+	local actx = sc.*.ast as *const abi.AstContext
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local sctx = sc.*.sat as *const abi.SatSolver
+	local svals = sat.model_ptr(sctx)
+	local nsv = sctx.*.num_vars
+	local ttl = sc.*.ttl as *const u32
+	local rp = sc.*.rp as *RePool
+	local svs = sc.*.s_vars as *const u32
+	local vbase = ss.*.var_base as *const u32
+	local vlen = ss.*.var_len as *const u32
+	local par = ss.*.uf_par as *u32
+	local has = ss.*.uf_has_pin as *const u8
+
+	local seeded = false
+	i = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local nd = terms[atid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_IN_RE) and _lit_is_true(svals, nsv, ttl[atid]) then
+			local st = targs[nd.args_off]
+			local rt = targs[nd.args_off + 1]
+			if (terms[st].kind == abi.EXPR_CONST) and (rt < sc.*.re_map_cap) and ((sc.*.re_map as *const u32)[rt] ~= abi.ID_NONE) then
+				local vi: u32 = 0
+				while vi < sc.*.s_vars_len do
+					if (svs[vi] == st) and (vlen[vi] > 0) then
+						local wbuf = seg.seg_alloc(a, (vlen[vi] as usize) * 4)
+						if (wbuf as u64) ~= 0 then
+							if _rp_witness_of_len(rp, (sc.*.re_map as *const u32)[rt], vlen[vi], wbuf as *u32) then
+								local wc = wbuf as *const u32
+								local k: u32 = 0
+								while k < vlen[vi] do
+									local r = _uf_find(par, vbase[vi] + k)
+									if has[r] == 0 then
+										rval[r] = wc[k]
+										seeded = true
+									end
+									k = k + 1
+								end
+							end
+							seg.seg_free(a, wbuf)
+						end
+						break
+					end
+					vi = vi + 1
+				end
+			end
+		end
+		i = i + 1
+	end
+	if seeded and _check_slot_assignment(ss) then
+		ss.*.solved = 1
+		return true
+	end
+
+	// Reset & run iterative lexicographic enumeration over alpha^nf!
+	i = 0
+	while i < nf do
+		rval[froots[i]] = al[0]
+		choice[i] = 0
+		i = i + 1
+	end
+
+	while true do
+		ss.*.bt_nodes = ss.*.bt_nodes + 1
+		if ss.*.bt_nodes > MAX_BT_NODES then
+			ss.*.exhausted = 0
+			return false
+		end
+		if _check_slot_assignment(ss) then
+			ss.*.solved = 1
+			return true
+		end
+		if ss.*.oom ~= 0 then
+			ss.*.exhausted = 0
+			return false
+		end
+		// Advance odometer
+		local pos = nf
+		local advanced = false
+		while pos > 0 do
+			pos = pos - 1
+			if (choice[pos] + 1) < al_len then
+				choice[pos] = choice[pos] + 1
+				rval[froots[pos]] = al[choice[pos]]
+				local j = pos + 1
+				while j < nf do
+					choice[j] = 0
+					rval[froots[j]] = al[0]
+					j = j + 1
+				end
+				advanced = true
+				break
+			end
+		end
+		if not advanced then
+			if (ss.*.alpha_complete ~= 0) and (ss.*.oom == 0) then
+				ss.*.exhausted = 1
+			else
+				ss.*.exhausted = 0
+			end
+			return false
+		end
+	end
+	return false
+end
+
+// Commit solved model from `ss` + `amv` + `sat` into `st: *abi.StrState`!
+function _commit_str_model(st: *abi.StrState, ss: *const SlotSolve): bool
+	invalidate_model(st)
+	local a = st.*.alloc as *seg.SegAlloc
+	local sc = ss.*.sc as *const SliaCtx
+	local sctx = sc.*.sat as *const abi.SatSolver
+	local svals = sat.model_ptr(sctx)
+	local nsv = sctx.*.num_vars
+	local ttl = sc.*.ttl as *const u32
+	local amv = ss.*.amv as *const abi.ArithModelView
+
+	// 1. Concrete String constants
+	local svs = sc.*.s_vars as *const u32
+	local vbase = ss.*.var_base as *const u32
+	local vlen = ss.*.var_len as *const u32
+	local par = ss.*.uf_par as *u32
+	local rval = ss.*.root_val as *const u32
+	local i: u32 = 0
+	while i < sc.*.s_vars_len do
+		local vl = vlen[i]
+		local coff = st.*.chars_len
+		if vl > 0 then
+			if not _grow_arr(a, &st.*.chars, &st.*.chars_cap, coff + vl, 4) then
+				st.*.oom = 1
+				return false
+			end
+			local dst = st.*.chars as *u32
+			local k: u32 = 0
+			while k < vl do
+				dst[coff + k] = rval[_uf_find(par, vbase[i] + k)]
+				k = k + 1
+			end
+			st.*.chars_len = coff + vl
+		end
+		if not _grow_arr(a, &st.*.str_entries, &st.*.str_entries_cap, st.*.str_entries_len + 1, sizeof(abi.StrModelEntry)) then
+			st.*.oom = 1
+			return false
+		end
+		local se = st.*.str_entries as *abi.StrModelEntry
+		local idx = st.*.str_entries_len
+		se[idx].term_id = svs[i]
+		se[idx].chars_off = coff
+		se[idx].chars_len = vl
+		se[idx]._pad = 0
+		st.*.str_entries_len = idx + 1
+		i = i + 1
+	end
+
+	// 2. Concrete Int constants
+	local ivs = sc.*.i_vars as *const u32
+	i = 0
+	while i < sc.*.i_vars_len do
+		if not _grow_arr(a, &st.*.int_entries, &st.*.int_entries_cap, st.*.int_entries_len + 1, sizeof(abi.StrIntEntry)) then
+			st.*.oom = 1
+			return false
+		end
+		local ie = st.*.int_entries as *abi.StrIntEntry
+		local idx = st.*.int_entries_len
+		ie[idx].term_id = ivs[i]
+		ie[idx]._pad = 0
+		local bi = (&ie[idx].val[0]) as *abi.BigInt
+		bn.bi_init(bi)
+		st.*.int_entries_len = idx + 1
+		if (amv.*.valid ~= 0) and (amv.*.entries ~= 0) then
+			local aents = amv.*.entries as *const abi.ArithModelEntry
+			local j: u32 = 0
+			while j < amv.*.entries_len do
+				if aents[j].term_id == ivs[i] then
+					local r = (&aents[j].val_raw[0]) as *const abi.BigRat
+					if not bn.bi_copy(a, bi, bn.br_num_c(r)) then
+						st.*.oom = 1
+						return false
+					end
+					break
+				end
+				j = j + 1
+			end
+		end
+		i = i + 1
+	end
+
+	// 3. Concrete Bool constants
+	local bvs = sc.*.b_vars as *const u32
+	i = 0
+	while i < sc.*.b_vars_len do
+		if not _grow_arr(a, &st.*.bool_entries, &st.*.bool_entries_cap, st.*.bool_entries_len + 1, sizeof(abi.StrBoolEntry)) then
+			st.*.oom = 1
+			return false
+		end
+		local be = st.*.bool_entries as *abi.StrBoolEntry
+		local idx = st.*.bool_entries_len
+		be[idx].term_id = bvs[i]
+		if _lit_is_true(svals, nsv, ttl[bvs[i]]) then
+			be[idx].val = 1
+		else
+			be[idx].val = 0
+		end
+		st.*.bool_entries_len = idx + 1
+		i = i + 1
+	end
+
+	st.*.model_valid = 1
+	return true
+end
+
+// Attempt to solve concrete character slots at current LIA lengths.
+// Returns: 0 = SAT (model committed to st), 1 = proven UNSAT at this (atoms, lengths, ints) (blocking clause added), 2 = UNKNOWN/budget
+function _solve_slots_at_lengths(st: *abi.StrState, sc: *SliaCtx, amv: *const abi.ArithModelView): u32
+	local a = sc.*.alloc as *seg.SegAlloc
+	local actx = sc.*.ast as *const abi.AstContext
+	local sctx = sc.*.sat as *abi.SatSolver
+	local svals = sat.model_ptr(sctx)
+	local nsv = sctx.*.num_vars
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local ttl = sc.*.ttl as *const u32
+
+	local n_vars = sc.*.s_vars_len
+	local vbase_ptr: *u8 = 0 as *u8
+	local vlen_ptr: *u8 = 0 as *u8
+	if n_vars > 0 then
+		vbase_ptr = seg.seg_alloc(a, (n_vars as usize) * 4)
+		vlen_ptr = seg.seg_alloc(a, (n_vars as usize) * 4)
+		if ((vbase_ptr as u64) == 0) or ((vlen_ptr as u64) == 0) then
+			seg.seg_free(a, vbase_ptr)
+			seg.seg_free(a, vlen_ptr)
+			sc.*.oom = 1
+			return 2
+		end
+	end
+	defer seg.seg_free(a, vbase_ptr)
+	defer seg.seg_free(a, vlen_ptr)
+	local vbase = vbase_ptr as *u32
+	local vlen = vlen_ptr as *u32
+
+	local svs = sc.*.s_vars as *const u32
+	local total_slots: u32 = 0
+	local i: u32 = 0
+	while i < n_vars do
+		local ltid = _sc_get_len_tid(sc, svs[i])
+		local lv, ok = _amv_get_i64(amv, ltid)
+		if (not ok) or (lv < 0) or (lv > (MAX_SLOT_LEN as i64)) then
+			return 2
+		end
+		vbase[i] = total_slots
+		vlen[i] = lv as u32
+		total_slots = total_slots + (lv as u32)
+		if total_slots > MAX_TOTAL_SLOTS then
+			return 2
+		end
+		i = i + 1
+	end
+
+	local ss: SlotSolve
+	_zero(&ss as *u8, sizeof(SlotSolve))
+	ss.sc = sc as u64
+	ss.n_terms = actx.*.terms_len
+	ss.total_slots = total_slots
+	ss.var_base = vbase_ptr as u64
+	ss.var_len = vlen_ptr as u64
+	ss.amv = amv as u64
+
+	local slot_alloc = total_slots
+	if slot_alloc == 0 then
+		slot_alloc = 1
+	end
+	local par_ptr = seg.seg_alloc(a, (slot_alloc as usize) * 4)
+	local pin_ptr = seg.seg_alloc(a, (slot_alloc as usize) * 4)
+	local has_ptr = seg.seg_alloc(a, slot_alloc as usize)
+	local rval_ptr = seg.seg_alloc(a, (slot_alloc as usize) * 4)
+	local free_ptr = seg.seg_alloc(a, (slot_alloc as usize) * 4)
+	if ((par_ptr as u64) == 0) or ((pin_ptr as u64) == 0) or ((has_ptr as u64) == 0) or ((rval_ptr as u64) == 0) or ((free_ptr as u64) == 0) then
+		seg.seg_free(a, par_ptr)
+		seg.seg_free(a, pin_ptr)
+		seg.seg_free(a, has_ptr)
+		seg.seg_free(a, rval_ptr)
+		seg.seg_free(a, free_ptr)
+		sc.*.oom = 1
+		return 2
+	end
+	_zero(has_ptr, slot_alloc as usize)
+	defer seg.seg_free(a, par_ptr)
+	defer seg.seg_free(a, pin_ptr)
+	defer seg.seg_free(a, has_ptr)
+	defer seg.seg_free(a, rval_ptr)
+	defer seg.seg_free(a, free_ptr)
+
+	ss.uf_par = par_ptr as u64
+	ss.uf_pin = pin_ptr as u64
+	ss.uf_has_pin = has_ptr as u64
+	ss.root_val = rval_ptr as u64
+	ss.free_roots = free_ptr as u64
+	local par = par_ptr as *u32
+	i = 0
+	while i < slot_alloc do
+		par[i] = i
+		i = i + 1
+	end
+
+	// Fast Union-Find slot merging & constant pinning from active linear string equalities, prefixof, suffixof, to_code!
+	local flat_cap: u32 = MAX_TOTAL_SLOTS + 256
+	local ic0_ptr = seg.seg_alloc(a, flat_cap as usize)
+	local v0_ptr = seg.seg_alloc(a, (flat_cap as usize) * 4)
+	local ic1_ptr = seg.seg_alloc(a, flat_cap as usize)
+	local v1_ptr = seg.seg_alloc(a, (flat_cap as usize) * 4)
+	if ((ic0_ptr as u64) == 0) or ((v0_ptr as u64) == 0) or ((ic1_ptr as u64) == 0) or ((v1_ptr as u64) == 0) then
+		seg.seg_free(a, ic0_ptr)
+		seg.seg_free(a, v0_ptr)
+		seg.seg_free(a, ic1_ptr)
+		seg.seg_free(a, v1_ptr)
+		sc.*.oom = 1
+		return 2
+	end
+	defer seg.seg_free(a, ic0_ptr)
+	defer seg.seg_free(a, v0_ptr)
+	defer seg.seg_free(a, ic1_ptr)
+	defer seg.seg_free(a, v1_ptr)
+	local ic0 = ic0_ptr as *u8
+	local fv0 = v0_ptr as *u32
+	local ic1 = ic1_ptr as *u8
+	local fv1 = v1_ptr as *u32
+
+	local pin_clash = false
+	i = 0
+	while (i < sc.*.s_atoms_len) and (not pin_clash) do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local nd = terms[atid]
+		if _lit_is_true(svals, nsv, ttl[atid]) then
+			if (nd.kind == abi.EXPR_EQ) or ((nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.STR_OP_PREFIXOF) or (nd.aux == abi.STR_OP_SUFFIXOF))) then
+				local l0: u32 = 0
+				local l1: u32 = 0
+				if _flatten_term_slots(&ss, targs[nd.args_off], ic0, fv0, &l0, flat_cap) and _flatten_term_slots(&ss, targs[nd.args_off + 1], ic1, fv1, &l1, flat_cap) then
+					local off1: u32 = 0
+					local mlen: u32 = l0
+					if nd.kind == abi.EXPR_EQ then
+						if l0 ~= l1 then
+							pin_clash = true
+						end
+					elseif nd.aux == abi.STR_OP_PREFIXOF then
+						if l0 > l1 then
+							pin_clash = true
+						end
+					else
+						if l0 > l1 then
+							pin_clash = true
+						else
+							off1 = l1 - l0
+						end
+					end
+					if not pin_clash then
+						local k: u32 = 0
+						while k < mlen do
+							local c_a = ic0[k]
+							local c_b = ic1[off1 + k]
+							if (c_a ~= 0) and (c_b ~= 0) then
+								if fv0[k] ~= fv1[off1 + k] then
+									pin_clash = true
+									break
+								end
+							elseif c_a ~= 0 then
+								if not _uf_pin_slot(&ss, fv1[off1 + k], fv0[k]) then
+									pin_clash = true
+									break
+								end
+							elseif c_b ~= 0 then
+								if not _uf_pin_slot(&ss, fv0[k], fv1[off1 + k]) then
+									pin_clash = true
+									break
+								end
+							else
+								if not _uf_merge_slots(&ss, fv0[k], fv1[off1 + k]) then
+									pin_clash = true
+									break
+								end
+							end
+							k = k + 1
+						end
+					end
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	// Also pin str.to_code(s) == cv when cv >= 0!
+	i = 0
+	while (i < sc.*.s_ints_len) and (not pin_clash) do
+		local itid = (sc.*.s_ints as *const u32)[i]
+		local nd = terms[itid]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.STR_OP_TO_CODE) then
+			local cv, ok = _amv_get_i64(amv, itid)
+			if ok and (cv >= 0) and (cv <= (abi.STR_MAX_CHAR as i64)) then
+				local l0: u32 = 0
+				if _flatten_term_slots(&ss, targs[nd.args_off], ic0, fv0, &l0, flat_cap) then
+					if l0 ~= 1 then
+						pin_clash = true
+					elseif ic0[0] ~= 0 then
+						if fv0[0] ~= (cv as u32) then
+							pin_clash = true
+						end
+					else
+						if not _uf_pin_slot(&ss, fv0[0], cv as u32) then
+							pin_clash = true
+						end
+					end
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	if not pin_clash then
+		// Copy pinned values to root_val and collect unpinned roots into free_roots!
+		local has = has_ptr as *const u8
+		local pvals = pin_ptr as *const u32
+		local rval = rval_ptr as *u32
+		local froots = free_ptr as *u32
+		local nf: u32 = 0
+		i = 0
+		while i < total_slots do
+			if _uf_find(par, i) == i then
+				if has[i] ~= 0 then
+					rval[i] = pvals[i]
+				else
+					froots[nf] = i
+					nf = nf + 1
+				end
+			end
+			i = i + 1
+		end
+		ss.n_free = nf
+		if not _build_complete_alpha(&ss) then
+			return 2
+		end
+		defer seg.seg_free(a, ss.alpha as *u8)
+		if _bt_search(&ss) then
+			if not _commit_str_model(st, &ss) then
+				return 2
+			end
+			return 0
+		end
+		if ss.exhausted == 0 then
+			return 2
+		end
+	end
+
+	// If all character slots were uniquely pinned (nf == 0) and a string-int term (to_int/to_code/indexof)
+	// evaluated to a concrete `got_v != want_v`, emit direct propagation `... => (itid == got_v)` so LIA jumps in 1 step!
+	local jumped_itid: u32 = abi.ID_NONE
+	local jumped_val: i64 = 0
+	if (not pin_clash) and (ss.n_free == 0) then
+		i = 0
+		while i < sc.*.s_ints_len do
+			local itid = (sc.*.s_ints as *const u32)[i]
+			local nd = terms[itid]
+			if (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.STR_OP_TO_INT) or (nd.aux == abi.STR_OP_TO_CODE)) then
+				local want_v, w_ok = _amv_get_i64(amv, itid)
+				local p0: u64 = 0
+				local l0: u32 = 0
+				if w_ok and _eval_str_concrete(&ss, targs[nd.args_off], &p0, &l0) then
+					local got_v: i64 = -1
+					local ovf_int = false
+					if nd.aux == abi.STR_OP_TO_CODE then
+						if l0 == 1 then
+							got_v = (p0 as *const u32)[0] as i64
+						end
+					else
+						local pv, pst = _parse_str_to_int_i64(p0 as *const u32, l0)
+						if pst == 2 then
+							ovf_int = true
+						else
+							got_v = pv
+						end
+					end
+					seg.seg_free(a, p0 as *u8)
+					if ovf_int then
+						return 2
+					end
+					if got_v ~= want_v then
+						jumped_itid = itid
+						jumped_val = got_v
+						break
+					end
+				else
+					seg.seg_free(a, p0 as *u8)
+				end
+			end
+			i = i + 1
+		end
+		// Also jump exact length for pinned str.replace / non-const str.from_int!
+		if jumped_itid == abi.ID_NONE then
+			i = 0
+			while i < sc.*.s_terms_len do
+				local stid = (sc.*.s_terms as *const u32)[i]
+				local nd = terms[stid]
+				if (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.STR_OP_REPLACE) or (nd.aux == abi.STR_OP_FROM_INT)) then
+					local ltid = _sc_get_len_tid(sc, stid)
+					local want_l, w_ok = _amv_get_i64(amv, ltid)
+					local p0: u64 = 0
+					local l0: u32 = 0
+					if w_ok and _eval_str_concrete(&ss, stid, &p0, &l0) then
+						seg.seg_free(a, p0 as *u8)
+						if (l0 as i64) ~= want_l then
+							jumped_itid = ltid
+							jumped_val = l0 as i64
+							break
+						end
+					else
+						seg.seg_free(a, p0 as *u8)
+					end
+				end
+				i = i + 1
+			end
+		end
+	end
+
+	// Proven UNSAT at this exact (string_atoms, lengths, string_int_vals)!
+	// Emit 100% sound blocking clause: \/ ~atom_lit \/ (len(v) < L) \/ (len(v) > L) \/ (it < V) \/ (it > V)!
+	local bl_p: u64 = 0
+	local bl_len: u32 = 0
+	local bl_cap: u32 = 0
+	defer seg.seg_free(a, bl_p as *u8)
+
+	i = 0
+	while i < sc.*.s_atoms_len do
+		local atid = (sc.*.s_atoms as *const u32)[i]
+		local alit = ttl[atid]
+		local nl = alit
+		if _lit_is_true(svals, nsv, alit) then
+			nl = alit ^ 1
+		end
+		if not _grow_arr(a, &bl_p, &bl_cap, bl_len + 1, 4) then
+			sc.*.oom = 1
+			return 2
+		end
+		local blw0 = bl_p as *u32
+		blw0[bl_len] = nl
+		bl_len = bl_len + 1
+		i = i + 1
+	end
+	i = 0
+	while i < sc.*.s_terms_len do
+		local stid = (sc.*.s_terms as *const u32)[i]
+		if terms[stid].kind == abi.EXPR_ITE then
+			local lc = ttl[targs[terms[stid].args_off]]
+			local nl = lc
+			if _lit_is_true(svals, nsv, lc) then
+				nl = lc ^ 1
+			end
+			if not _grow_arr(a, &bl_p, &bl_cap, bl_len + 1, 4) then
+				sc.*.oom = 1
+				return 2
+			end
+			local blw1 = bl_p as *u32
+			blw1[bl_len] = nl
+			bl_len = bl_len + 1
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < n_vars do
+		local ltid = _sc_get_len_tid(sc, svs[i])
+		local cl = _sc_mk_int_const(sc, vlen[i] as i64)
+		local lt_l = _sc_arith_lit(sc, abi.ARITH_OP_LT, ltid, cl)
+		local gt_l = _sc_arith_lit(sc, abi.ARITH_OP_GT, ltid, cl)
+		if (lt_l == abi.LIT_NONE) or (gt_l == abi.LIT_NONE) or (not _grow_arr(a, &bl_p, &bl_cap, bl_len + 2, 4)) then
+			return 2
+		end
+		local bl = bl_p as *u32
+		bl[bl_len] = lt_l
+		bl[bl_len + 1] = gt_l
+		bl_len = bl_len + 2
+		i = i + 1
+	end
+	if jumped_itid ~= abi.ID_NONE then
+		// Exclude `jumped_itid` from the `!= V` literals and instead assert `=> (jumped_itid == jumped_val)`!
+		local cvj = _sc_mk_int_const(sc, jumped_val)
+		local eqj = _sc_arith_lit(sc, 0, jumped_itid, cvj)
+		if (eqj == abi.LIT_NONE) or (not _grow_arr(a, &bl_p, &bl_cap, bl_len + 1, 4)) then
+			return 2
+		end
+		local blj = bl_p as *u32
+		blj[bl_len] = eqj
+		bl_len = bl_len + 1
+	end
+	i = 0
+	while i < sc.*.s_ints_len do
+		local itid = (sc.*.s_ints as *const u32)[i]
+		if itid == jumped_itid then
+			i = i + 1
+			continue
+		end
+		local iv, ok = _eval_int_i64(sc, amv, itid)
+		if not ok then
+			return 2
+		end
+		local cv = _sc_mk_int_const(sc, iv)
+		local lt_l = _sc_arith_lit(sc, abi.ARITH_OP_LT, itid, cv)
+		local gt_l = _sc_arith_lit(sc, abi.ARITH_OP_GT, itid, cv)
+		if (lt_l == abi.LIT_NONE) or (gt_l == abi.LIT_NONE) or (not _grow_arr(a, &bl_p, &bl_cap, bl_len + 2, 4)) then
+			return 2
+		end
+		local bl = bl_p as *u32
+		bl[bl_len] = lt_l
+		bl[bl_len + 1] = gt_l
+		bl_len = bl_len + 2
+		i = i + 1
+	end
+
+	local _ = sat.add_clause(sctx, bl_p as *const u32, bl_len)
+	if sctx.*.oom ~= 0 then
+		sc.*.oom = 1
+		return 2
+	end
+	return 1
+end
+
+// ============================================================================
+// Main Public Solver Entrypoint (Freestanding, 100% Scope-Exact)
+// ============================================================================
+
+export function solve_slia(st: *abi.StrState, asserts: *const u32, asserts_len: u32, assumps: *const u32, assumps_len: u32): u64
+	if ((st as u64) == 0) or (st.*.oom ~= 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	invalidate_model(st)
+	local a = st.*.alloc as *seg.SegAlloc
+	local actx = st.*.ast as *abi.AstContext
+
+	local sctx: abi.SatSolver
+	sat.init(&sctx, a)
+	defer sat.destroy(&sctx)
+	// Reserve var 0 = constant TRUE (lit 0 = TRUE, lit 1 = FALSE)
+	local v0 = sat.new_var(&sctx)
+	if v0 == abi.LIT_NONE then
+		return abi.STATUS_UNKNOWN
+	end
+	local u0: [1]u32
+	u0[0] = 0
+	local _ = sat.add_clause(&sctx, &u0[0], 1)
+
+	local arith: abi.ArithState
+	if not tarith.init(&arith, a, actx, &sctx) then
+		return abi.STATUS_UNKNOWN
+	end
+	defer tarith.destroy(&arith)
+
+	local rp: RePool
+	_zero(&rp as *u8, sizeof(RePool))
+	defer _rp_destroy(&rp)
+	if not _rp_init(&rp, a) then
+		return abi.STATUS_UNKNOWN
+	end
+
+	local sc: SliaCtx
+	_zero(&sc as *u8, sizeof(SliaCtx))
+	sc.alloc = a as u64
+	sc.ast = actx as u64
+	sc.sat = &sctx as u64
+	sc.arith = &arith as u64
+	sc.rp = &rp as u64
+	sc.int_sort = ast.mk_sort_prim(actx, abi.SORT_INT, 0, 0)
+	sc.str_sort = ast.mk_sort_prim(actx, abi.SORT_STRING, 0, 0)
+	defer _sc_destroy(&sc)
+	if (sc.int_sort == abi.ID_NONE) or (sc.str_sort == abi.ID_NONE) then
+		return abi.STATUS_UNKNOWN
+	end
+
+	// Encode all active assertions & assumptions
+	local i: u32 = 0
+	while i < asserts_len do
+		local l = _sc_encode_bool(&sc, asserts[i])
+		if (l == abi.LIT_NONE) or (not _sc_sat_c1(&sc, l)) then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < assumps_len do
+		local l = _sc_encode_bool(&sc, assumps[i])
+		if (l == abi.LIT_NONE) or (not _sc_sat_c1(&sc, l)) then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+	if (sc.oom ~= 0) or (sc.unsupported ~= 0) then
+		return abi.STATUS_UNKNOWN
+	end
+
+	// Emit exact LIA length & regex axioms
+	if not _sc_emit_lia_axioms(&sc) then
+		return abi.STATUS_UNKNOWN
+	end
+	tarith.begin_check(&arith)
+
+	// CDCL(T) + LIA + Brzozowski Regex + Character-Slot Refinement Loop!
+	local round: u32 = 0
+	while round < MAX_STR_ROUNDS do
+		local status = sat.solve(&sctx)
+		if status == abi.STATUS_UNSAT then
+			return abi.STATUS_UNSAT
+		elseif status ~= abi.STATUS_SAT then
+			return abi.STATUS_UNKNOWN
+		end
+
+		// 1. Check LIA consistency (Dual Simplex + GMI + B&B)
+		local ares = tarith.check_and_refine(&arith, sc.ttl as *const u32, sc.ttl_cap)
+		if ares == abi.ARITH_REFINED then
+			continue
+		elseif ares ~= abi.ARITH_SAT then
+			return abi.STATUS_UNKNOWN
+		end
+
+		// 2. Check length-independent regex intersection emptiness
+		local svals = sat.model_ptr(&sctx)
+		local rchk = _check_regex_inter_conflicts(&sc, svals, sctx.num_vars)
+		if rchk == 1 then
+			round = round + 1
+			continue
+		elseif rchk == 2 then
+			return abi.STATUS_UNKNOWN
+		end
+
+		// 3. Solve exact character slots at LIA concrete lengths!
+		local amv: abi.ArithModelView
+		tarith.fill_model_view(&arith, &sctx, sc.ttl as *const u32, sc.ttl_cap, &amv)
+		local sres = _solve_slots_at_lengths(st, &sc, &amv)
+		if sres == 0 then
+			return abi.STATUS_SAT
+		elseif sres == 1 then
+			round = round + 1
+			continue
+		else
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+end

@@ -1,0 +1,3212 @@
+// unown/proof/str_eval.hydro — Layer 1: Independent Direct AST Evaluator & SMT-LIB 2.6 Formatter
+// for QF_S / QF_SLIA (Milestone M8C, Ruthless Soundness Invariant #1: ZERO unchecked sat!).
+// Evaluates Bool/Int/String/RegLan terms directly over StrModelView with exact arbitrary-precision
+// BigInt arithmetic and hash-consed Brzozowski derivative regex membership.
+// Strictly iterative (zero recursion), zero OS syscalls, zero global mutable state, 0 bytes emitted.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/bignum.asm" as bn
+
+// Regex node opcodes (hash-consed symbolic RegLan nodes)
+const RE_NONE: u32  = 0
+const RE_EPS: u32   = 2
+const RE_RANGE: u32 = 4
+const RE_CONCAT: u32 = 6
+const RE_UNION: u32 = 8
+const RE_INTER: u32 = 10
+const RE_COMP: u32  = 12
+const RE_STAR: u32  = 14
+const RE_ID_NONE: u32 = 0
+const RE_ID_EPS: u32 = 1
+
+const SE_MAX_ITEMS: u32 = 0x7fffffff
+const SE_MAX_LIMBS: u32 = 0x1fffffff
+
+// Hash-consed symbolic regex node (16 bytes)
+struct ReNode
+	op:       u32
+	a:        u32
+	b:        u32
+	nullable: u32
+end
+
+// Owned codepoint string value slot (16 bytes)
+struct StrVal
+	ptr: u64
+	len: u32
+	cap: u32
+end
+
+// Iterative AST evaluation frame (24 bytes)
+struct StrWorkFrame
+	tid:      u32
+	phase:    u32
+	next:     u32
+	args_off: u32
+	args_len: u32
+	_pad:     u32
+end
+
+// Iterative regex derivative frame (16 bytes)
+struct ReWorkFrame
+	rid:   u32
+	phase: u32
+	da:    u32
+	_pad:  u32
+end
+
+// Derivative memo table entry (16 bytes)
+struct ReMemoEntry
+	key:  u64
+	val:  u32
+	_pad: u32
+end
+
+// Independent string evaluator state (caller-owned, zero globals)
+struct StrEvalState
+	ast:          u64
+	model:        u64
+	alloc:        u64
+	terms:        u64
+	term_args:    u64
+	sorts:        u64
+	syms:         u64
+	str_bytes:    u64
+	str_len:      u64
+	memo_state:   u64
+	memo_scalar:  u64
+	memo_str:     u64
+	memo_bi:      u64
+	work:         u64
+	re_nodes:     u64
+	re_ht:        u64
+	re_memo:      u64
+	re_work:      u64
+	terms_len:    u32
+	term_args_len: u32
+	sorts_len:    u32
+	syms_len:     u32
+	bool_sort:    u32
+	memo_str_len: u32
+	work_len:     u32
+	work_cap:     u32
+	re_len:       u32
+	re_cap:       u32
+	re_ready:     u32
+	re_ht_cap:    u32
+	re_allchar:   u32
+	re_all:       u32
+	re_memo_cap:  u32
+	re_memo_len:  u32
+	re_work_len:  u32
+	re_work_cap:  u32
+	_pad:         u32
+end
+
+region text
+
+// ============================================================================
+// Small Byte / Hex Helpers
+// ============================================================================
+
+function _se_is_hex(ch: u8): bool
+	return ((ch >= 48) and (ch <= 57)) or ((ch >= 65) and (ch <= 70)) or ((ch >= 97) and (ch <= 102))
+end
+
+function _se_hex_val(ch: u8): u32
+	if (ch >= 48) and (ch <= 57) then
+		return (ch - 48) as u32
+	elseif (ch >= 65) and (ch <= 70) then
+		return ((ch - 65) + 10) as u32
+	end
+	return ((ch - 97) + 10) as u32
+end
+
+function _se_cp_push(out_ptr: *u64, out_len: *u32, out_cap: *u32, cp: u32, alloc: *seg.SegAlloc): bool
+	local len = out_len.*
+	if len == 0xffffffff then
+		return false
+	end
+	local need = len + 1
+	local ncap = out_cap.*
+	if ncap == 0 then
+		ncap = 16
+	end
+	while ncap < need do
+		if ncap > 0x3fffffff then
+			return false
+		end
+		ncap = ncap * 2
+	end
+	if need > out_cap.* then
+		local bytes = (ncap as usize) * 4
+		local np = seg.seg_realloc(alloc, (out_ptr.*) as *u8, bytes)
+		if (np as u64) == 0 then
+			return false
+		end
+		out_ptr.* = np as u64
+		out_cap.* = ncap
+	end
+	local arr = out_ptr.* as *u32
+	arr[len as usize] = cp
+	out_len.* = need
+	return true
+end
+
+// Returns next position after a valid \u{...} (1-5 hex, <= STR_MAX_CHAR) or \uHHHH escape,
+// or 0 if no valid escape starts at pos (caller emits literal backslash).
+function _se_try_u_escape(raw: *const u8, stop: usize, pos: usize, out_cp: *u32): usize
+	if (pos + 1) >= stop then
+		return 0
+	end
+	if raw[pos + 1] ~= 117 then
+		return 0
+	end
+	if ((pos + 2) < stop) and (raw[pos + 2] == 123) then
+		local j: usize = pos + 3
+		local digits: u32 = 0
+		local val: u32 = 0
+		local closed = false
+		while j < stop do
+			local hc = raw[j]
+			if hc == 125 then
+				closed = true
+				break
+			end
+			if not _se_is_hex(hc) then
+				break
+			end
+			if digits >= 5 then
+				break
+			end
+			val = (val << 4) | _se_hex_val(hc)
+			digits = digits + 1
+			j = j + 1
+		end
+		if closed and (digits >= 1) and (digits <= 5) and (val <= abi.STR_MAX_CHAR) then
+			out_cp.* = val
+			return j + 1
+		end
+		return 0
+	end
+	if (pos + 5) < stop then
+		local h2 = raw[pos + 2]
+		local h3 = raw[pos + 3]
+		local h4 = raw[pos + 4]
+		local h5 = raw[pos + 5]
+		if _se_is_hex(h2) and _se_is_hex(h3) and _se_is_hex(h4) and _se_is_hex(h5) then
+			local v: u32 = (_se_hex_val(h2) << 12) | (_se_hex_val(h3) << 8) | (_se_hex_val(h4) << 4) | _se_hex_val(h5)
+			out_cp.* = v
+			return pos + 6
+		end
+	end
+	return 0
+end
+
+// Decode one UTF-8 sequence starting at pos; returns (codepoint, advance).
+// On invalid UTF-8 returns (raw byte, 1).
+function _se_utf8_decode(raw: *const u8, stop: usize, pos: usize): (u32, u32)
+	local b0 = raw[pos]
+	if b0 < 0x80 then
+		return b0 as u32, 1
+	end
+	if (b0 >= 0xc2) and (b0 <= 0xdf) then
+		if (pos + 1) < stop then
+			local b1 = raw[pos + 1]
+			if (b1 & 0xc0) == 0x80 then
+				local cp: u32 = ((b0 & 0x1f) as u32) << 6 | ((b1 & 0x3f) as u32)
+				return cp, 2
+			end
+		end
+		return b0 as u32, 1
+	end
+	if (b0 >= 0xe0) and (b0 <= 0xef) then
+		if (pos + 2) < stop then
+			local b1 = raw[pos + 1]
+			local b2 = raw[pos + 2]
+			if ((b1 & 0xc0) == 0x80) and ((b2 & 0xc0) == 0x80) then
+				local cp: u32 = (((b0 & 0x0f) as u32) << 12) | (((b1 & 0x3f) as u32) << 6) | ((b2 & 0x3f) as u32)
+				if (cp >= 0x800) and ((cp < 0xd800) or (cp > 0xdfff)) then
+					return cp, 3
+				end
+			end
+		end
+		return b0 as u32, 1
+	end
+	if (b0 >= 0xf0) and (b0 <= 0xf4) then
+		if (pos + 3) < stop then
+			local b1 = raw[pos + 1]
+			local b2 = raw[pos + 2]
+			local b3 = raw[pos + 3]
+			if ((b1 & 0xc0) == 0x80) and ((b2 & 0xc0) == 0x80) and ((b3 & 0xc0) == 0x80) then
+				local cp: u32 = (((b0 & 0x07) as u32) << 18) | (((b1 & 0x3f) as u32) << 12) | (((b2 & 0x3f) as u32) << 6) | ((b3 & 0x3f) as u32)
+				if (cp >= 0x10000) and (cp <= 0x10ffff) then
+					return cp, 4
+				end
+			end
+		end
+		return b0 as u32, 1
+	end
+	return b0 as u32, 1
+end
+
+// ============================================================================
+// Public SMT-LIB 2.6 String Literal Decoder & Formatter
+// ============================================================================
+
+export function decode_smt_str_lit(raw: *const u8, raw_len: usize, out_ptr: *u64, out_len: *u32, alloc: *seg.SegAlloc): bool
+	if ((out_ptr as u64) == 0) or ((out_len as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	out_ptr.* = 0
+	out_len.* = 0
+	if (raw as u64) == 0 then
+		return false
+	end
+	if raw_len < 2 then
+		return false
+	end
+	if (raw[0] ~= 34) or (raw[raw_len - 1] ~= 34) then
+		return false
+	end
+	local out_cap: u32 = 0
+	local pos: usize = 1
+	local stop: usize = raw_len - 1
+	local ok = true
+	while (pos < stop) and ok do
+		local c = raw[pos]
+		if c == 34 then
+			if ((pos + 1) < stop) and (raw[pos + 1] == 34) then
+				ok = _se_cp_push(out_ptr, out_len, &out_cap, 34, alloc)
+				pos = pos + 2
+			else
+				ok = false
+			end
+		elseif c == 92 then
+			local cp: u32 = 0
+			local nxt = _se_try_u_escape(raw, stop, pos, &cp)
+			if nxt ~= 0 then
+				ok = _se_cp_push(out_ptr, out_len, &out_cap, cp, alloc)
+				pos = nxt
+			else
+				ok = _se_cp_push(out_ptr, out_len, &out_cap, 92, alloc)
+				pos = pos + 1
+			end
+		elseif c < 0x80 then
+			ok = _se_cp_push(out_ptr, out_len, &out_cap, c as u32, alloc)
+			pos = pos + 1
+		else
+			local cp, adv = _se_utf8_decode(raw, stop, pos)
+			ok = _se_cp_push(out_ptr, out_len, &out_cap, cp, alloc)
+			pos = pos + (adv as usize)
+		end
+	end
+	if (not ok) or (pos ~= stop) then
+		if out_ptr.* ~= 0 then
+			seg.seg_free(alloc, (out_ptr.*) as *u8)
+			out_ptr.* = 0
+		end
+		out_len.* = 0
+		return false
+	end
+	return true
+end
+
+function _se_fmt_hex_cp(out: *abi.OutBuf, cp: u32): bool
+	local s_pre = "\\u{"
+	if not hsh.out_cstr(out, &s_pre[0]) then
+		return false
+	end
+	local hex_tbl = "0123456789abcdef"
+	local digits: [8]u8
+	local n: u32 = 0
+	local v = cp
+	if v == 0 then
+		digits[0] = 48
+		n = 1
+	else
+		while v ~= 0 do
+			digits[n as usize] = hex_tbl[(v & 15) as usize]
+			v = v >> 4
+			n = n + 1
+		end
+	end
+	while n > 0 do
+		n = n - 1
+		if not hsh.out_byte(out, digits[n as usize]) then
+			return false
+		end
+	end
+	return hsh.out_byte(out, 125)
+end
+
+export function fmt_smt_str_chars(chars: *const u32, len: u32, out: *abi.OutBuf): bool
+	if (out as u64) == 0 then
+		return false
+	end
+	if (len > 0) and ((chars as u64) == 0) then
+		return false
+	end
+	if not hsh.out_byte(out, 34) then
+		return false
+	end
+	local i: u32 = 0
+	while i < len do
+		local cp = chars[i as usize]
+		if cp == 34 then
+			if (not hsh.out_byte(out, 34)) or (not hsh.out_byte(out, 34)) then
+				return false
+			end
+		elseif (cp == 92) or (cp < 32) or (cp > 126) then
+			if not _se_fmt_hex_cp(out, cp) then
+				return false
+			end
+		else
+			if not hsh.out_byte(out, cp as u8) then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	return hsh.out_byte(out, 34)
+end
+
+// ============================================================================
+// State Lifecycle, Model Validation & Model Lookup
+// ============================================================================
+
+function _se_state_init(st: *StrEvalState, ast: *const abi.AstContext, mv: *const abi.StrModelView, alloc: *seg.SegAlloc)
+	local _ = smem.zero(st as *u8, sizeof(StrEvalState) as usize)
+	st.*.ast = ast as u64
+	st.*.model = mv as u64
+	st.*.alloc = alloc as u64
+	st.*.terms = ast.*.terms
+	st.*.term_args = ast.*.term_args
+	st.*.sorts = ast.*.sorts
+	st.*.syms = ast.*.syms
+	st.*.str_bytes = ast.*.str_bytes
+	st.*.str_len = ast.*.str_len
+	st.*.terms_len = ast.*.terms_len
+	st.*.term_args_len = ast.*.term_args_len
+	st.*.sorts_len = ast.*.sorts_len
+	st.*.syms_len = ast.*.syms_len
+	st.*.bool_sort = ast.*.bool_sort
+end
+
+function _se_sort_kind(st: *const StrEvalState, sid: u32): u32
+	if sid >= st.*.sorts_len then
+		return abi.ID_NONE
+	end
+	if st.*.sorts == 0 then
+		return abi.ID_NONE
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	return sorts[sid as usize].kind
+end
+
+function _se_tid_sort_kind(st: *const StrEvalState, tid: u32): u32
+	if tid >= st.*.terms_len then
+		return abi.ID_NONE
+	end
+	if st.*.terms == 0 then
+		return abi.ID_NONE
+	end
+	local nodes = st.*.terms as *const abi.TermNode
+	return _se_sort_kind(st, nodes[tid as usize].sort)
+end
+
+function _se_validate_bi_src(src: *const abi.BigInt): bool
+	if (src.*.sign < -1) or (src.*.sign > 1) then
+		return false
+	end
+	if src.*.sign == 0 then
+		return src.*.len == 0
+	end
+	if src.*.len == 0 then
+		return src.*.val ~= 0
+	end
+	if src.*.limbs == 0 then
+		return false
+	end
+	if src.*.len > SE_MAX_LIMBS then
+		return false
+	end
+	return src.*.cap >= src.*.len
+end
+
+function _se_validate_inputs(st: *StrEvalState): bool
+	if st.*.sorts == 0 then
+		return false
+	end
+	if st.*.sorts_len == 0 then
+		return false
+	end
+	if (st.*.terms_len > 0) and (st.*.terms == 0) then
+		return false
+	end
+	if (st.*.term_args_len > 0) and (st.*.term_args == 0) then
+		return false
+	end
+	if st.*.bool_sort >= st.*.sorts_len then
+		return false
+	end
+	if _se_sort_kind(st, st.*.bool_sort) ~= abi.SORT_BOOL then
+		return false
+	end
+	local m = st.*.model as *const abi.StrModelView
+	if (m.*.str_entries_len > 0) and (m.*.str_entries == 0) then
+		return false
+	end
+	if (m.*.chars_len > 0) and (m.*.chars == 0) then
+		return false
+	end
+	if (m.*.int_entries_len > 0) and (m.*.int_entries == 0) then
+		return false
+	end
+	if (m.*.bool_entries_len > 0) and (m.*.bool_entries == 0) then
+		return false
+	end
+	// Validate every codepoint in mv.chars is within the SMT-LIB 2.6 range.
+	if m.*.chars_len > 0 then
+		local chars = m.*.chars as *const u32
+		local ci: u32 = 0
+		while ci < m.*.chars_len do
+			if chars[ci as usize] > abi.STR_MAX_CHAR then
+				return false
+			end
+			ci = ci + 1
+		end
+	end
+	// Validate string entry spans.
+	if m.*.str_entries_len > 0 then
+		local ents = m.*.str_entries as *const abi.StrModelEntry
+		local i: u32 = 0
+		while i < m.*.str_entries_len do
+			local ent = ents[i as usize]
+			if ((ent.chars_off as u64) + (ent.chars_len as u64)) > (m.*.chars_len as u64) then
+				return false
+			end
+			i = i + 1
+		end
+	end
+	// Validate bool entries.
+	if m.*.bool_entries_len > 0 then
+		local bents = m.*.bool_entries as *const abi.StrBoolEntry
+		local i: u32 = 0
+		while i < m.*.bool_entries_len do
+			local ent = bents[i as usize]
+			if ent.val > 1 then
+				return false
+			end
+			i = i + 1
+		end
+	end
+	// Validate int entry BigInt payloads.
+	if m.*.int_entries_len > 0 then
+		local ients = m.*.int_entries as *const abi.StrIntEntry
+		local i: u32 = 0
+		while i < m.*.int_entries_len do
+			local ent = ients[i as usize]
+			local vp = &ent.val[0]
+			local src = vp as *const abi.BigInt
+			if not _se_validate_bi_src(src) then
+				return false
+			end
+			i = i + 1
+		end
+	end
+	return true
+end
+
+function _se_ensure_buffers(st: *StrEvalState): bool
+	if st.*.terms_len == 0 then
+		return false
+	end
+	local alloc = st.*.alloc as *seg.SegAlloc
+	local n = st.*.terms_len as u64
+	local p1 = seg.seg_alloc(alloc, n as usize)
+	if (p1 as u64) == 0 then
+		return false
+	end
+	local _z1 = smem.zero(p1, n as usize)
+	st.*.memo_state = p1 as u64
+	local p2 = seg.seg_alloc(alloc, (n * 8) as usize)
+	if (p2 as u64) == 0 then
+		return false
+	end
+	local _z2 = smem.zero(p2, (n * 8) as usize)
+	st.*.memo_scalar = p2 as u64
+	local p3 = seg.seg_alloc(alloc, (n * 16) as usize)
+	if (p3 as u64) == 0 then
+		return false
+	end
+	local _z3 = smem.zero(p3, (n * 16) as usize)
+	st.*.memo_str = p3 as u64
+	local p4 = seg.seg_alloc(alloc, (n * 32) as usize)
+	if (p4 as u64) == 0 then
+		return false
+	end
+	local _z4 = smem.zero(p4, (n * 32) as usize)
+	st.*.memo_bi = p4 as u64
+	return true
+end
+
+function _se_state_destroy(st: *StrEvalState)
+	local alloc = st.*.alloc as *seg.SegAlloc
+	if (alloc as u64) == 0 then
+		return
+	end
+	if st.*.memo_str ~= 0 then
+		local strs = st.*.memo_str as *StrVal
+		local i: u32 = 0
+		while i < st.*.terms_len do
+			local p = strs[i as usize].ptr
+			if p ~= 0 then
+				seg.seg_free(alloc, p as *u8)
+				strs[i as usize].ptr = 0
+			end
+			i = i + 1
+		end
+		seg.seg_free(alloc, st.*.memo_str as *u8)
+		st.*.memo_str = 0
+	end
+	if st.*.memo_bi ~= 0 then
+		local bis = st.*.memo_bi as *abi.BigInt
+		local i: u32 = 0
+		while i < st.*.terms_len do
+			bn.bi_free(alloc, &bis[i as usize])
+			i = i + 1
+		end
+		seg.seg_free(alloc, st.*.memo_bi as *u8)
+		st.*.memo_bi = 0
+	end
+	if st.*.memo_state ~= 0 then
+		seg.seg_free(alloc, st.*.memo_state as *u8)
+		st.*.memo_state = 0
+	end
+	if st.*.memo_scalar ~= 0 then
+		seg.seg_free(alloc, st.*.memo_scalar as *u8)
+		st.*.memo_scalar = 0
+	end
+	if st.*.work ~= 0 then
+		seg.seg_free(alloc, st.*.work as *u8)
+		st.*.work = 0
+	end
+	if st.*.re_nodes ~= 0 then
+		seg.seg_free(alloc, st.*.re_nodes as *u8)
+		st.*.re_nodes = 0
+	end
+	if st.*.re_ht ~= 0 then
+		seg.seg_free(alloc, st.*.re_ht as *u8)
+		st.*.re_ht = 0
+	end
+	if st.*.re_memo ~= 0 then
+		seg.seg_free(alloc, st.*.re_memo as *u8)
+		st.*.re_memo = 0
+	end
+	if st.*.re_work ~= 0 then
+		seg.seg_free(alloc, st.*.re_work as *u8)
+		st.*.re_work = 0
+	end
+	st.*.work_len = 0
+	st.*.work_cap = 0
+	st.*.re_work_len = 0
+	st.*.re_work_cap = 0
+end
+
+function _se_lookup_bool(st: *StrEvalState, tid: u32): (u32, bool)
+	local m = st.*.model as *const abi.StrModelView
+	if m.*.bool_entries_len == 0 then
+		return 0, true
+	end
+	local ents = m.*.bool_entries as *const abi.StrBoolEntry
+	local i: u32 = 0
+	while i < m.*.bool_entries_len do
+		local ent = ents[i as usize]
+		if ent.term_id == tid then
+			if ent.val > 1 then
+				return 0, false
+			end
+			return ent.val, true
+		end
+		i = i + 1
+	end
+	return 0, true
+end
+
+function _se_load_int_const(st: *StrEvalState, tid: u32): bool
+	local dst = &(st.*.memo_bi as *abi.BigInt)[tid as usize]
+	local m = st.*.model as *const abi.StrModelView
+	if m.*.int_entries_len == 0 then
+		bn.bi_set_i64(dst, 0)
+		return true
+	end
+	local ents = m.*.int_entries as *const abi.StrIntEntry
+	local i: u32 = 0
+	while i < m.*.int_entries_len do
+		local ent = ents[i as usize]
+		if ent.term_id == tid then
+			local vp = &ent.val[0]
+			local src = vp as *const abi.BigInt
+			if not _se_validate_bi_src(src) then
+				return false
+			end
+			return bn.bi_copy(st.*.alloc as *seg.SegAlloc, dst, src)
+		end
+		i = i + 1
+	end
+	bn.bi_set_i64(dst, 0)
+	return true
+end
+
+function _se_str_empty(st: *StrEvalState, tid: u32)
+	local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+	vp.ptr = 0
+	vp.len = 0
+	vp.cap = 0
+end
+
+function _se_put_str(st: *StrEvalState, tid: u32, src_ptr: *const u32, src_len: u32): bool
+	if src_len == 0 then
+		_se_str_empty(st, tid)
+		return true
+	end
+	if (src_ptr as u64) == 0 then
+		return false
+	end
+	local bytes = (src_len as u64) * 4
+	local p = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes as usize)
+	if (p as u64) == 0 then
+		return false
+	end
+	local dst = p as *u32
+	local i: u32 = 0
+	while i < src_len do
+		dst[i as usize] = src_ptr[i as usize]
+		i = i + 1
+	end
+	local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+	vp.ptr = p as u64
+	vp.len = src_len
+	vp.cap = src_len
+	return true
+end
+
+function _se_put_one(st: *StrEvalState, tid: u32, cp: u32): bool
+	local p = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, 4)
+	if (p as u64) == 0 then
+		return false
+	end
+	local arr = p as *u32
+	arr[0] = cp
+	local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+	vp.ptr = p as u64
+	vp.len = 1
+	vp.cap = 1
+	return true
+end
+
+function _se_load_str_const(st: *StrEvalState, tid: u32): bool
+	_se_str_empty(st, tid)
+	local m = st.*.model as *const abi.StrModelView
+	if m.*.str_entries_len == 0 then
+		return true
+	end
+	local ents = m.*.str_entries as *const abi.StrModelEntry
+	local i: u32 = 0
+	while i < m.*.str_entries_len do
+		local ent = ents[i as usize]
+		if ent.term_id == tid then
+			if ((ent.chars_off as u64) + (ent.chars_len as u64)) > (m.*.chars_len as u64) then
+				return false
+			end
+			if ent.chars_len == 0 then
+				return true
+			end
+			if m.*.chars == 0 then
+				return false
+			end
+			local chars = m.*.chars as *const u32
+			local src = &chars[ent.chars_off as usize]
+			local j: u32 = 0
+			while j < ent.chars_len do
+				if chars[(ent.chars_off + j) as usize] > abi.STR_MAX_CHAR then
+					return false
+				end
+				j = j + 1
+			end
+			return _se_put_str(st, tid, src, ent.chars_len)
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _se_load_numeral(st: *StrEvalState, tid: u32, sym: u32): bool
+	if sym >= st.*.syms_len then
+		return false
+	end
+	if st.*.syms == 0 then
+		return false
+	end
+	local syms = st.*.syms as *const abi.SymSpan
+	local sp = syms[sym as usize]
+	if sp.len == 0 then
+		return false
+	end
+	if ((sp.off as u64) + (sp.len as u64)) > st.*.str_len then
+		return false
+	end
+	if st.*.str_bytes == 0 then
+		return false
+	end
+	local base = st.*.str_bytes as *const u8
+	local src = &base[sp.off as usize]
+	local dst = &(st.*.memo_bi as *abi.BigInt)[tid as usize]
+	return bn.bi_parse_dec(st.*.alloc as *seg.SegAlloc, dst, src, sp.len as usize)
+end
+
+function _se_load_string_lit(st: *StrEvalState, tid: u32, sym: u32): bool
+	if sym >= st.*.syms_len then
+		return false
+	end
+	if st.*.syms == 0 then
+		return false
+	end
+	local syms = st.*.syms as *const abi.SymSpan
+	local sp = syms[sym as usize]
+	if ((sp.off as u64) + (sp.len as u64)) > st.*.str_len then
+		return false
+	end
+	if st.*.str_bytes == 0 then
+		return false
+	end
+	local base = st.*.str_bytes as *const u8
+	local src = &base[sp.off as usize]
+	local out_ptr: u64 = 0
+	local out_len: u32 = 0
+	if not decode_smt_str_lit(src, sp.len as usize, &out_ptr, &out_len, st.*.alloc as *seg.SegAlloc) then
+		return false
+	end
+	local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+	vp.ptr = out_ptr
+	vp.len = out_len
+	vp.cap = out_len
+	return true
+end
+
+// ============================================================================
+// Value Access Helpers
+// ============================================================================
+
+function _se_child_bool(st: *const StrEvalState, cid: u32, out_v: *u32): bool
+	if _se_tid_sort_kind(st, cid) ~= abi.SORT_BOOL then
+		return false
+	end
+	local v = (st.*.memo_scalar as *const u64)[cid as usize]
+	if v > 1 then
+		return false
+	end
+	out_v.* = v as u32
+	return true
+end
+
+function _se_child_int(st: *const StrEvalState, cid: u32): (*const abi.BigInt, bool)
+	if _se_tid_sort_kind(st, cid) ~= abi.SORT_INT then
+		return 0 as *const abi.BigInt, false
+	end
+	local arr = st.*.memo_bi as *const abi.BigInt
+	return &arr[cid as usize], true
+end
+
+function _se_child_str(st: *const StrEvalState, cid: u32, out_ptr: *u64, out_len: *u32): bool
+	if _se_tid_sort_kind(st, cid) ~= abi.SORT_STRING then
+		return false
+	end
+	local arr = st.*.memo_str as *const StrVal
+	local v = arr[cid as usize]
+	if (v.len > 0) and (v.ptr == 0) then
+		return false
+	end
+	out_ptr.* = v.ptr
+	out_len.* = v.len
+	return true
+end
+
+function _se_child_re(st: *const StrEvalState, cid: u32, out_r: *u32): bool
+	if _se_tid_sort_kind(st, cid) ~= abi.SORT_REGLAN then
+		return false
+	end
+	local v = (st.*.memo_scalar as *const u64)[cid as usize]
+	if v > (SE_MAX_ITEMS as u64) then
+		return false
+	end
+	out_r.* = v as u32
+	return true
+end
+
+// ============================================================================
+// String Primitives
+// ============================================================================
+
+function _se_str_eq(ap: *const u32, al: u32, bp: *const u32, bl: u32): bool
+	if al ~= bl then
+		return false
+	end
+	local i: u32 = 0
+	while i < al do
+		if ap[i as usize] ~= bp[i as usize] then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _se_str_cmp(ap: *const u32, al: u32, bp: *const u32, bl: u32): i32
+	local m = al
+	if bl < m then
+		m = bl
+	end
+	local i: u32 = 0
+	while i < m do
+		local ac = ap[i as usize]
+		local bc = bp[i as usize]
+		if ac < bc then
+			return -1
+		elseif ac > bc then
+			return 1
+		end
+		i = i + 1
+	end
+	if al < bl then
+		return -1
+	elseif al > bl then
+		return 1
+	end
+	return 0
+end
+
+// Find smallest k in [start, hlen] with hay[k..k+plen-1] == pat (requires plen > 0).
+function _se_find_sub(hay: *const u32, hlen: u32, pat: *const u32, plen: u32, start: u32): (u32, bool)
+	if start > hlen then
+		return 0, false
+	end
+	if plen == 0 then
+		return start, true
+	end
+	if plen > hlen then
+		return 0, false
+	end
+	local last = hlen - plen
+	local k = start
+	while k <= last do
+		local is_match = true
+		local j: u32 = 0
+		while j < plen do
+			if hay[(k + j) as usize] ~= pat[j as usize] then
+				is_match = false
+				break
+			end
+			j = j + 1
+		end
+		if is_match then
+			return k, true
+		end
+		k = k + 1
+	end
+	return 0, false
+end
+
+// Nonnegative BigInt index bounded by max_val (inclusive or exclusive).
+function _se_bi_index_bounded(x: *const abi.BigInt, max_val: u32, inclusive: bool): (u32, bool)
+	if x.*.sign < 0 then
+		return 0, false
+	end
+	if x.*.sign == 0 then
+		if inclusive then
+			return 0, true
+		end
+		return 0, (max_val > 0)
+	end
+	if x.*.len > 0 then
+		return 0, false
+	end
+	local v = x.*.val
+	if inclusive then
+		if v > (max_val as u64) then
+			return 0, false
+		end
+		return v as u32, true
+	end
+	if v >= (max_val as u64) then
+		return 0, false
+	end
+	return v as u32, true
+end
+
+function _se_put_two(st: *StrEvalState, tid: u32, ap: *const u32, al: u32, bp: *const u32, bl: u32): bool
+	local total = (al as u64) + (bl as u64)
+	if total > 0xffffffff then
+		return false
+	end
+	if total == 0 then
+		_se_str_empty(st, tid)
+		return true
+	end
+	local p = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, (total as usize) * 4)
+	if (p as u64) == 0 then
+		return false
+	end
+	local dst = p as *u32
+	local pos: u32 = 0
+	local i: u32 = 0
+	while i < al do
+		dst[pos as usize] = ap[i as usize]
+		pos = pos + 1
+		i = i + 1
+	end
+	i = 0
+	while i < bl do
+		dst[pos as usize] = bp[i as usize]
+		pos = pos + 1
+		i = i + 1
+	end
+	local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+	vp.ptr = p as u64
+	vp.len = total as u32
+	vp.cap = total as u32
+	return true
+end
+
+function _se_set_int_u32(st: *StrEvalState, tid: u32, v: u32)
+	local dst = &(st.*.memo_bi as *abi.BigInt)[tid as usize]
+	bn.bi_set_u64(dst, v as u64, 1)
+end
+
+function _se_set_int_neg1(st: *StrEvalState, tid: u32)
+	local dst = &(st.*.memo_bi as *abi.BigInt)[tid as usize]
+	bn.bi_set_i64(dst, -1)
+end
+
+// ============================================================================
+// Hash-Consed Symbolic RegLan Pool & Brzozowski Derivatives
+// ============================================================================
+
+function _re_hash(op: u32, a: u32, b: u32): u64
+	local h = hsh.combine(op as u64, a as u64)
+	return hsh.combine(h, b as u64)
+end
+
+function _re_rehash(st: *StrEvalState, ncap: u32): bool
+	local bytes = (ncap as usize) * 4
+	local p = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes)
+	if (p as u64) == 0 then
+		return false
+	end
+	local _z = smem.zero(p, bytes)
+	local nt = p as *u32
+	local nodes = st.*.re_nodes as *const ReNode
+	local mask = ncap - 1
+	local id: u32 = 0
+	while id < st.*.re_len do
+		local nd = nodes[id as usize]
+		local slot = (_re_hash(nd.op, nd.a, nd.b) as u32) & mask
+		while nt[slot as usize] ~= 0 do
+			slot = (slot + 1) & mask
+		end
+		nt[slot as usize] = id + 1
+		id = id + 1
+	end
+	if st.*.re_ht ~= 0 then
+		seg.seg_free(st.*.alloc as *seg.SegAlloc, st.*.re_ht as *u8)
+	end
+	st.*.re_ht = p as u64
+	st.*.re_ht_cap = ncap
+	return true
+end
+
+function _re_ensure_init(st: *StrEvalState): bool
+	if st.*.re_ready ~= 0 then
+		return true
+	end
+	local p = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, 16 * (sizeof(ReNode) as usize))
+	if (p as u64) == 0 then
+		return false
+	end
+	local _z = smem.zero(p, 16 * (sizeof(ReNode) as usize))
+	local nodes = p as *ReNode
+	nodes[0].op = RE_NONE
+	nodes[0].a = 0
+	nodes[0].b = 0
+	nodes[0].nullable = 0
+	nodes[1].op = RE_EPS
+	nodes[1].a = 0
+	nodes[1].b = 0
+	nodes[1].nullable = 1
+	nodes[2].op = RE_RANGE
+	nodes[2].a = 0
+	nodes[2].b = abi.STR_MAX_CHAR
+	nodes[2].nullable = 0
+	nodes[3].op = RE_STAR
+	nodes[3].a = 2
+	nodes[3].b = 0
+	nodes[3].nullable = 1
+	st.*.re_nodes = p as u64
+	st.*.re_cap = 16
+	st.*.re_len = 4
+	st.*.re_allchar = 2
+	st.*.re_all = 3
+	if not _re_rehash(st, 64) then
+		return false
+	end
+	st.*.re_ready = 1
+	return true
+end
+
+function _re_intern(st: *StrEvalState, op: u32, a: u32, b: u32): (u32, bool)
+	if not _re_ensure_init(st) then
+		return 0, false
+	end
+	local nodes = st.*.re_nodes as *const ReNode
+	if op == RE_RANGE then
+		if a > b then
+			return RE_ID_NONE, true
+		end
+		if (a == 0) and (b == abi.STR_MAX_CHAR) then
+			return st.*.re_allchar, true
+		end
+	elseif op == RE_CONCAT then
+		if (a == RE_ID_NONE) or (b == RE_ID_NONE) then
+			return RE_ID_NONE, true
+		end
+		if a == RE_ID_EPS then
+			return b, true
+		end
+		if b == RE_ID_EPS then
+			return a, true
+		end
+	elseif op == RE_UNION then
+		if a == RE_ID_NONE then
+			return b, true
+		end
+		if b == RE_ID_NONE then
+			return a, true
+		end
+		if a == b then
+			return a, true
+		end
+		if (a == st.*.re_all) or (b == st.*.re_all) then
+			return st.*.re_all, true
+		end
+		if a > b then
+			local t = a
+			a = b
+			b = t
+		end
+	elseif op == RE_INTER then
+		if (a == RE_ID_NONE) or (b == RE_ID_NONE) then
+			return RE_ID_NONE, true
+		end
+		if a == b then
+			return a, true
+		end
+		if a == st.*.re_all then
+			return b, true
+		end
+		if b == st.*.re_all then
+			return a, true
+		end
+		if a > b then
+			local t = a
+			a = b
+			b = t
+		end
+	elseif op == RE_COMP then
+		if a == RE_ID_NONE then
+			return st.*.re_all, true
+		end
+		if a == st.*.re_all then
+			return RE_ID_NONE, true
+		end
+		if (a < st.*.re_len) and (nodes[a as usize].op == RE_COMP) then
+			return nodes[a as usize].a, true
+		end
+	elseif op == RE_STAR then
+		if a == RE_ID_NONE then
+			return RE_ID_EPS, true
+		end
+		if a == RE_ID_EPS then
+			return RE_ID_EPS, true
+		end
+		if a == st.*.re_all then
+			return st.*.re_all, true
+		end
+		if (a < st.*.re_len) and (nodes[a as usize].op == RE_STAR) then
+			return a, true
+		end
+	end
+	if (op ~= RE_RANGE) and (op ~= RE_COMP) and (op ~= RE_STAR) then
+		if (a >= st.*.re_len) or (b >= st.*.re_len) then
+			return 0, false
+		end
+	elseif (op == RE_COMP) or (op == RE_STAR) then
+		if a >= st.*.re_len then
+			return 0, false
+		end
+	end
+
+	local na: u32 = 0
+	if (op == RE_CONCAT) or (op == RE_INTER) then
+		na = nodes[a as usize].nullable & nodes[b as usize].nullable
+	elseif op == RE_UNION then
+		if (nodes[a as usize].nullable ~= 0) or (nodes[b as usize].nullable ~= 0) then
+			na = 1
+		end
+	elseif op == RE_COMP then
+		if nodes[a as usize].nullable == 0 then
+			na = 1
+		end
+	elseif op == RE_STAR then
+		na = 1
+	end
+
+	local h = _re_hash(op, a, b)
+	if (st.*.re_ht_cap == 0) or ((((st.*.re_len as u64) + 1) * 4) >= ((st.*.re_ht_cap as u64) * 3)) then
+		local ncap = st.*.re_ht_cap * 2
+		if ncap < 64 then
+			ncap = 64
+		end
+		if ncap > SE_MAX_ITEMS then
+			return 0, false
+		end
+		if not _re_rehash(st, ncap) then
+			return 0, false
+		end
+	end
+	local ht = st.*.re_ht as *const u32
+	local mask = st.*.re_ht_cap - 1
+	local slot = (h as u32) & mask
+	nodes = st.*.re_nodes as *const ReNode
+	while true do
+		local ent = ht[slot as usize]
+		if ent == 0 then
+			break
+		end
+		local id = ent - 1
+		local nd = nodes[id as usize]
+		if (nd.op == op) and (nd.a == a) and (nd.b == b) then
+			return id, true
+		end
+		slot = (slot + 1) & mask
+	end
+
+	if st.*.re_len >= st.*.re_cap then
+		if st.*.re_cap >= (SE_MAX_ITEMS >> 1) then
+			return 0, false
+		end
+		local ncap = st.*.re_cap * 2
+		if ncap > st.*.re_cap then
+			local bytes = (ncap as usize) * (sizeof(ReNode) as usize)
+			local np = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.re_nodes as *u8, bytes)
+			if (np as u64) == 0 then
+				return 0, false
+			end
+			st.*.re_nodes = np as u64
+			st.*.re_cap = ncap
+		end
+	end
+	local id = st.*.re_len
+	local wn = st.*.re_nodes as *ReNode
+	wn[id as usize].op = op
+	wn[id as usize].a = a
+	wn[id as usize].b = b
+	wn[id as usize].nullable = na
+	st.*.re_len = id + 1
+	local wht = st.*.re_ht as *u32
+	local wmask = st.*.re_ht_cap - 1
+	local wslot = (h as u32) & wmask
+	local wtbl = st.*.re_ht as *const u32
+	while wtbl[wslot as usize] ~= 0 do
+		wslot = (wslot + 1) & wmask
+	end
+	wht[wslot as usize] = id + 1
+	return id, true
+end
+
+function _re_memo_put(st: *StrEvalState, rid: u32, ch: u32, res: u32): bool
+	if res >= 0xfffffffe then
+		return false
+	end
+	if (st.*.re_memo_cap == 0) or ((((st.*.re_memo_len as u64) + 1) * 4) >= ((st.*.re_memo_cap as u64) * 3)) then
+		local ncap = st.*.re_memo_cap * 2
+		if ncap < 256 then
+			ncap = 256
+		end
+		if ncap > SE_MAX_ITEMS then
+			return false
+		end
+		local bytes = (ncap as usize) * (sizeof(ReMemoEntry) as usize)
+		local p = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes)
+		if (p as u64) == 0 then
+			return false
+		end
+		local _z = smem.zero(p, bytes)
+		local nt = p as *ReMemoEntry
+		if st.*.re_memo ~= 0 then
+			local old = st.*.re_memo as *const ReMemoEntry
+			local omask = st.*.re_memo_cap - 1
+			local nmask = ncap - 1
+			local i: u32 = 0
+			while i < st.*.re_memo_cap do
+				local e = old[i as usize]
+				if e.val ~= 0 then
+					local slot = (hsh.mix_u64(e.key) as u32) & nmask
+					while nt[slot as usize].val ~= 0 do
+						slot = (slot + 1) & nmask
+					end
+					nt[slot as usize].key = e.key
+					nt[slot as usize].val = e.val
+				end
+				i = i + 1
+			end
+			local _ = omask
+			seg.seg_free(st.*.alloc as *seg.SegAlloc, st.*.re_memo as *u8)
+		end
+		st.*.re_memo = p as u64
+		st.*.re_memo_cap = ncap
+	end
+	local key = ((rid as u64) << 32) | (ch as u64)
+	local tbl = st.*.re_memo as *ReMemoEntry
+	local mask = st.*.re_memo_cap - 1
+	local slot = (hsh.mix_u64(key) as u32) & mask
+	while true do
+		local e = tbl[slot as usize]
+		if e.val == 0 then
+			tbl[slot as usize].key = key
+			tbl[slot as usize].val = res + 1
+			tbl[slot as usize]._pad = 0
+			st.*.re_memo_len = st.*.re_memo_len + 1
+			return true
+		end
+		if e.key == key then
+			tbl[slot as usize].val = res + 1
+			return true
+		end
+		slot = (slot + 1) & mask
+	end
+	return false
+end
+
+function _re_memo_lookup(st: *StrEvalState, rid: u32, ch: u32): (u32, bool)
+	if (st.*.re_memo == 0) or (st.*.re_memo_cap == 0) then
+		return 0, false
+	end
+	local key = ((rid as u64) << 32) | (ch as u64)
+	local tbl = st.*.re_memo as *const ReMemoEntry
+	local mask = st.*.re_memo_cap - 1
+	local slot = (hsh.mix_u64(key) as u32) & mask
+	local probes: u32 = 0
+	while probes < st.*.re_memo_cap do
+		local e = tbl[slot as usize]
+		if e.val == 0 then
+			return 0, false
+		end
+		if e.key == key then
+			return e.val - 1, true
+		end
+		slot = (slot + 1) & mask
+		probes = probes + 1
+	end
+	return 0, false
+end
+
+function _se_re_reserve_work(st: *StrEvalState, need: u32): bool
+	if need <= st.*.re_work_cap then
+		return true
+	end
+	local cap: u64 = st.*.re_work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		if cap > 0x3fffffff then
+			return false
+		end
+		cap = cap * 2
+	end
+	local bytes = cap * (sizeof(ReWorkFrame) as u64)
+	local p = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.re_work as *u8, bytes as usize)
+	if (p as u64) == 0 then
+		return false
+	end
+	st.*.re_work = p as u64
+	st.*.re_work_cap = cap as u32
+	return true
+end
+
+function _se_re_push(st: *StrEvalState, rid: u32): bool
+	if st.*.re_work_len == 0xffffffff then
+		return false
+	end
+	local need = st.*.re_work_len + 1
+	if not _se_re_reserve_work(st, need) then
+		return false
+	end
+	local frames = st.*.re_work as *ReWorkFrame
+	local idx = st.*.re_work_len as usize
+	frames[idx].rid = rid
+	frames[idx].phase = 0
+	frames[idx].da = 0
+	frames[idx]._pad = 0
+	st.*.re_work_len = need
+	return true
+end
+
+function _re_deriv(st: *StrEvalState, root: u32, ch: u32): (u32, bool)
+	if root >= st.*.re_len then
+		return 0, false
+	end
+	if not _re_ensure_init(st) then
+		return 0, false
+	end
+	st.*.re_work_len = 0
+	if not _se_re_push(st, root) then
+		return 0, false
+	end
+	local have = false
+	local deliver: u32 = 0
+	while st.*.re_work_len > 0 do
+		local top = st.*.re_work_len - 1
+		local frames = st.*.re_work as *ReWorkFrame
+		local rid = frames[top as usize].rid
+		local phase = frames[top as usize].phase
+		if phase == 0 then
+			local cached, found = _re_memo_lookup(st, rid, ch)
+			if found then
+				st.*.re_work_len = top
+				have = true
+				deliver = cached
+				continue
+			end
+			local nodes = st.*.re_nodes as *const ReNode
+			local nd = nodes[rid as usize]
+			if (nd.op == RE_NONE) or (nd.op == RE_EPS) then
+				if not _re_memo_put(st, rid, ch, RE_ID_NONE) then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				st.*.re_work_len = top
+				have = true
+				deliver = RE_ID_NONE
+				continue
+			elseif nd.op == RE_RANGE then
+				local res = RE_ID_NONE
+				if (ch >= nd.a) and (ch <= nd.b) then
+					res = RE_ID_EPS
+				end
+				if not _re_memo_put(st, rid, ch, res) then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				st.*.re_work_len = top
+				have = true
+				deliver = res
+				continue
+			end
+			frames[top as usize].phase = 1
+			frames[top as usize].da = 0
+			if not _se_re_push(st, nd.a) then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			continue
+		elseif phase == 1 then
+			if not have then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			have = false
+			frames[top as usize].da = deliver
+			local nodes1 = st.*.re_nodes as *const ReNode
+			local nd1 = nodes1[rid as usize]
+			if (nd1.op == RE_UNION) or (nd1.op == RE_INTER) then
+				frames[top as usize].phase = 2
+				if not _se_re_push(st, nd1.b) then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				continue
+			elseif nd1.op == RE_COMP then
+				local cr, okc = _re_intern(st, RE_COMP, deliver, 0)
+				if not okc then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				if not _re_memo_put(st, rid, ch, cr) then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				st.*.re_work_len = top
+				have = true
+				deliver = cr
+				continue
+			elseif nd1.op == RE_STAR then
+				local sr, oks = _re_intern(st, RE_CONCAT, deliver, rid)
+				if not oks then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				if not _re_memo_put(st, rid, ch, sr) then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				st.*.re_work_len = top
+				have = true
+				deliver = sr
+				continue
+			elseif nd1.op == RE_CONCAT then
+				local a_null = nodes1[nd1.a as usize].nullable
+				if a_null ~= 0 then
+					frames[top as usize].phase = 3
+					if not _se_re_push(st, nd1.b) then
+						st.*.re_work_len = 0
+						return 0, false
+					end
+					continue
+				end
+				local cr2, ok2 = _re_intern(st, RE_CONCAT, deliver, nd1.b)
+				if not ok2 then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				if not _re_memo_put(st, rid, ch, cr2) then
+					st.*.re_work_len = 0
+					return 0, false
+				end
+				st.*.re_work_len = top
+				have = true
+				deliver = cr2
+				continue
+			end
+			st.*.re_work_len = 0
+			return 0, false
+		elseif phase == 2 then
+			if not have then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			have = false
+			local da2 = frames[top as usize].da
+			local nodes2 = st.*.re_nodes as *const ReNode
+			local nd2 = nodes2[rid as usize]
+			local res2: u32 = 0
+			local okr = false
+			if nd2.op == RE_UNION then
+				local rr, oku = _re_intern(st, RE_UNION, da2, deliver)
+				res2 = rr
+				okr = oku
+			else
+				local rr, oki = _re_intern(st, RE_INTER, da2, deliver)
+				res2 = rr
+				okr = oki
+			end
+			if not okr then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			if not _re_memo_put(st, rid, ch, res2) then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			st.*.re_work_len = top
+			have = true
+			deliver = res2
+			continue
+		else
+			if not have then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			have = false
+			local da3 = frames[top as usize].da
+			local nodes3 = st.*.re_nodes as *const ReNode
+			local nd3 = nodes3[rid as usize]
+			local part, okp = _re_intern(st, RE_CONCAT, da3, nd3.b)
+			if not okp then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			local res3, ok3 = _re_intern(st, RE_UNION, part, deliver)
+			if not ok3 then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			if not _re_memo_put(st, rid, ch, res3) then
+				st.*.re_work_len = 0
+				return 0, false
+			end
+			st.*.re_work_len = top
+			have = true
+			deliver = res3
+			continue
+		end
+	end
+	if not have then
+		return 0, false
+	end
+	return deliver, true
+end
+
+function _re_matches(st: *StrEvalState, root: u32, chars: *const u32, slen: u32): (bool, bool)
+	if not _re_ensure_init(st) then
+		return false, false
+	end
+	local cur = root
+	local i: u32 = 0
+	while i < slen do
+		local ch = chars[i as usize]
+		local d, ok = _re_deriv(st, cur, ch)
+		if not ok then
+			return false, false
+		end
+		cur = d
+		i = i + 1
+	end
+	if cur >= st.*.re_len then
+		return false, false
+	end
+	local nodes = st.*.re_nodes as *const ReNode
+	return nodes[cur as usize].nullable ~= 0, true
+end
+
+function _re_pow(st: *StrEvalState, a: u32, n: u64): (u32, bool)
+	local res = RE_ID_EPS
+	local base = a
+	local exp = n
+	while exp > 0 do
+		if (exp & 1) ~= 0 then
+			local nr, ok = _re_intern(st, RE_CONCAT, res, base)
+			if not ok then
+				return 0, false
+			end
+			res = nr
+		end
+		exp = exp >> 1
+		if exp > 0 then
+			local nb, okb = _re_intern(st, RE_CONCAT, base, base)
+			if not okb then
+				return 0, false
+			end
+			base = nb
+		end
+	end
+	return res, true
+end
+
+function _re_from_string(st: *StrEvalState, chars: *const u32, slen: u32): (u32, bool)
+	local acc = RE_ID_EPS
+	local i: u32 = 0
+	while i < slen do
+		local cp = chars[i as usize]
+		local r, ok1 = _re_intern(st, RE_RANGE, cp, cp)
+		if not ok1 then
+			return 0, false
+		end
+		local acc2, ok2 = _re_intern(st, RE_CONCAT, acc, r)
+		if not ok2 then
+			return 0, false
+		end
+		acc = acc2
+		i = i + 1
+	end
+	return acc, true
+end
+
+// ============================================================================
+// Int Arithmetic & Bool Connectives
+// ============================================================================
+
+function _se_val_eq(st: *StrEvalState, kind: u32, a: u32, b: u32): (bool, bool)
+	if kind == abi.SORT_BOOL then
+		local av = (st.*.memo_scalar as *const u64)[a as usize]
+		local bv = (st.*.memo_scalar as *const u64)[b as usize]
+		if (av > 1) or (bv > 1) then
+			return false, false
+		end
+		return av == bv, true
+	elseif kind == abi.SORT_INT then
+		local bis = st.*.memo_bi as *const abi.BigInt
+		return bn.bi_cmp(&bis[a as usize], &bis[b as usize]) == 0, true
+	elseif kind == abi.SORT_STRING then
+		local strs = st.*.memo_str as *const StrVal
+		local av = strs[a as usize]
+		local bv = strs[b as usize]
+		if ((av.len > 0) and (av.ptr == 0)) or ((bv.len > 0) and (bv.ptr == 0)) then
+			return false, false
+		end
+		if av.len ~= bv.len then
+			return false, true
+		end
+		if av.len == 0 then
+			return true, true
+		end
+		return _se_str_eq(av.ptr as *const u32, av.len, bv.ptr as *const u32, bv.len), true
+	end
+	return false, false
+end
+
+function _se_eval_bool_conn(st: *StrEvalState, tid: u32, kind: u32, args_off: u32, args_len: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local nd = nodes[tid as usize]
+	local out = &(st.*.memo_scalar as *u64)[tid as usize]
+	local argp = st.*.term_args as *const u32
+	if kind == abi.EXPR_NOT then
+		if args_len ~= 1 then
+			return false
+		end
+		local v: u32 = 0
+		if not _se_child_bool(st, argp[args_off as usize], &v) then
+			return false
+		end
+		if v == 0 then
+			out.* = 1
+		else
+			out.* = 0
+		end
+		return true
+	elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+		if args_len < 1 then
+			return false
+		end
+		local acc: u32 = 0
+		if kind == abi.EXPR_AND then
+			acc = 1
+		end
+		local i: u32 = 0
+		while i < args_len do
+			local v: u32 = 0
+			if not _se_child_bool(st, argp[(args_off + i) as usize], &v) then
+				return false
+			end
+			if kind == abi.EXPR_AND then
+				if v == 0 then
+					acc = 0
+				end
+			elseif kind == abi.EXPR_OR then
+				if v ~= 0 then
+					acc = 1
+				end
+			else
+				acc = acc ^ v
+			end
+			i = i + 1
+		end
+		out.* = acc as u64
+		return true
+	elseif kind == abi.EXPR_IMPLIES then
+		if args_len < 2 then
+			return false
+		end
+		local res: u32 = 0
+		local i: u32 = 0
+		while i < (args_len - 1) do
+			local v: u32 = 0
+			if not _se_child_bool(st, argp[(args_off + i) as usize], &v) then
+				return false
+			end
+			if v == 0 then
+				res = 1
+				break
+			end
+			i = i + 1
+		end
+		if res == 0 then
+			local last: u32 = 0
+			if not _se_child_bool(st, argp[(args_off + args_len - 1) as usize], &last) then
+				return false
+			end
+			if last ~= 0 then
+				res = 1
+			end
+		end
+		out.* = res as u64
+		return true
+	elseif kind == abi.EXPR_EQ then
+		if args_len < 2 then
+			return false
+		end
+		local k0 = _se_tid_sort_kind(st, argp[args_off as usize])
+		if (k0 ~= abi.SORT_BOOL) and (k0 ~= abi.SORT_INT) and (k0 ~= abi.SORT_STRING) then
+			return false
+		end
+		local first = argp[args_off as usize]
+		local res: u32 = 1
+		local i: u32 = 1
+		while i < args_len do
+			local ci = argp[(args_off + i) as usize]
+			if _se_tid_sort_kind(st, ci) ~= k0 then
+				return false
+			end
+			local eqv, ok = _se_val_eq(st, k0, first, ci)
+			if not ok then
+				return false
+			end
+			if not eqv then
+				res = 0
+				break
+			end
+			i = i + 1
+		end
+		out.* = res as u64
+		return true
+	elseif kind == abi.EXPR_DISTINCT then
+		if args_len < 2 then
+			return false
+		end
+		local k0 = _se_tid_sort_kind(st, argp[args_off as usize])
+		if (k0 ~= abi.SORT_BOOL) and (k0 ~= abi.SORT_INT) and (k0 ~= abi.SORT_STRING) then
+			return false
+		end
+		local res: u32 = 1
+		local i: u32 = 0
+		while i < args_len do
+			local ci = argp[(args_off + i) as usize]
+			if _se_tid_sort_kind(st, ci) ~= k0 then
+				return false
+			end
+			local j: u32 = i + 1
+			while j < args_len do
+				local cj = argp[(args_off + j) as usize]
+				if _se_tid_sort_kind(st, cj) ~= k0 then
+					return false
+				end
+				local eqv, ok = _se_val_eq(st, k0, ci, cj)
+				if not ok then
+					return false
+				end
+				if eqv then
+					res = 0
+					break
+				end
+				j = j + 1
+			end
+			if res == 0 then
+				break
+			end
+			i = i + 1
+		end
+		out.* = res as u64
+		return true
+	end
+	return false
+end
+
+function _se_eval_ite(st: *StrEvalState, tid: u32, args_off: u32, args_len: u32): bool
+	if args_len ~= 3 then
+		return false
+	end
+	local nodes = st.*.terms as *const abi.TermNode
+	local nd = nodes[tid as usize]
+	local argp = st.*.term_args as *const u32
+	local c_tid = argp[args_off as usize]
+	local t_tid = argp[(args_off + 1) as usize]
+	local e_tid = argp[(args_off + 2) as usize]
+	local cv: u32 = 0
+	if not _se_child_bool(st, c_tid, &cv) then
+		return false
+	end
+	local nk = _se_sort_kind(st, nd.sort)
+	if (nk ~= abi.SORT_BOOL) and (nk ~= abi.SORT_INT) and (nk ~= abi.SORT_STRING) then
+		return false
+	end
+	if (_se_tid_sort_kind(st, t_tid) ~= nk) or (_se_tid_sort_kind(st, e_tid) ~= nk) then
+		return false
+	end
+	local sel = t_tid
+	if cv == 0 then
+		sel = e_tid
+	end
+	if nk == abi.SORT_BOOL then
+		local sv = (st.*.memo_scalar as *const u64)[sel as usize]
+		if sv > 1 then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = sv
+		return true
+	elseif nk == abi.SORT_INT then
+		local bis = st.*.memo_bi as *abi.BigInt
+		return bn.bi_copy(st.*.alloc as *seg.SegAlloc, &bis[tid as usize], &bis[sel as usize])
+	end
+	local strs = st.*.memo_str as *const StrVal
+	local sv2 = strs[sel as usize]
+	if (sv2.len > 0) and (sv2.ptr == 0) then
+		return false
+	end
+	return _se_put_str(st, tid, sv2.ptr as *const u32, sv2.len)
+end
+
+function _se_eval_arith(st: *StrEvalState, tid: u32, op: u32, args_off: u32, args_len: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local nd = nodes[tid as usize]
+	local sk = _se_sort_kind(st, nd.sort)
+	local is_pred = (op == abi.ARITH_OP_LT) or (op == abi.ARITH_OP_LE) or (op == abi.ARITH_OP_GT) or (op == abi.ARITH_OP_GE) or (op == abi.ARITH_OP_DIVISIBLE)
+	if is_pred then
+		if sk ~= abi.SORT_BOOL then
+			return false
+		end
+	elseif sk ~= abi.SORT_INT then
+		return false
+	end
+	local argp = st.*.term_args as *const u32
+	local alloc = st.*.alloc as *seg.SegAlloc
+	local bis = st.*.memo_bi as *abi.BigInt
+	local dst = &bis[tid as usize]
+	if op == abi.ARITH_OP_ADD then
+		if args_len < 1 then
+			return false
+		end
+		local p0, ok0 = _se_child_int(st, argp[args_off as usize])
+		if not ok0 then
+			return false
+		end
+		if not bn.bi_copy(alloc, dst, p0) then
+			return false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local pi, oki = _se_child_int(st, argp[(args_off + i) as usize])
+			if not oki then
+				return false
+			end
+			if not bn.bi_add(alloc, dst, dst, pi) then
+				return false
+			end
+			i = i + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_SUB then
+		if args_len < 1 then
+			return false
+		end
+		local p0, ok0 = _se_child_int(st, argp[args_off as usize])
+		if not ok0 then
+			return false
+		end
+		if not bn.bi_copy(alloc, dst, p0) then
+			return false
+		end
+		if args_len == 1 then
+			bn.bi_neg(dst)
+			return true
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local pi, oki = _se_child_int(st, argp[(args_off + i) as usize])
+			if not oki then
+				return false
+			end
+			if not bn.bi_sub(alloc, dst, dst, pi) then
+				return false
+			end
+			i = i + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_NEG then
+		if args_len ~= 1 then
+			return false
+		end
+		local p0, ok0 = _se_child_int(st, argp[args_off as usize])
+		if not ok0 then
+			return false
+		end
+		if not bn.bi_copy(alloc, dst, p0) then
+			return false
+		end
+		bn.bi_neg(dst)
+		return true
+	elseif op == abi.ARITH_OP_MUL then
+		if args_len < 1 then
+			return false
+		end
+		local p0, ok0 = _se_child_int(st, argp[args_off as usize])
+		if not ok0 then
+			return false
+		end
+		if not bn.bi_copy(alloc, dst, p0) then
+			return false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local pi, oki = _se_child_int(st, argp[(args_off + i) as usize])
+			if not oki then
+				return false
+			end
+			if not bn.bi_mul(alloc, dst, dst, pi) then
+				return false
+			end
+			i = i + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_IDIV then
+		if args_len < 2 then
+			return false
+		end
+		local p0, ok0 = _se_child_int(st, argp[args_off as usize])
+		if not ok0 then
+			return false
+		end
+		if not bn.bi_copy(alloc, dst, p0) then
+			return false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local pi, oki = _se_child_int(st, argp[(args_off + i) as usize])
+			if not oki then
+				return false
+			end
+			if not bn.bi_divmod_euclid(alloc, dst, 0 as *abi.BigInt, dst, pi) then
+				return false
+			end
+			i = i + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_MOD then
+		if args_len < 2 then
+			return false
+		end
+		local p0, ok0 = _se_child_int(st, argp[args_off as usize])
+		if not ok0 then
+			return false
+		end
+		if not bn.bi_copy(alloc, dst, p0) then
+			return false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local pi, oki = _se_child_int(st, argp[(args_off + i) as usize])
+			if not oki then
+				return false
+			end
+			if not bn.bi_divmod_euclid(alloc, 0 as *abi.BigInt, dst, dst, pi) then
+				return false
+			end
+			i = i + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_ABS then
+		if args_len ~= 1 then
+			return false
+		end
+		local p0, ok0 = _se_child_int(st, argp[args_off as usize])
+		if not ok0 then
+			return false
+		end
+		if not bn.bi_copy(alloc, dst, p0) then
+			return false
+		end
+		bn.bi_abs(dst)
+		return true
+	elseif op == abi.ARITH_OP_DIVISIBLE then
+		if args_len ~= 2 then
+			return false
+		end
+		local px, okx = _se_child_int(st, argp[args_off as usize])
+		local pk, okk = _se_child_int(st, argp[(args_off + 1) as usize])
+		if (not okx) or (not okk) then
+			return false
+		end
+		if pk.*.sign <= 0 then
+			return false
+		end
+		local rem: abi.BigInt
+		bn.bi_init(&rem)
+		local okd = bn.bi_divmod_euclid(alloc, 0 as *abi.BigInt, &rem, px, pk)
+		local is_zero = (rem.sign == 0)
+		bn.bi_free(alloc, &rem)
+		if not okd then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		if is_zero then
+			out.* = 1
+		else
+			out.* = 0
+		end
+		return true
+	elseif (op == abi.ARITH_OP_LT) or (op == abi.ARITH_OP_LE) or (op == abi.ARITH_OP_GT) or (op == abi.ARITH_OP_GE) then
+		if args_len < 2 then
+			return false
+		end
+		local p0, ok0 = _se_child_int(st, argp[args_off as usize])
+		if not ok0 then
+			return false
+		end
+		local res: u32 = 1
+		local i: u32 = 1
+		while i < args_len do
+			local pi, oki = _se_child_int(st, argp[(args_off + i) as usize])
+			if not oki then
+				return false
+			end
+			local c = bn.bi_cmp(p0, pi)
+			local hold = false
+			if op == abi.ARITH_OP_LT then
+				hold = c < 0
+			elseif op == abi.ARITH_OP_LE then
+				hold = c <= 0
+			elseif op == abi.ARITH_OP_GT then
+				hold = c > 0
+			else
+				hold = c >= 0
+			end
+			if not hold then
+				res = 0
+				break
+			end
+			p0 = pi
+			i = i + 1
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = res as u64
+		return true
+	end
+	return false
+end
+
+// ============================================================================
+// String & RegLan Operation Evaluation
+// ============================================================================
+
+function _se_eval_str_op(st: *StrEvalState, tid: u32, op: u32, args_off: u32, args_len: u32, aux2: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local nd = nodes[tid as usize]
+	local sk = _se_sort_kind(st, nd.sort)
+	if sk == abi.ID_NONE then
+		return false
+	end
+	local argp = st.*.term_args as *const u32
+	local alloc = st.*.alloc as *seg.SegAlloc
+
+	if op == abi.STR_OP_CONCAT then
+		if sk ~= abi.SORT_STRING then
+			return false
+		end
+		if args_len < 1 then
+			return false
+		end
+		local total: u64 = 0
+		local i: u32 = 0
+		while i < args_len do
+			local sp: u64 = 0
+			local sl: u32 = 0
+			if not _se_child_str(st, argp[(args_off + i) as usize], &sp, &sl) then
+				return false
+			end
+			total = total + (sl as u64)
+			if total > 0xffffffff then
+				return false
+			end
+			i = i + 1
+		end
+		if total == 0 then
+			_se_str_empty(st, tid)
+			return true
+		end
+		local p = seg.seg_alloc(alloc, (total as usize) * 4)
+		if (p as u64) == 0 then
+			return false
+		end
+		local dst = p as *u32
+		local pos: u32 = 0
+		i = 0
+		while i < args_len do
+			local sp: u64 = 0
+			local sl: u32 = 0
+			if not _se_child_str(st, argp[(args_off + i) as usize], &sp, &sl) then
+				seg.seg_free(alloc, p)
+				return false
+			end
+			local src = sp as *const u32
+			local j: u32 = 0
+			while j < sl do
+				dst[(pos + j) as usize] = src[j as usize]
+				j = j + 1
+			end
+			pos = pos + sl
+			i = i + 1
+		end
+		local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+		vp.ptr = p as u64
+		vp.len = total as u32
+		vp.cap = total as u32
+		return true
+	elseif op == abi.STR_OP_LEN then
+		if sk ~= abi.SORT_INT then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		_se_set_int_u32(st, tid, sl)
+		return true
+	elseif op == abi.STR_OP_AT then
+		if sk ~= abi.SORT_STRING then
+			return false
+		end
+		if args_len ~= 2 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		local ib, oki = _se_child_int(st, argp[(args_off + 1) as usize])
+		if not oki then
+			return false
+		end
+		local idx, iok = _se_bi_index_bounded(ib, sl, false)
+		if not iok then
+			_se_str_empty(st, tid)
+			return true
+		end
+		local src = sp as *const u32
+		return _se_put_one(st, tid, src[idx as usize])
+	elseif op == abi.STR_OP_SUBSTR then
+		if sk ~= abi.SORT_STRING then
+			return false
+		end
+		if args_len ~= 3 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		local ib_i, oki = _se_child_int(st, argp[(args_off + 1) as usize])
+		local ib_n, okn = _se_child_int(st, argp[(args_off + 2) as usize])
+		if (not oki) or (not okn) then
+			return false
+		end
+		local idx, iok = _se_bi_index_bounded(ib_i, sl, false)
+		if not iok then
+			_se_str_empty(st, tid)
+			return true
+		end
+		if ib_n.*.sign <= 0 then
+			_se_str_empty(st, tid)
+			return true
+		end
+		local rem = sl - idx
+		local take: u32 = rem
+		if ib_n.*.len == 0 then
+			if ib_n.*.val < (rem as u64) then
+				take = ib_n.*.val as u32
+			end
+		end
+		local src = sp as *const u32
+		return _se_put_str(st, tid, &src[idx as usize], take)
+	elseif (op == abi.STR_OP_PREFIXOF) or (op == abi.STR_OP_SUFFIXOF) or (op == abi.STR_OP_CONTAINS) then
+		if sk ~= abi.SORT_BOOL then
+			return false
+		end
+		if args_len ~= 2 then
+			return false
+		end
+		local pptr: u64 = 0
+		local plen: u32 = 0
+		local sptr: u64 = 0
+		local slen: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &pptr, &plen) then
+			return false
+		end
+		if not _se_child_str(st, argp[(args_off + 1) as usize], &sptr, &slen) then
+			return false
+		end
+		local res: u32 = 0
+		if op == abi.STR_OP_PREFIXOF then
+			if plen <= slen then
+				local ok = true
+				local pp = pptr as *const u32
+				local ss = sptr as *const u32
+				local i: u32 = 0
+				while i < plen do
+					if pp[i as usize] ~= ss[i as usize] then
+						ok = false
+						break
+					end
+					i = i + 1
+				end
+				if ok then
+					res = 1
+				end
+			end
+		elseif op == abi.STR_OP_SUFFIXOF then
+			if plen <= slen then
+				local ok = true
+				local pp = pptr as *const u32
+				local ss = sptr as *const u32
+				local off = slen - plen
+				local i: u32 = 0
+				while i < plen do
+					if pp[i as usize] ~= ss[(off + i) as usize] then
+						ok = false
+						break
+					end
+					i = i + 1
+				end
+				if ok then
+					res = 1
+				end
+			end
+		else
+			if slen == 0 then
+				res = 1
+			else
+				local found_idx, found = _se_find_sub(pptr as *const u32, plen, sptr as *const u32, slen, 0)
+				local _ = found_idx
+				if found then
+					res = 1
+				end
+			end
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = res as u64
+		return true
+	elseif op == abi.STR_OP_INDEXOF then
+		if sk ~= abi.SORT_INT then
+			return false
+		end
+		if args_len ~= 3 then
+			return false
+		end
+		local sptr: u64 = 0
+		local slen: u32 = 0
+		local tptr: u64 = 0
+		local tlen: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sptr, &slen) then
+			return false
+		end
+		if not _se_child_str(st, argp[(args_off + 1) as usize], &tptr, &tlen) then
+			return false
+		end
+		local ib, oki = _se_child_int(st, argp[(args_off + 2) as usize])
+		if not oki then
+			return false
+		end
+		local idx, iok = _se_bi_index_bounded(ib, slen, true)
+		if not iok then
+			_se_set_int_neg1(st, tid)
+			return true
+		end
+		if tlen == 0 then
+			_se_set_int_u32(st, tid, idx)
+			return true
+		end
+		local found_idx, found = _se_find_sub(sptr as *const u32, slen, tptr as *const u32, tlen, idx)
+		if found then
+			_se_set_int_u32(st, tid, found_idx)
+		else
+			_se_set_int_neg1(st, tid)
+		end
+		return true
+	elseif op == abi.STR_OP_REPLACE then
+		if sk ~= abi.SORT_STRING then
+			return false
+		end
+		if args_len ~= 3 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		local tp: u64 = 0
+		local tl: u32 = 0
+		local up: u64 = 0
+		local ul: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		if not _se_child_str(st, argp[(args_off + 1) as usize], &tp, &tl) then
+			return false
+		end
+		if not _se_child_str(st, argp[(args_off + 2) as usize], &up, &ul) then
+			return false
+		end
+		if tl == 0 then
+			return _se_put_two(st, tid, up as *const u32, ul, sp as *const u32, sl)
+		end
+		local found_idx, found = _se_find_sub(sp as *const u32, sl, tp as *const u32, tl, 0)
+		if not found then
+			return _se_put_str(st, tid, sp as *const u32, sl)
+		end
+		local k = found_idx
+		local total = ((k as u64) + (ul as u64)) + ((sl - k - tl) as u64)
+		if total > 0xffffffff then
+			return false
+		end
+		if total == 0 then
+			_se_str_empty(st, tid)
+			return true
+		end
+		local p = seg.seg_alloc(alloc, (total as usize) * 4)
+		if (p as u64) == 0 then
+			return false
+		end
+		local dst = p as *u32
+		local pos: u32 = 0
+		local ss = sp as *const u32
+		local uu = up as *const u32
+		local i: u32 = 0
+		while i < k do
+			dst[pos as usize] = ss[i as usize]
+			pos = pos + 1
+			i = i + 1
+		end
+		i = 0
+		while i < ul do
+			dst[pos as usize] = uu[i as usize]
+			pos = pos + 1
+			i = i + 1
+		end
+		i = k + tl
+		while i < sl do
+			dst[pos as usize] = ss[i as usize]
+			pos = pos + 1
+			i = i + 1
+		end
+		local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+		vp.ptr = p as u64
+		vp.len = total as u32
+		vp.cap = total as u32
+		return true
+	elseif (op == abi.STR_OP_LT) or (op == abi.STR_OP_LE) then
+		if sk ~= abi.SORT_BOOL then
+			return false
+		end
+		if args_len < 2 then
+			return false
+		end
+		local res: u32 = 1
+		local prev_p: u64 = 0
+		local prev_l: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &prev_p, &prev_l) then
+			return false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local cur_p: u64 = 0
+			local cur_l: u32 = 0
+			if not _se_child_str(st, argp[(args_off + i) as usize], &cur_p, &cur_l) then
+				return false
+			end
+			local c = _se_str_cmp(prev_p as *const u32, prev_l, cur_p as *const u32, cur_l)
+			local hold = false
+			if op == abi.STR_OP_LT then
+				hold = c < 0
+			else
+				hold = c <= 0
+			end
+			if not hold then
+				res = 0
+				break
+			end
+			prev_p = cur_p
+			prev_l = cur_l
+			i = i + 1
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = res as u64
+		return true
+	elseif op == abi.STR_OP_TO_INT then
+		if sk ~= abi.SORT_INT then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		if sl == 0 then
+			_se_set_int_neg1(st, tid)
+			return true
+		end
+		local src = sp as *const u32
+		local i: u32 = 0
+		while i < sl do
+			local cp = src[i as usize]
+			if (cp < 48) or (cp > 57) then
+				_se_set_int_neg1(st, tid)
+				return true
+			end
+			i = i + 1
+		end
+		local tb = seg.seg_alloc(alloc, sl as usize)
+		if (tb as u64) == 0 then
+			return false
+		end
+		local buf = tb as *u8
+		i = 0
+		while i < sl do
+			buf[i as usize] = src[i as usize] as u8
+			i = i + 1
+		end
+		local dst = &(st.*.memo_bi as *abi.BigInt)[tid as usize]
+		local okp = bn.bi_parse_dec(alloc, dst, buf, sl as usize)
+		seg.seg_free(alloc, tb)
+		return okp
+	elseif op == abi.STR_OP_FROM_INT then
+		if sk ~= abi.SORT_STRING then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		local ib, oki = _se_child_int(st, argp[args_off as usize])
+		if not oki then
+			return false
+		end
+		if ib.*.sign < 0 then
+			_se_str_empty(st, tid)
+			return true
+		end
+		local tmp: abi.OutBuf
+		hsh.out_init(&tmp, alloc)
+		local okf = bn.bi_fmt_abs(alloc, ib, &tmp)
+		if not okf then
+			hsh.out_free(&tmp)
+			return false
+		end
+		if tmp.len > 0xffffffff then
+			hsh.out_free(&tmp)
+			return false
+		end
+		local nlen = tmp.len as u32
+		if nlen == 0 then
+			hsh.out_free(&tmp)
+			_se_str_empty(st, tid)
+			return true
+		end
+		local p = seg.seg_alloc(alloc, (nlen as usize) * 4)
+		if (p as u64) == 0 then
+			hsh.out_free(&tmp)
+			return false
+		end
+		local dst = p as *u32
+		local bytes = tmp.data as *const u8
+		local i: u32 = 0
+		while i < nlen do
+			dst[i as usize] = bytes[i as usize] as u32
+			i = i + 1
+		end
+		hsh.out_free(&tmp)
+		local vp = &(st.*.memo_str as *StrVal)[tid as usize]
+		vp.ptr = p as u64
+		vp.len = nlen
+		vp.cap = nlen
+		return true
+	elseif op == abi.STR_OP_TO_CODE then
+		if sk ~= abi.SORT_INT then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		if sl ~= 1 then
+			_se_set_int_neg1(st, tid)
+			return true
+		end
+		local src = sp as *const u32
+		_se_set_int_u32(st, tid, src[0])
+		return true
+	elseif op == abi.STR_OP_FROM_CODE then
+		if sk ~= abi.SORT_STRING then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		local ib, oki = _se_child_int(st, argp[args_off as usize])
+		if not oki then
+			return false
+		end
+		local cp, cok = _se_bi_index_bounded(ib, abi.STR_MAX_CHAR, true)
+		if not cok then
+			_se_str_empty(st, tid)
+			return true
+		end
+		return _se_put_one(st, tid, cp)
+	elseif op == abi.STR_OP_IS_DIGIT then
+		if sk ~= abi.SORT_BOOL then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		local res: u32 = 0
+		if sl == 1 then
+			local src = sp as *const u32
+			local cp = src[0]
+			if (cp >= 48) and (cp <= 57) then
+				res = 1
+			end
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = res as u64
+		return true
+	elseif op == abi.STR_OP_IN_RE then
+		if sk ~= abi.SORT_BOOL then
+			return false
+		end
+		if args_len ~= 2 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		local rid: u32 = 0
+		if not _se_child_re(st, argp[(args_off + 1) as usize], &rid) then
+			return false
+		end
+		local matches, mok = _re_matches(st, rid, sp as *const u32, sl)
+		if not mok then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		if matches then
+			out.* = 1
+		else
+			out.* = 0
+		end
+		return true
+	elseif op == abi.STR_OP_TO_RE then
+		if sk ~= abi.SORT_REGLAN then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		local sp: u64 = 0
+		local sl: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &sp, &sl) then
+			return false
+		end
+		local rid, rok = _re_from_string(st, sp as *const u32, sl)
+		if not rok then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = rid as u64
+		return true
+	elseif (op == abi.STR_OP_RE_NONE) or (op == abi.STR_OP_RE_ALL) or (op == abi.STR_OP_RE_ALLCHAR) then
+		if sk ~= abi.SORT_REGLAN then
+			return false
+		end
+		if args_len ~= 0 then
+			return false
+		end
+		if not _re_ensure_init(st) then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		if op == abi.STR_OP_RE_NONE then
+			out.* = RE_ID_NONE as u64
+		elseif op == abi.STR_OP_RE_ALL then
+			out.* = st.*.re_all as u64
+		else
+			out.* = st.*.re_allchar as u64
+		end
+		return true
+	elseif (op == abi.STR_OP_RE_CONCAT) or (op == abi.STR_OP_RE_UNION) or (op == abi.STR_OP_RE_INTER) then
+		if sk ~= abi.SORT_REGLAN then
+			return false
+		end
+		if args_len < 1 then
+			return false
+		end
+		if not _re_ensure_init(st) then
+			return false
+		end
+		local acc: u32 = 0
+		if not _se_child_re(st, argp[args_off as usize], &acc) then
+			return false
+		end
+		local i: u32 = 1
+		while i < args_len do
+			local ri: u32 = 0
+			if not _se_child_re(st, argp[(args_off + i) as usize], &ri) then
+				return false
+			end
+			local nr: u32 = 0
+			local ok = false
+			if op == abi.STR_OP_RE_CONCAT then
+				local rr, o1 = _re_intern(st, RE_CONCAT, acc, ri)
+				nr = rr
+				ok = o1
+			elseif op == abi.STR_OP_RE_UNION then
+				local rr, o2 = _re_intern(st, RE_UNION, acc, ri)
+				nr = rr
+				ok = o2
+			else
+				local rr, o3 = _re_intern(st, RE_INTER, acc, ri)
+				nr = rr
+				ok = o3
+			end
+			if not ok then
+				return false
+			end
+			acc = nr
+			i = i + 1
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = acc as u64
+		return true
+	elseif (op == abi.STR_OP_RE_COMP) or (op == abi.STR_OP_RE_STAR) or (op == abi.STR_OP_RE_PLUS) or (op == abi.STR_OP_RE_OPT) then
+		if sk ~= abi.SORT_REGLAN then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		if not _re_ensure_init(st) then
+			return false
+		end
+		local ra: u32 = 0
+		if not _se_child_re(st, argp[args_off as usize], &ra) then
+			return false
+		end
+		local res: u32 = 0
+		if op == abi.STR_OP_RE_COMP then
+			local rr, ok1 = _re_intern(st, RE_COMP, ra, 0)
+			if not ok1 then
+				return false
+			end
+			res = rr
+		elseif op == abi.STR_OP_RE_STAR then
+			local rr, ok2 = _re_intern(st, RE_STAR, ra, 0)
+			if not ok2 then
+				return false
+			end
+			res = rr
+		elseif op == abi.STR_OP_RE_PLUS then
+			local sr, oks = _re_intern(st, RE_STAR, ra, 0)
+			if not oks then
+				return false
+			end
+			local rr, okc = _re_intern(st, RE_CONCAT, ra, sr)
+			if not okc then
+				return false
+			end
+			res = rr
+		else
+			local rr, oku = _re_intern(st, RE_UNION, RE_ID_EPS, ra)
+			if not oku then
+				return false
+			end
+			res = rr
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = res as u64
+		return true
+	elseif op == abi.STR_OP_RE_DIFF then
+		if sk ~= abi.SORT_REGLAN then
+			return false
+		end
+		if args_len ~= 2 then
+			return false
+		end
+		if not _re_ensure_init(st) then
+			return false
+		end
+		local ra: u32 = 0
+		local rb: u32 = 0
+		if not _se_child_re(st, argp[args_off as usize], &ra) then
+			return false
+		end
+		if not _se_child_re(st, argp[(args_off + 1) as usize], &rb) then
+			return false
+		end
+		local cb, okc = _re_intern(st, RE_COMP, rb, 0)
+		if not okc then
+			return false
+		end
+		local res, okd = _re_intern(st, RE_INTER, ra, cb)
+		if not okd then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = res as u64
+		return true
+	elseif op == abi.STR_OP_RE_RANGE then
+		if sk ~= abi.SORT_REGLAN then
+			return false
+		end
+		if args_len ~= 2 then
+			return false
+		end
+		if not _re_ensure_init(st) then
+			return false
+		end
+		local p1: u64 = 0
+		local l1: u32 = 0
+		local p2: u64 = 0
+		local l2: u32 = 0
+		if not _se_child_str(st, argp[args_off as usize], &p1, &l1) then
+			return false
+		end
+		if not _se_child_str(st, argp[(args_off + 1) as usize], &p2, &l2) then
+			return false
+		end
+		local res: u32 = RE_ID_NONE
+		if (l1 == 1) and (l2 == 1) then
+			local a1 = p1 as *const u32
+			local a2 = p2 as *const u32
+			local lo = a1[0]
+			local hi = a2[0]
+			if lo <= hi then
+				local rr, okr = _re_intern(st, RE_RANGE, lo, hi)
+				if not okr then
+					return false
+				end
+				res = rr
+			end
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = res as u64
+		return true
+	elseif op == abi.STR_OP_RE_POWER then
+		if sk ~= abi.SORT_REGLAN then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		if not _re_ensure_init(st) then
+			return false
+		end
+		local ra: u32 = 0
+		if not _se_child_re(st, argp[args_off as usize], &ra) then
+			return false
+		end
+		local res, okp = _re_pow(st, ra, aux2 as u64)
+		if not okp then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = res as u64
+		return true
+	elseif op == abi.STR_OP_RE_LOOP then
+		if sk ~= abi.SORT_REGLAN then
+			return false
+		end
+		if args_len ~= 1 then
+			return false
+		end
+		if not _re_ensure_init(st) then
+			return false
+		end
+		local ra: u32 = 0
+		if not _se_child_re(st, argp[args_off as usize], &ra) then
+			return false
+		end
+		local lo = nd.sym
+		local hi = aux2
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		if lo > hi then
+			out.* = RE_ID_NONE as u64
+			return true
+		end
+		local p_lo, ok1 = _re_pow(st, ra, lo as u64)
+		if not ok1 then
+			return false
+		end
+		local opt, ok2 = _re_intern(st, RE_UNION, RE_ID_EPS, ra)
+		if not ok2 then
+			return false
+		end
+		local p_rest, ok3 = _re_pow(st, opt, (hi - lo) as u64)
+		if not ok3 then
+			return false
+		end
+		local res, ok4 = _re_intern(st, RE_CONCAT, p_lo, p_rest)
+		if not ok4 then
+			return false
+		end
+		out.* = res as u64
+		return true
+	end
+	return false
+end
+
+function _se_finish_node(st: *StrEvalState, tid: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local nd = nodes[tid as usize]
+	local kind = nd.kind
+	if (kind == abi.EXPR_NOT) or (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) or (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+		if _se_sort_kind(st, nd.sort) ~= abi.SORT_BOOL then
+			return false
+		end
+		return _se_eval_bool_conn(st, tid, kind, nd.args_off, nd.args_len)
+	elseif kind == abi.EXPR_ITE then
+		return _se_eval_ite(st, tid, nd.args_off, nd.args_len)
+	elseif kind == abi.EXPR_APPLY then
+		if (nd.aux >= abi.ARITH_OP_MIN) and (nd.aux <= abi.ARITH_OP_MAX) then
+			return _se_eval_arith(st, tid, nd.aux, nd.args_off, nd.args_len)
+		end
+		if (nd.aux >= abi.STR_OP_MIN) and (nd.aux <= abi.STR_OP_MAX) then
+			return _se_eval_str_op(st, tid, nd.aux, nd.args_off, nd.args_len, nd.aux2)
+		end
+		return false
+	end
+	return false
+end
+
+// ============================================================================
+// Iterative AST Evaluator Core
+// ============================================================================
+
+function _se_reserve_work(st: *StrEvalState, need: u32): bool
+	if need <= st.*.work_cap then
+		return true
+	end
+	local cap: u64 = st.*.work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		if cap > 0x3fffffff then
+			return false
+		end
+		cap = cap * 2
+	end
+	local bytes = cap * (sizeof(StrWorkFrame) as u64)
+	local p = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.work as *u8, bytes as usize)
+	if (p as u64) == 0 then
+		return false
+	end
+	st.*.work = p as u64
+	st.*.work_cap = cap as u32
+	return true
+end
+
+function _se_push(st: *StrEvalState, tid: u32): bool
+	if st.*.work_len == 0xffffffff then
+		return false
+	end
+	local need = st.*.work_len + 1
+	if not _se_reserve_work(st, need) then
+		return false
+	end
+	local frames = st.*.work as *StrWorkFrame
+	local idx = st.*.work_len as usize
+	frames[idx].tid = tid
+	frames[idx].phase = 0
+	frames[idx].next = 0
+	frames[idx].args_off = 0
+	frames[idx].args_len = 0
+	frames[idx]._pad = 0
+	st.*.work_len = need
+	return true
+end
+
+function _se_eval_leaf(st: *StrEvalState, tid: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local nd = nodes[tid as usize]
+	local kind = nd.kind
+	local sk = _se_sort_kind(st, nd.sort)
+	if sk == abi.ID_NONE then
+		return false
+	end
+	if kind == abi.EXPR_TRUE then
+		if sk ~= abi.SORT_BOOL then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = 1
+		return true
+	elseif kind == abi.EXPR_FALSE then
+		if sk ~= abi.SORT_BOOL then
+			return false
+		end
+		local out = &(st.*.memo_scalar as *u64)[tid as usize]
+		out.* = 0
+		return true
+	elseif kind == abi.EXPR_CONST then
+		if sk == abi.SORT_BOOL then
+			local v, ok = _se_lookup_bool(st, tid)
+			if not ok then
+				return false
+			end
+			local out = &(st.*.memo_scalar as *u64)[tid as usize]
+			out.* = v as u64
+			return true
+		elseif sk == abi.SORT_INT then
+			return _se_load_int_const(st, tid)
+		elseif sk == abi.SORT_STRING then
+			return _se_load_str_const(st, tid)
+		end
+		return false
+	elseif kind == abi.EXPR_NUMERAL then
+		if sk ~= abi.SORT_INT then
+			return false
+		end
+		return _se_load_numeral(st, tid, nd.sym)
+	elseif kind == abi.EXPR_STRING_LIT then
+		if sk ~= abi.SORT_STRING then
+			return false
+		end
+		return _se_load_string_lit(st, tid, nd.sym)
+	end
+	return false
+end
+
+function _se_eval_root(st: *StrEvalState, root: u32): bool
+	if root >= st.*.terms_len then
+		return false
+	end
+	st.*.work_len = 0
+	if not _se_push(st, root) then
+		return false
+	end
+	while st.*.work_len > 0 do
+		local top = st.*.work_len - 1
+		local frames = st.*.work as *StrWorkFrame
+		local tid = frames[top as usize].tid
+		local phase = frames[top as usize].phase
+		if phase == 0 then
+			local states = st.*.memo_state as *u8
+			local cs = states[tid as usize]
+			if cs == 2 then
+				st.*.work_len = top
+				continue
+			end
+			if cs == 1 then
+				st.*.work_len = 0
+				return false
+			end
+			local nodes = st.*.terms as *const abi.TermNode
+			local nd = nodes[tid as usize]
+			local kind = nd.kind
+			local is_leaf = false
+			if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) or (kind == abi.EXPR_CONST) or (kind == abi.EXPR_NUMERAL) or (kind == abi.EXPR_STRING_LIT) then
+				if nd.args_len ~= 0 then
+					st.*.work_len = 0
+					return false
+				end
+				is_leaf = true
+			elseif (kind == abi.EXPR_NOT) or (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) or (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) or (kind == abi.EXPR_ITE) then
+				// Shape and child sorts validated during finish.
+			elseif kind == abi.EXPR_APPLY then
+				local supported = ((nd.aux >= abi.ARITH_OP_MIN) and (nd.aux <= abi.ARITH_OP_MAX)) or ((nd.aux >= abi.STR_OP_MIN) and (nd.aux <= abi.STR_OP_MAX))
+				if not supported then
+					st.*.work_len = 0
+					return false
+				end
+			else
+				st.*.work_len = 0
+				return false
+			end
+			if is_leaf then
+				if not _se_eval_leaf(st, tid) then
+					st.*.work_len = 0
+					return false
+				end
+				(st.*.memo_state as *u8)[tid as usize] = 2
+				st.*.work_len = top
+				continue
+			end
+			if ((nd.args_off as u64) + (nd.args_len as u64)) > (st.*.term_args_len as u64) then
+				st.*.work_len = 0
+				return false
+			end
+			if (nd.args_len > 0) and (st.*.term_args == 0) then
+				st.*.work_len = 0
+				return false
+			end
+			states[tid as usize] = 1
+			frames[top as usize].phase = 1
+			frames[top as usize].next = 0
+			frames[top as usize].args_off = nd.args_off
+			frames[top as usize].args_len = nd.args_len
+			continue
+		end
+		local args_off = frames[top as usize].args_off
+		local args_len = frames[top as usize].args_len
+		local next_idx = frames[top as usize].next
+		if next_idx < args_len then
+			frames[top as usize].next = next_idx + 1
+			local argp = st.*.term_args as *const u32
+			local cid = argp[(args_off + next_idx) as usize]
+			if cid >= st.*.terms_len then
+				st.*.work_len = 0
+				return false
+			end
+			local cs = (st.*.memo_state as *const u8)[cid as usize]
+			if cs == 2 then
+				continue
+			end
+			if cs == 1 then
+				st.*.work_len = 0
+				return false
+			end
+			if not _se_push(st, cid) then
+				st.*.work_len = 0
+				return false
+			end
+			continue
+		end
+		if not _se_finish_node(st, tid) then
+			st.*.work_len = 0
+			return false
+		end
+		(st.*.memo_state as *u8)[tid as usize] = 2
+		st.*.work_len = top
+	end
+	local final_state = (st.*.memo_state as *const u8)[root as usize]
+	return final_state == 2
+end
+
+// ============================================================================
+// Public Verification & Formatting Exports
+// ============================================================================
+
+export function verify_str_assertions(actx: *const abi.AstContext, mv: *const abi.StrModelView, asserts: *const u32, asserts_len: u32, alloc: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	local st: StrEvalState
+	_se_state_init(&st, actx, mv, alloc)
+	if not _se_validate_inputs(&st) then
+		_se_state_destroy(&st)
+		return false
+	end
+	if asserts_len == 0 then
+		_se_state_destroy(&st)
+		return true
+	end
+	if (asserts as u64) == 0 then
+		_se_state_destroy(&st)
+		return false
+	end
+	if (st.terms_len == 0) or (st.terms == 0) then
+		_se_state_destroy(&st)
+		return false
+	end
+	if not _se_ensure_buffers(&st) then
+		_se_state_destroy(&st)
+		return false
+	end
+	local result = true
+	local i: u32 = 0
+	while i < asserts_len do
+		local root = asserts[i as usize]
+		if root >= st.terms_len then
+			result = false
+			break
+		end
+		if _se_tid_sort_kind(&st, root) ~= abi.SORT_BOOL then
+			result = false
+			break
+		end
+		if not _se_eval_root(&st, root) then
+			result = false
+			break
+		end
+		local v = (st.memo_scalar as *const u64)[root as usize]
+		if v ~= 1 then
+			result = false
+			break
+		end
+		i = i + 1
+	end
+	_se_state_destroy(&st)
+	return result
+end
+
+export function eval_str_format(actx: *const abi.AstContext, mv: *const abi.StrModelView, root: u32, out: *abi.OutBuf, alloc: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((out as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	if root >= actx.*.terms_len then
+		return false
+	end
+	local st: StrEvalState
+	_se_state_init(&st, actx, mv, alloc)
+	if not _se_validate_inputs(&st) then
+		_se_state_destroy(&st)
+		return false
+	end
+	if not _se_ensure_buffers(&st) then
+		_se_state_destroy(&st)
+		return false
+	end
+	local ok_eval = _se_eval_root(&st, root)
+	if not ok_eval then
+		_se_state_destroy(&st)
+		return false
+	end
+	local rk = _se_tid_sort_kind(&st, root)
+	local result = false
+	if rk == abi.SORT_BOOL then
+		local v = (st.memo_scalar as *const u64)[root as usize]
+		if v <= 1 then
+			local s_true = "true"
+			local s_false = "false"
+			if v ~= 0 then
+				result = hsh.out_cstr(out, &s_true[0])
+			else
+				result = hsh.out_cstr(out, &s_false[0])
+			end
+		end
+	elseif rk == abi.SORT_INT then
+		local bis = st.memo_bi as *const abi.BigInt
+		local bi = &bis[root as usize]
+		if bi.*.sign >= 0 then
+			result = bn.bi_fmt_abs(alloc, bi, out)
+		else
+			local s_neg = "(- "
+			if hsh.out_cstr(out, &s_neg[0]) then
+				if bn.bi_fmt_abs(alloc, bi, out) then
+					result = hsh.out_byte(out, 41)
+				end
+			end
+		end
+	elseif rk == abi.SORT_STRING then
+		local strs = st.memo_str as *const StrVal
+		local v = strs[root as usize]
+		if (v.len == 0) or (v.ptr ~= 0) then
+			result = fmt_smt_str_chars(v.ptr as *const u32, v.len, out)
+		end
+	end
+	_se_state_destroy(&st)
+	return result
+end
+
+end

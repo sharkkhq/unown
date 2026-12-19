@@ -18,6 +18,7 @@ import "build/asm/unown/smt2/lexer.asm" as lexer
 import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/proof/fp_eval.asm" as fpeval
 import "build/asm/unown/proof/dt_eval.asm" as dteval
+import "build/asm/unown/proof/str_eval.asm" as streval
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/sat/cdcl.asm" as cdcl
 import "build/asm/unown/sat/dimacs.asm" as dimacs
@@ -29,6 +30,7 @@ import "build/asm/unown/theory/fp_blast.asm" as fpb
 import "build/asm/unown/theory/array.asm" as tarr
 import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
+import "build/asm/unown/theory/str.asm" as tstr
 import "build/asm/unown/smt2/session.asm" as smtsess
 import "build/asm/unown/smt2/parser.asm" as smtparse
 import "build/asm/cli/main.asm" as climain
@@ -62,6 +64,8 @@ emit drat.text
 emit fpeval.text
 emit dteval.text
 emit dteval.rodata
+emit streval.text
+emit streval.rodata
 emit mchk.text
 emit cdcl.text
 emit dimacs.text
@@ -75,6 +79,7 @@ emit tarr.rodata
 emit tarith.text
 emit nlapoly.text
 emit nlapoly.rodata
+emit tstr.text
 emit smtsess.text
 emit smtsess.rodata
 emit smtparse.text

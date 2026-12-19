@@ -19,6 +19,7 @@ import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/sat/cdcl.asm" as sat
 import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/proof/dt_eval.asm" as dteval
+import "build/asm/unown/proof/str_eval.asm" as streval
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/theory/bus.asm" as tbus
 import "build/asm/unown/theory/dt.asm" as tdt
@@ -27,6 +28,7 @@ import "build/asm/unown/theory/fp_blast.asm" as fpb
 import "build/asm/unown/theory/array.asm" as tarr
 import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
+import "build/asm/unown/theory/str.asm" as tstr
 
 const MAX_ITEMS: u32 = 0x1fffffff
 const SAT_TRUE_LIT: u32 = 0
@@ -239,6 +241,18 @@ export function init(sess: *abi.SmtSession, alloc: *seg.SegAlloc, out: *abi.OutB
 	end
 	sess.*.arith = arith_ptr as u64
 
+	local str_ptr = seg.seg_alloc(alloc, sizeof(abi.StrState))
+	if (str_ptr as u64) == 0 then
+		destroy(sess)
+		return false
+	end
+	if not tstr.init(str_ptr as *abi.StrState, alloc, actx) then
+		seg.seg_free(alloc, str_ptr)
+		destroy(sess)
+		return false
+	end
+	sess.*.str_st = str_ptr as u64
+
 	if not _init_sat_const(sess) then
 		destroy(sess)
 		return false
@@ -378,6 +392,10 @@ export function destroy(sess: *abi.SmtSession)
 		tarith.destroy(sess.*.arith as *abi.ArithState)
 		seg.seg_free(a, sess.*.arith as *u8)
 	end
+	if sess.*.str_st ~= 0 then
+		tstr.destroy(sess.*.str_st as *abi.StrState)
+		seg.seg_free(a, sess.*.str_st as *u8)
+	end
 	if sess.*.arr ~= 0 then
 		tarr.destroy(sess.*.arr as *abi.ArrState)
 		seg.seg_free(a, sess.*.arr as *u8)
@@ -467,6 +485,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	sess.*.non_arith_cnt = 0
 	sess.*.non_fp_cnt = 0
 	sess.*.non_dt_cnt = 0
+	sess.*.non_str_cnt = 0
 	sess.*.encoded_trail_len = 0
 	sess.*.last_assumps_len = 0
 	sess.*.last_status = abi.STATUS_UNKNOWN
@@ -511,6 +530,9 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	if sess.*.arith ~= 0 then
 		_free_nla_alg(sess)
 		tarith.reset(sess.*.arith as *abi.ArithState)
+	end
+	if sess.*.str_st ~= 0 then
+		tstr.reset(sess.*.str_st as *abi.StrState)
 	end
 	_free_drat(sess)
 	sat.destroy(sctx)
@@ -2718,6 +2740,8 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 		arr[idx].dt_sorts_len = actx_p.*.dt_sorts_len
 		arr[idx].dt_ctors_len = actx_p.*.dt_ctors_len
 		arr[idx].dt_sels_len = actx_p.*.dt_sels_len
+		arr[idx].non_str_cnt = sess.*.non_str_cnt
+		arr[idx]._pad_sf3 = 0
 		sess.*.scopes_len = idx + 1
 		i = i + 1
 	end
@@ -2758,6 +2782,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		sess.*.non_arith_cnt = fr.non_arith_cnt
 		sess.*.non_fp_cnt = fr.non_fp_cnt
 		sess.*.non_dt_cnt = fr.non_dt_cnt
+		sess.*.non_str_cnt = fr.non_str_cnt
 		ast.dt_rollback(actx_m, fr.dt_sorts_len, fr.dt_ctors_len, fr.dt_sels_len)
 
 		// Unwind term_to_lit entries created inside the popped scope (prevents stale deactivated Tseitin vars!)
@@ -2772,6 +2797,9 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		end
 
 		_free_nla_alg(sess)
+		if sess.*.str_st ~= 0 then
+			tstr.reset(sess.*.str_st as *abi.StrState)
+		end
 		tarith.pop(arith_st)
 		tarr.pop(arr_st)
 		tdt.pop(dt_st)
@@ -2872,6 +2900,9 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	if sess.*.dt ~= 0 then
 		tdt.invalidate_model(sess.*.dt as *abi.DtState)
 	end
+	if sess.*.str_st ~= 0 then
+		tstr.invalidate_model(sess.*.str_st as *abi.StrState)
+	end
 
 	if not ast.term_is_pure_bool(actx, tid) then
 		sess.*.non_bool_cnt = sess.*.non_bool_cnt + 1
@@ -2882,6 +2913,7 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	local is_arith = ast.term_is_pure_arith(actx, tid)
 	local is_fp = ast.term_is_pure_fp(actx, tid)
 	local is_dt = ast.term_is_pure_dt(actx, tid)
+	local is_str = ast.term_is_pure_str(actx, tid)
 	if not is_uf then
 		sess.*.non_uf_cnt = sess.*.non_uf_cnt + 1
 	end
@@ -2900,7 +2932,24 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	if not is_dt then
 		sess.*.non_dt_cnt = sess.*.non_dt_cnt + 1
 	end
+	if not is_str then
+		sess.*.non_str_cnt = sess.*.non_str_cnt + 1
+	end
 	if (not is_uf) and (not is_abv) and (not is_arith) and (not is_fp) and (not is_dt) then
+		if name_sym ~= abi.ID_NONE then
+			// Record named marker so QF_SLIA check-sat knows :named assertions exist (fail-closed on get-unsat-core)
+			if not _grow_arr(a, &sess.*.named, &sess.*.named_cap, sess.*.named_len + 1, sizeof(abi.NamedAssert)) then
+				sess.*.oom = 1
+				return false
+			end
+			local narr_s = sess.*.named as *abi.NamedAssert
+			local nidx_s = sess.*.named_len
+			narr_s[nidx_s].sym = name_sym
+			narr_s[nidx_s].term = tid
+			narr_s[nidx_s].act_lit = abi.LIT_NONE
+			narr_s[nidx_s].encoded = 0
+			sess.*.named_len = nidx_s + 1
+		end
 		return true
 	end
 	if (sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0) then
@@ -2969,14 +3018,17 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 	if sess.*.dt ~= 0 then
 		tdt.invalidate_model(sess.*.dt as *abi.DtState)
 	end
+	if sess.*.str_st ~= 0 then
+		tstr.invalidate_model(sess.*.str_st as *abi.StrState)
+	end
 
-	if (sess.*.oom ~= 0) or ((sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0)) then
+	if (sess.*.oom ~= 0) or ((sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0) and (sess.*.non_str_cnt > 0)) then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
 	end
 
-	// Check every assumption is Bool-sorted and fits pure Bool, QF_BV, QF_ABV, QF_FP/FPBV/ABVFP, QF_LRA/LIA/NRA/NIA, QF_DT/UFDT, or QF_UF
+	// Check every assumption is Bool-sorted and fits pure Bool, QF_BV, QF_ABV, QF_FP/FPBV/ABVFP, QF_LRA/LIA/NRA/NIA, QF_DT/UFDT, QF_S/SLIA, or QF_UF
 	local all_bool = (sess.*.non_bool_cnt == 0)
 	local all_uf = (sess.*.non_uf_cnt == 0)
 	local all_bv = (sess.*.non_bv_cnt == 0)
@@ -2984,6 +3036,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 	local all_arith = (sess.*.non_arith_cnt == 0)
 	local all_fp = (sess.*.non_fp_cnt == 0)
 	local all_dt = (sess.*.non_dt_cnt == 0)
+	local all_str = (sess.*.non_str_cnt == 0)
 	local i: u32 = 0
 	while i < num_assumps do
 		local atid = assumps[i]
@@ -3013,9 +3066,12 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		if not ast.term_is_pure_dt(actx, atid) then
 			all_dt = false
 		end
+		if not ast.term_is_pure_str(actx, atid) then
+			all_str = false
+		end
 		i = i + 1
 	end
-	if (not all_bool) and (not all_bv) and (not all_abv) and (not all_arith) and (not all_fp) and (not all_dt) and (not all_uf) then
+	if (not all_bool) and (not all_bv) and (not all_abv) and (not all_arith) and (not all_fp) and (not all_dt) and (not all_str) and (not all_uf) then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
@@ -3038,6 +3094,42 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 			i = i + 1
 		end
 		sess.*.last_assumps_len = num_assumps
+	end
+
+	// QF_S / QF_SLIA path (self-contained scope-exact CDCL(T) + LIA Simplex + Brzozowski Minterm Regex + Slot Solver!)
+	if all_str and (not all_bool) and (not all_arith) and (not all_uf) and (not all_abv) and (not all_fp) and (not all_dt) then
+		if sess.*.named_len > 0 then
+			// Fail closed cleanly when :named assertions are present (no SAT unsat-core proof for local QF_SLIA)
+			sess.*.last_status = abi.STATUS_UNKNOWN
+			local _ = hsh.out_cstr(out, &s_unk[0])
+			return abi.STATUS_UNKNOWN
+		end
+		local str_st = sess.*.str_st as *abi.StrState
+		local sres = tstr.solve_slia(str_st, sess.*.asserts as *const u32, sess.*.asserts_len, assumps, num_assumps)
+		if sres == abi.STATUS_SAT then
+			local smv: abi.StrModelView
+			tstr.fill_model_view(str_st, &smv)
+			// Ruthless soundness invariant #1: ZERO unchecked QF_S / QF_SLIA sat!
+			local ok_a = streval.verify_str_assertions(actx, &smv, sess.*.asserts as *const u32, sess.*.asserts_len, a)
+			local ok_b = streval.verify_str_assertions(actx, &smv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a)
+			if (not ok_a) or (not ok_b) then
+				tstr.invalidate_model(str_st)
+				sess.*.last_status = abi.STATUS_ERR
+				local em_s = "internal soundness bug: QF_SLIA model failed direct AST verification"
+				emit_error(sess, &em_s[0])
+				return abi.STATUS_ERR
+			end
+			sess.*.last_status = abi.STATUS_SAT
+			local _ = hsh.out_cstr(out, &s_sat[0])
+			return abi.STATUS_SAT
+		elseif sres == abi.STATUS_UNSAT then
+			sess.*.last_status = abi.STATUS_UNSAT
+			local _ = hsh.out_cstr(out, &s_unsat[0])
+			return abi.STATUS_UNSAT
+		end
+		sess.*.last_status = abi.STATUS_UNKNOWN
+		local _ = hsh.out_cstr(out, &s_unk[0])
+		return abi.STATUS_UNKNOWN
 	end
 
 	// Build SAT assumption vector: [named[0..m-1].act_lit, tseitin(assumps[0..k-1])]
@@ -3641,6 +3733,16 @@ function _out_sort(out: *abi.OutBuf, actx: *const abi.AstContext, root_sid: u32,
 			if not hsh.out_cstr(out, &s_real[0]) then
 				return false
 			end
+		elseif nd.kind == abi.SORT_STRING then
+			local s_str = "String"
+			if not hsh.out_cstr(out, &s_str[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_REGLAN then
+			local s_rl = "RegLan"
+			if not hsh.out_cstr(out, &s_rl[0]) then
+				return false
+			end
 		elseif nd.kind == abi.SORT_BITVEC then
 			local s_bv_p = "(_ BitVec "
 			if not (hsh.out_cstr(out, &s_bv_p[0]) and hsh.out_u64(out, nd.param0 as u64) and hsh.out_byte(out, 41)) then
@@ -4103,6 +4205,13 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 	local bus = sess.*.bus as *const abi.TheoryBus
 	local dt_ro = sess.*.dt as *const abi.DtState
 	local dt_valid = ((dt_ro as u64) ~= 0) and (dt_ro.*.model_valid ~= 0)
+	local str_ro = sess.*.str_st as *const abi.StrState
+	local str_valid = ((str_ro as u64) ~= 0) and (str_ro.*.model_valid ~= 0)
+	local smv_m: abi.StrModelView
+	_zero(&smv_m as *u8, sizeof(abi.StrModelView))
+	if str_valid then
+		tstr.fill_model_view(str_ro, &smv_m)
+	end
 	local dmv_m: abi.DtModelView
 	_zero(&dmv_m as *u8, sizeof(abi.DtModelView))
 	if dt_valid then
@@ -4261,7 +4370,17 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 			if (fd.arity == 0) and (fd.ret_sort == actx.*.bool_sort) then
 				local is_t = false
 				local ctid = fd.const_term
-				if (ctid < ttl_cap) and ((ttl as u64) ~= 0) then
+				if str_valid then
+					local bes = str_ro.*.bool_entries as *const abi.StrBoolEntry
+					local bi: u32 = 0
+					while bi < str_ro.*.bool_entries_len do
+						if bes[bi].term_id == ctid then
+							is_t = bes[bi].val ~= 0
+							break
+						end
+						bi = bi + 1
+					end
+				elseif (ctid < ttl_cap) and ((ttl as u64) ~= 0) then
 					local lit = ttl[ctid]
 					if lit ~= abi.LIT_NONE then
 						local sv = lit >> 1
@@ -4386,8 +4505,38 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					emit_error(sess, &eo_ar[0])
 					return false
 				end
+			elseif (fd.arity == 0) and (fd.ret_sort < sorts_len) and (sorts[fd.ret_sort].kind == abi.SORT_STRING) then
+				local ok_str = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32)
+				if ok_str then
+					if str_valid then
+						ok_str = streval.eval_str_format(actx, &smv_m, fd.const_term, out, a)
+					else
+						local s_emp = "\"\""
+						ok_str = hsh.out_cstr(out, &s_emp[0])
+					end
+				end
+				if ok_str then
+					ok_str = hsh.out_cstr(out, &s_end_nl[0])
+				end
+				if not ok_str then
+					sess.*.oom = 1
+					local eo_st = "out of memory formatting model"
+					emit_error(sess, &eo_st[0])
+					return false
+				end
 			elseif (fd.arity == 0) and (fd.ret_sort < sorts_len) and ((sorts[fd.ret_sort].kind == abi.SORT_INT) or (sorts[fd.ret_sort].kind == abi.SORT_REAL)) then
 				local is_i = (sorts[fd.ret_sort].kind == abi.SORT_INT)
+				if is_i and str_valid then
+					local ok_si = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32) and streval.eval_str_format(actx, &smv_m, fd.const_term, out, a) and hsh.out_cstr(out, &s_end_nl[0])
+					if not ok_si then
+						sess.*.oom = 1
+						local eo_si = "out of memory formatting model"
+						emit_error(sess, &eo_si[0])
+						return false
+					end
+					i = i + 1
+					continue
+				end
 				local ar_m = sess.*.arith as *const abi.ArithState
 				local used_alg = false
 				local ok_num = false
@@ -4703,6 +4852,15 @@ export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *a
 		return false
 	end
 	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
+	local str_ro_v = sess.*.str_st as *const abi.StrState
+	if ast.term_is_pure_str(actx, tid) and ((sk == abi.SORT_STRING) or (((str_ro_v as u64) ~= 0) and (str_ro_v.*.model_valid ~= 0)) or ((not ast.term_is_pure_bool(actx, tid)) and (not ast.term_is_pure_arith(actx, tid)))) then
+		local smv_v: abi.StrModelView
+		_zero(&smv_v as *u8, sizeof(abi.StrModelView))
+		if ((str_ro_v as u64) ~= 0) and (str_ro_v.*.model_valid ~= 0) then
+			tstr.fill_model_view(str_ro_v, &smv_v)
+		end
+		return streval.eval_str_format(actx, &smv_v, tid, out, a)
+	end
 	local arith_ro = sess.*.arith as *const abi.ArithState
 	if ast.term_is_pure_arith(actx, tid) and ((arith_ro as u64) ~= 0) and (arith_ro.*.nla_alg_valid ~= 0) then
 		if (arith_ro.*.nla_alg_entries ~= 0) and (arith_ro.*.nla_alg_len > 0) then

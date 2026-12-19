@@ -45,6 +45,8 @@ const QIDX_TO_FP: u32 = 8
 const QIDX_TO_FP_UNSIGNED: u32 = 16
 const QIDX_TO_UBV: u32 = 32
 const QIDX_TO_SBV: u32 = 64
+const QIDX_RE_POWER: u32 = 128
+const QIDX_RE_LOOP: u32 = 256
 const ERR_SORT_MISMATCH: u32 = 5
 const OP_EQ: u32 = 6
 const THY_STORE: u32 = 6
@@ -76,6 +78,7 @@ const OP_DT_SEL: u32 = 14
 const ERR_PARAMETRIC: u32 = 15
 const OP_DT_TESTER: u32 = 15
 const ERR_NOT_WELL_FOUNDED: u32 = 16
+const THY_STR_OP: u32 = 15
 
 // Term frame kinds
 const FK_APP: u32 = 1
@@ -789,6 +792,20 @@ function _rm_const_code(p: *const PState, off: usize, len: usize): u32
 	return abi.ID_NONE
 end
 
+function _re_bare_op(p: *const PState, off: usize, len: usize): u32
+	local s_none = "re.none"
+	local s_all = "re.all"
+	local s_allchar = "re.allchar"
+	if _tok_eq_cstr(p, off, len, &s_none[0]) then
+		return abi.STR_OP_RE_NONE
+	elseif _tok_eq_cstr(p, off, len, &s_all[0]) then
+		return abi.STR_OP_RE_ALL
+	elseif _tok_eq_cstr(p, off, len, &s_allchar[0]) then
+		return abi.STR_OP_RE_ALLCHAR
+	end
+	return 0
+end
+
 function _fp_special_op(p: *const PState, off: usize, len: usize): u32
 	local s_poo = "+oo"
 	local s_noo = "-oo"
@@ -888,6 +905,92 @@ function _fp_plain_op(p: *const PState, off: usize, len: usize): u32
 		return abi.FP_OP_IS_POS
 	elseif _tok_eq_cstr(p, off, len, &s26[0]) then
 		return abi.FP_OP_TO_IEEE_BV
+	end
+	return 0
+end
+
+function _str_plain_op(p: *const PState, off: usize, len: usize): u32
+	local s1 = "str.++"
+	local s2 = "str.len"
+	local s3 = "str.at"
+	local s4 = "str.substr"
+	local s5 = "str.prefixof"
+	local s6 = "str.suffixof"
+	local s7 = "str.contains"
+	local s8 = "str.indexof"
+	local s9 = "str.replace"
+	local s10 = "str.<"
+	local s11 = "str.<="
+	local s12 = "str.to_int"
+	local s13 = "str.from_int"
+	local s14 = "str.to_code"
+	local s15 = "str.from_code"
+	local s16 = "str.is_digit"
+	local s17 = "str.in_re"
+	local s18 = "str.to_re"
+	local s19 = "re.++"
+	local s20 = "re.union"
+	local s21 = "re.inter"
+	local s22 = "re.comp"
+	local s23 = "re.diff"
+	local s24 = "re.*"
+	local s25 = "re.+"
+	local s26 = "re.opt"
+	local s27 = "re.range"
+	if _tok_eq_cstr(p, off, len, &s1[0]) then
+		return abi.STR_OP_CONCAT
+	elseif _tok_eq_cstr(p, off, len, &s2[0]) then
+		return abi.STR_OP_LEN
+	elseif _tok_eq_cstr(p, off, len, &s3[0]) then
+		return abi.STR_OP_AT
+	elseif _tok_eq_cstr(p, off, len, &s4[0]) then
+		return abi.STR_OP_SUBSTR
+	elseif _tok_eq_cstr(p, off, len, &s5[0]) then
+		return abi.STR_OP_PREFIXOF
+	elseif _tok_eq_cstr(p, off, len, &s6[0]) then
+		return abi.STR_OP_SUFFIXOF
+	elseif _tok_eq_cstr(p, off, len, &s7[0]) then
+		return abi.STR_OP_CONTAINS
+	elseif _tok_eq_cstr(p, off, len, &s8[0]) then
+		return abi.STR_OP_INDEXOF
+	elseif _tok_eq_cstr(p, off, len, &s9[0]) then
+		return abi.STR_OP_REPLACE
+	elseif _tok_eq_cstr(p, off, len, &s10[0]) then
+		return abi.STR_OP_LT
+	elseif _tok_eq_cstr(p, off, len, &s11[0]) then
+		return abi.STR_OP_LE
+	elseif _tok_eq_cstr(p, off, len, &s12[0]) then
+		return abi.STR_OP_TO_INT
+	elseif _tok_eq_cstr(p, off, len, &s13[0]) then
+		return abi.STR_OP_FROM_INT
+	elseif _tok_eq_cstr(p, off, len, &s14[0]) then
+		return abi.STR_OP_TO_CODE
+	elseif _tok_eq_cstr(p, off, len, &s15[0]) then
+		return abi.STR_OP_FROM_CODE
+	elseif _tok_eq_cstr(p, off, len, &s16[0]) then
+		return abi.STR_OP_IS_DIGIT
+	elseif _tok_eq_cstr(p, off, len, &s17[0]) then
+		return abi.STR_OP_IN_RE
+	elseif _tok_eq_cstr(p, off, len, &s18[0]) then
+		return abi.STR_OP_TO_RE
+	elseif _tok_eq_cstr(p, off, len, &s19[0]) then
+		return abi.STR_OP_RE_CONCAT
+	elseif _tok_eq_cstr(p, off, len, &s20[0]) then
+		return abi.STR_OP_RE_UNION
+	elseif _tok_eq_cstr(p, off, len, &s21[0]) then
+		return abi.STR_OP_RE_INTER
+	elseif _tok_eq_cstr(p, off, len, &s22[0]) then
+		return abi.STR_OP_RE_COMP
+	elseif _tok_eq_cstr(p, off, len, &s23[0]) then
+		return abi.STR_OP_RE_DIFF
+	elseif _tok_eq_cstr(p, off, len, &s24[0]) then
+		return abi.STR_OP_RE_STAR
+	elseif _tok_eq_cstr(p, off, len, &s25[0]) then
+		return abi.STR_OP_RE_PLUS
+	elseif _tok_eq_cstr(p, off, len, &s26[0]) then
+		return abi.STR_OP_RE_OPT
+	elseif _tok_eq_cstr(p, off, len, &s27[0]) then
+		return abi.STR_OP_RE_RANGE
 	end
 	return 0
 end
@@ -1038,6 +1141,10 @@ function _theory_kind(p: *const PState, off: usize, len: usize): (u32, u32)
 	if fop ~= 0 then
 		return THY_FP_OP, fop
 	end
+	local sop = _str_plain_op(p, off, len)
+	if sop ~= 0 then
+		return THY_STR_OP, sop
+	end
 	return 0, 0
 end
 
@@ -1076,6 +1183,13 @@ function _indexed_kind(p: *const PState, off: usize, len: usize): (u32, u32)
 		return QIDX_TO_UBV, abi.FP_OP_TO_UBV
 	elseif _tok_eq_cstr(p, off, len, &s_to_sbv[0]) then
 		return QIDX_TO_SBV, abi.FP_OP_TO_SBV
+	end
+	local s_re_power = "re.^"
+	local s_re_loop = "re.loop"
+	if _tok_eq_cstr(p, off, len, &s_re_power[0]) then
+		return QIDX_RE_POWER, abi.STR_OP_RE_POWER
+	elseif _tok_eq_cstr(p, off, len, &s_re_loop[0]) then
+		return QIDX_RE_LOOP, abi.STR_OP_RE_LOOP
 	end
 	return 0, 0
 end
@@ -1448,6 +1562,310 @@ function _build_fp_op(p: *PState, op: u32, vals: *const u32, start: u32, n: u32)
 			return abi.ID_NONE
 		end
 		return ast.mk_fp_apply(actx, abi.FP_OP_TO_IEEE_BV, bvs, &vals[start], 1, 0)
+	end
+	_err(p, ERR_INTERNAL)
+	return abi.ID_NONE
+end
+
+function _all_kind(actx: *const abi.AstContext, vals: *const u32, start: u32, n: u32, kind: u32): bool
+	local i: u32 = 0
+	while i < n do
+		if _sort_kind_of(actx, ast.sort_of(actx, vals[start + i])) ~= kind then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _arg_kind(actx: *const abi.AstContext, vals: *const u32, idx: u32): u32
+	return _sort_kind_of(actx, ast.sort_of(actx, vals[idx]))
+end
+
+function _fold_bin_str(p: *PState, op: u32, ret_sort: u32, vals: *const u32, start: u32, n: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local acc = vals[start]
+	local i: u32 = 1
+	while i < n do
+		local pair: [2]u32
+		pair[0] = acc
+		pair[1] = vals[start + i]
+		acc = ast.mk_str_apply(actx, op, ret_sort, &pair[0], 2, 0)
+		if acc == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+		i = i + 1
+	end
+	return acc
+end
+
+function _build_str_cmp(p: *PState, op: u32, vals: *const u32, start: u32, n: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local bs = actx.*.bool_sort
+	if n == 2 then
+		return ast.mk_str_apply(actx, op, bs, &vals[start], 2, 0)
+	end
+	local pairs = n - 1
+	local a = p.*.alloc as *seg.SegAlloc
+	local ptr = seg.seg_alloc(a, (pairs as usize) * 4)
+	if (ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local cmps = ptr as *u32
+	local i: u32 = 0
+	local fail = false
+	while i < pairs do
+		local pair: [2]u32
+		pair[0] = vals[start + i]
+		pair[1] = vals[start + i + 1]
+		cmps[i] = ast.mk_str_apply(actx, op, bs, &pair[0], 2, 0)
+		if cmps[i] == abi.ID_NONE then
+			fail = true
+			break
+		end
+		i = i + 1
+	end
+	if fail then
+		seg.seg_free(a, ptr)
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local res = ast.mk_and(actx, cmps, pairs)
+	seg.seg_free(a, ptr)
+	if res == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+	end
+	return res
+end
+
+function _build_str_op(p: *PState, op: u32, vals: *const u32, start: u32, n: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local bs = actx.*.bool_sort
+
+	if op == abi.STR_OP_CONCAT then
+		if n < 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if not _all_kind(actx, vals, start, n, abi.SORT_STRING) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local strs = _mk_prim_sort(p, abi.SORT_STRING, 0, 0)
+		if strs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return _fold_bin_str(p, op, strs, vals, start, n)
+	elseif op == abi.STR_OP_LEN then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _arg_kind(actx, vals, start) ~= abi.SORT_STRING then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local ints = _mk_prim_sort(p, abi.SORT_INT, 0, 0)
+		if ints == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, ints, &vals[start], 1, 0)
+	elseif op == abi.STR_OP_AT then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if (_arg_kind(actx, vals, start) ~= abi.SORT_STRING) or (_arg_kind(actx, vals, start + 1) ~= abi.SORT_INT) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local strs = _mk_prim_sort(p, abi.SORT_STRING, 0, 0)
+		if strs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, strs, &vals[start], 2, 0)
+	elseif op == abi.STR_OP_SUBSTR then
+		if n ~= 3 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if (_arg_kind(actx, vals, start) ~= abi.SORT_STRING) or (_arg_kind(actx, vals, start + 1) ~= abi.SORT_INT) or (_arg_kind(actx, vals, start + 2) ~= abi.SORT_INT) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local strs = _mk_prim_sort(p, abi.SORT_STRING, 0, 0)
+		if strs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, strs, &vals[start], 3, 0)
+	elseif (op == abi.STR_OP_PREFIXOF) or (op == abi.STR_OP_SUFFIXOF) or (op == abi.STR_OP_CONTAINS) then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if not _all_kind(actx, vals, start, n, abi.SORT_STRING) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, bs, &vals[start], 2, 0)
+	elseif op == abi.STR_OP_INDEXOF then
+		if n ~= 3 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if (_arg_kind(actx, vals, start) ~= abi.SORT_STRING) or (_arg_kind(actx, vals, start + 1) ~= abi.SORT_STRING) or (_arg_kind(actx, vals, start + 2) ~= abi.SORT_INT) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local ints = _mk_prim_sort(p, abi.SORT_INT, 0, 0)
+		if ints == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, ints, &vals[start], 3, 0)
+	elseif op == abi.STR_OP_REPLACE then
+		if n ~= 3 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if not _all_kind(actx, vals, start, n, abi.SORT_STRING) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local strs = _mk_prim_sort(p, abi.SORT_STRING, 0, 0)
+		if strs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, strs, &vals[start], 3, 0)
+	elseif (op == abi.STR_OP_LT) or (op == abi.STR_OP_LE) then
+		if n < 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if not _all_kind(actx, vals, start, n, abi.SORT_STRING) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		return _build_str_cmp(p, op, vals, start, n)
+	elseif (op == abi.STR_OP_TO_INT) or (op == abi.STR_OP_TO_CODE) then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _arg_kind(actx, vals, start) ~= abi.SORT_STRING then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local ints = _mk_prim_sort(p, abi.SORT_INT, 0, 0)
+		if ints == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, ints, &vals[start], 1, 0)
+	elseif (op == abi.STR_OP_FROM_INT) or (op == abi.STR_OP_FROM_CODE) then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _arg_kind(actx, vals, start) ~= abi.SORT_INT then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local strs = _mk_prim_sort(p, abi.SORT_STRING, 0, 0)
+		if strs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, strs, &vals[start], 1, 0)
+	elseif op == abi.STR_OP_IS_DIGIT then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _arg_kind(actx, vals, start) ~= abi.SORT_STRING then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, bs, &vals[start], 1, 0)
+	elseif op == abi.STR_OP_IN_RE then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if (_arg_kind(actx, vals, start) ~= abi.SORT_STRING) or (_arg_kind(actx, vals, start + 1) ~= abi.SORT_REGLAN) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, bs, &vals[start], 2, 0)
+	elseif op == abi.STR_OP_TO_RE then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _arg_kind(actx, vals, start) ~= abi.SORT_STRING then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local rls = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+		if rls == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, rls, &vals[start], 1, 0)
+	elseif (op == abi.STR_OP_RE_CONCAT) or (op == abi.STR_OP_RE_UNION) or (op == abi.STR_OP_RE_INTER) then
+		if n < 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if not _all_kind(actx, vals, start, n, abi.SORT_REGLAN) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local rls = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+		if rls == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return _fold_bin_str(p, op, rls, vals, start, n)
+	elseif (op == abi.STR_OP_RE_COMP) or (op == abi.STR_OP_RE_STAR) or (op == abi.STR_OP_RE_PLUS) or (op == abi.STR_OP_RE_OPT) then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _arg_kind(actx, vals, start) ~= abi.SORT_REGLAN then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local rls = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+		if rls == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, rls, &vals[start], 1, 0)
+	elseif op == abi.STR_OP_RE_DIFF then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if not _all_kind(actx, vals, start, n, abi.SORT_REGLAN) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local rls = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+		if rls == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, rls, &vals[start], 2, 0)
+	elseif op == abi.STR_OP_RE_RANGE then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if not _all_kind(actx, vals, start, n, abi.SORT_STRING) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local rls = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+		if rls == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		return ast.mk_str_apply(actx, op, rls, &vals[start], 2, 0)
 	end
 	_err(p, ERR_INTERNAL)
 	return abi.ID_NONE
@@ -1939,6 +2357,34 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							else
 								res = ast.mk_fp_apply(actx, abi.FP_OP_TO_SBV, bvs, args_ptr, 2, 0)
 							end
+						elseif f1 == QIDX_RE_POWER then
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_REGLAN then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							local rels = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+							if rels == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							res = ast.mk_str_apply(actx, abi.STR_OP_RE_POWER, rels, &vals[start], 1, f2)
+						elseif f1 == QIDX_RE_LOOP then
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_REGLAN then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							local rels2 = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+							if rels2 == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							res = ast.mk_re_loop(actx, rels2, vals[start], f2, f3)
 						else
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
@@ -2249,6 +2695,8 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							end
 						elseif f1 == THY_FP_OP then
 							res = _build_fp_op(p, f2, vals, start, n)
+						elseif f1 == THY_STR_OP then
+							res = _build_str_op(p, f2, vals, start, n)
 						else
 							_err(p, ERR_INTERNAL)
 							return abi.ID_NONE
@@ -3028,7 +3476,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								return abi.ID_NONE
 							end
 						end
-						if (qidx == QIDX_EXTRACT) or (qidx == QIDX_TO_FP) or (qidx == QIDX_TO_FP_UNSIGNED) then
+						if (qidx == QIDX_EXTRACT) or (qidx == QIDX_TO_FP) or (qidx == QIDX_TO_FP_UNSIGNED) or (qidx == QIDX_RE_LOOP) then
 							if idx_count ~= 2 then
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
@@ -3039,7 +3487,12 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								return abi.ID_NONE
 							end
 						end
-						if (qidx ~= QIDX_ROT) and ((idx0 > MAX_WIDTH) or (idx1 > MAX_WIDTH)) then
+						if (qidx == QIDX_RE_POWER) or (qidx == QIDX_RE_LOOP) then
+							if (idx0 > 0xffffffff) or (idx1 > 0xffffffff) then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+						elseif (qidx ~= QIDX_ROT) and ((idx0 > MAX_WIDTH) or (idx1 > MAX_WIDTH)) then
 							_err(p, ERR_SYNTAX)
 							return abi.ID_NONE
 						end
@@ -3114,6 +3567,22 @@ function _parse_term(p: *PState, top_assert: bool): u32
 						return abi.ID_NONE
 					end
 					val = rt
+					have_val = true
+					continue
+				end
+				local re_op = _re_bare_op(p, off, len)
+				if re_op ~= 0 then
+					_consume_tok(p)
+					local rls = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+					if rls == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local rtid = ast.mk_str_apply(actx, re_op, rls, 0 as *const u32, 0, 0)
+					if rtid == abi.ID_NONE then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					val = rtid
 					have_val = true
 					continue
 				end

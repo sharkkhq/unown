@@ -1227,7 +1227,7 @@ function _lower_to_lin(st: *abi.ArithState, root: u32, out: *LinExpr): bool
 				end
 				has_m[tid] = 1
 				continue
-			elseif nd.kind == abi.EXPR_CONST then
+			elseif (nd.kind == abi.EXPR_CONST) or ((nd.kind == abi.EXPR_APPLY) and (nd.aux >= abi.STR_OP_MIN) and (nd.aux <= abi.STR_OP_MAX)) then
 				local vid = _get_or_mk_const_var(st, tid, is_int)
 				if vid == abi.ID_NONE then
 					ok_all = false

@@ -142,12 +142,12 @@ L3 (Standalone CLI & portfolio)
   - Full **NLSAT / MCSAT** model-constructing calculus with Cylindrical Algebraic Decomposition (CAD) projection for complete `QF_NRA` decision + bounded branching/bit-blasting for `QF_NIA`.
 - **VAPOR Gate:** Randomized polynomial systems + SMT-COMP `QF_NRA`/`QF_NIA` subsets vs Z3 (`0` disagreements).
 
-### M8 — Floating-Point (`QF_FP`), Strings/Regex (`QF_S`, `QF_SLIA`) & Datatypes (`QF_DT`)
-- **Modules:** `unown/theory/fp_blast.hydro` + `unown/proof/fp_eval.hydro` *(M8A Complete)*, `unown/theory/dt.hydro` + `unown/proof/dt_eval.hydro` *(M8B Complete)*, `unown/theory/str.hydro` *(M8C Next)*.
+### M8 — Floating-Point (`QF_FP`), Datatypes (`QF_DT`) & Strings/Regex (`QF_S`, `QF_SLIA`) *(Complete)*
+- **Modules:** `unown/theory/fp_blast.hydro` + `unown/proof/fp_eval.hydro` *(M8A)*, `unown/theory/dt.hydro` + `unown/proof/dt_eval.hydro` *(M8B)*, `unown/theory/str.hydro` + `unown/proof/str_eval.hydro` *(M8C)*.
 - **Features:**
   - *(M8A Complete)* Full IEEE-754 `QF_FP` / `QF_FPBV` / `QF_ABVFP` (all 5 rounding modes `RNE`/`RNA`/`RTP`/`RTN`/`RTZ`, arbitrary `(_ FloatingPoint eb sb)` with `eb <= 60`, subnormals, signed zeros, canonical NaNs, Inf, exact single-rounding `fp.fma`, restoring `fp.div`/`fp.sqrt`, `fp.roundToIntegral`, `to_fp`, Ackermann-congruent `fp.to_ubv/sbv`, `fp.to_ieee_bv`, scope-0 DRAT & independent `BigInt` dyadic `fp_eval.hydro` model verifier).
   - *(M8B Complete)* Algebraic datatypes (`QF_DT` / `QF_UFDT`): `declare-datatype`, mutually recursive `declare-datatypes`, constructors, testers (`(_ is C)` & `is-C`), selectors (matching + wrong-constructor UF congruence), clash/injectivity/occurs-check acyclicity, finite cardinality/pigeonhole, canonical bottom-up ground-tree model builder & independent `dt_eval.hydro` verifier.
-  - Strings & regular expressions (`QF_S`, `QF_SLIA`): word equation splitting, length reduction into `LIA`, Brzozowski regex derivatives & NFA emptiness.
+  - *(M8C Complete)* Strings & regular expressions (`QF_S`, `QF_SLIA`): all 32 SMT-LIB 2.6 String & RegLan operators, canonical Brzozowski symbolic minterm regex engine (emptiness, shortest witness, exact min/max length bounds, `inter`/`comp`/`diff`/`*`/`+`/`opt`/`range`/`^`/`loop`), scope-exact CDCL(T) over Dual Simplex LIA + character-slot Union-Find pinning & backtracking + independent `str_eval.hydro` verifier.
 - **VAPOR Gate:** Differential fuzzing + SMT-COMP `QF_FP`/`QF_S`/`QF_DT` subsets vs Z3 (`0` disagreements).
 
 ### M9 — Quantifiers (`AUFLIA`, `BV`, `ALL`), Unsat Cores, Proofs & Optimization (`MaxSMT` / `OMT` / `CHC`)
