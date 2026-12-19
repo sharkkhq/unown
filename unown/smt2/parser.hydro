@@ -4908,6 +4908,107 @@ function _cmd_exit(p: *PState): bool
 	return true
 end
 
+function _cmd_objective(p: *PState, is_max: bool): bool
+	p.*.named_sym = abi.ID_NONE
+	local tid = _parse_term(p, false)
+	if tid == abi.ID_NONE then
+		return false
+	end
+	if not _expect_rparen(p) then
+		return false
+	end
+	local actx = p.*.actx as *const abi.AstContext
+	local sid = ast.sort_of(actx, tid)
+	if sid >= actx.*.sorts_len then
+		return _fail(p, ERR_SORT_MISMATCH)
+	end
+	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
+	if (sk ~= abi.SORT_INT) and (sk ~= abi.SORT_REAL) and (sk ~= abi.SORT_BITVEC) then
+		return _fail(p, ERR_SORT_MISMATCH)
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.add_objective(session, tid, is_max) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_assert_soft(p: *PState): bool
+	p.*.named_sym = abi.ID_NONE
+	local tid = _parse_term(p, false)
+	if tid == abi.ID_NONE then
+		return false
+	end
+	local actx = p.*.actx as *const abi.AstContext
+	if ast.sort_of(actx, tid) ~= actx.*.bool_sort then
+		return _fail(p, ERR_SORT_MISMATCH)
+	end
+	local src = p.*.src as *const u8
+	local w_ptr: *const u8 = 0 as *const u8
+	local w_len: usize = 0
+	local group_sym: u32 = abi.ID_NONE
+	local s_kw_w = ":weight"
+	local s_kw_id = ":id"
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		local k = p.*.tok.kind
+		if k == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		if k ~= abi.TOK_KEYWORD then
+			return _fail(p, ERR_SYNTAX)
+		end
+		local ko = p.*.tok.offset as usize
+		local kl = p.*.tok.length as usize
+		_consume_tok(p)
+		if _tok_eq_cstr(p, ko, kl, &s_kw_w[0]) then
+			if not _ensure_tok(p) then
+				return false
+			end
+			local wk = p.*.tok.kind
+			if (wk ~= abi.TOK_NUMERAL) and (wk ~= abi.TOK_DECIMAL) then
+				return _fail(p, ERR_SYNTAX)
+			end
+			w_ptr = &src[p.*.tok.offset as usize]
+			w_len = p.*.tok.length as usize
+			_consume_tok(p)
+		elseif _tok_eq_cstr(p, ko, kl, &s_kw_id[0]) then
+			local gt: abi.Token
+			if not _expect_kind(p, abi.TOK_SYMBOL, &gt) then
+				return false
+			end
+			group_sym = _intern_span(p, gt.offset as usize, gt.length as usize)
+			if group_sym == abi.ID_NONE then
+				return false
+			end
+		else
+			return _fail(p, ERR_SYNTAX)
+		end
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.add_soft_assert(session, tid, w_ptr, w_len, group_sym) then
+		return _fail(p, ERR_INTERNAL)
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_get_objectives(p: *PState): bool
+	if not _expect_rparen(p) then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if not sess.cmd_get_objectives(session) then
+		p.*.emitted = 1
+		return false
+	end
+	return true
+end
+
 // ============================================================================
 // Command Loop & Script Execution
 // ============================================================================
@@ -4925,12 +5026,16 @@ function _execute_script(p: *PState): bool
 	local s_declare_fun = "declare-fun"
 	local s_define_fun = "define-fun"
 	local s_assert = "assert"
+	local s_assert_soft = "assert-soft"
+	local s_maximize = "maximize"
+	local s_minimize = "minimize"
 	local s_push = "push"
 	local s_pop = "pop"
 	local s_check_sat = "check-sat"
 	local s_check_sat_assuming = "check-sat-assuming"
 	local s_get_model = "get-model"
 	local s_get_value = "get-value"
+	local s_get_objectives = "get-objectives"
 	local s_get_unsat_core = "get-unsat-core"
 	local s_reset = "reset"
 	local s_reset_assertions = "reset-assertions"
@@ -4982,6 +5087,12 @@ function _execute_script(p: *PState): bool
 			ok = _cmd_define_fun(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_assert[0]) then
 			ok = _cmd_assert(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_assert_soft[0]) then
+			ok = _cmd_assert_soft(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_maximize[0]) then
+			ok = _cmd_objective(p, true)
+		elseif _tok_eq_cstr(p, co, cl, &s_minimize[0]) then
+			ok = _cmd_objective(p, false)
 		elseif _tok_eq_cstr(p, co, cl, &s_push[0]) then
 			ok = _cmd_push(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_pop[0]) then
@@ -4994,6 +5105,8 @@ function _execute_script(p: *PState): bool
 			ok = _cmd_get_model(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_get_value[0]) then
 			ok = _cmd_get_value(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_get_objectives[0]) then
+			ok = _cmd_get_objectives(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_get_unsat_core[0]) then
 			ok = _cmd_get_unsat_core(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_reset[0]) then

@@ -150,12 +150,12 @@ L3 (Standalone CLI & portfolio)
   - *(M8C Complete)* Strings & regular expressions (`QF_S`, `QF_SLIA`): all 32 SMT-LIB 2.6 String & RegLan operators, canonical Brzozowski symbolic minterm regex engine (emptiness, shortest witness, exact min/max length bounds, `inter`/`comp`/`diff`/`*`/`+`/`opt`/`range`/`^`/`loop`), scope-exact CDCL(T) over Dual Simplex LIA + character-slot Union-Find pinning & backtracking + independent `str_eval.hydro` verifier.
 - **VAPOR Gate:** Differential fuzzing + SMT-COMP `QF_FP`/`QF_S`/`QF_DT` subsets vs Z3 (`0` disagreements).
 
-### M9 — Quantifiers (`AUFLIA`, `BV`, `ALL`), Unsat Cores, Proofs & Optimization (`MaxSMT` / `OMT` / `CHC`)
-- **Modules:** `unown/quant/{ematch,mbqi}.hydro`, `unown/proof/alethe.hydro`, `unown/opt/{maxsmt,chc}.hydro`.
+### M9 — Optimization (`MaxSMT` / `OMT`), Quantifiers, Unsat Cores, Proofs & CHC
+- **Modules:** `unown/opt/omt.hydro` *(M9A Complete)*, `unown/quant/{ematch,mbqi}.hydro`, `unown/proof/alethe.hydro`, `unown/opt/chc.hydro` *(M9B/M9C Next)*.
 - **Features:**
+  - *(M9A Complete)* Optimization Modulo Theories (`maximize`/`minimize`, `get-objectives`, lexicographic multi-objective over `QF_LIA`/`QF_LRA`/`QF_BV`/`QF_ABV` via Primal Simplex `optimize_tableau` with exact `DeltaRat` `v ± epsilon` & `±oo`, LP-guided exponential/binary integer search, O(w) MSB-to-LSB arbitrary-width BV search) + Weighted MaxSMT (`assert-soft :weight :id` via core-guided RC2/OLL + balanced iterative Totalizer across Bool/UF/DT/BV/ABV/LIA/LRA).
   - Quantifiers: NNF/Skolemization, E-matching trigger compilation (`:pattern`), Model-Based Quantifier Instantiation (`MBQI`), enumerative instantiation.
   - Minimal unsat cores (`get-unsat-core` over `:named` assumptions) & Alethe proof certificates (`get-proof`).
-  - Optimization Modulo Theories (`maximize`/`minimize`, `assert-soft`, OLL/RC2 MaxSMT).
   - Constrained Horn Clauses (`PDR` / `IC3`) for automated inductive loop invariant synthesis (directly feeding back into `sapphire prove`!).
 - **VAPOR Gate:** Quantified, MaxSMT, unsat-core, and CHC benchmark suites vs Z3 (`0` disagreements).
 

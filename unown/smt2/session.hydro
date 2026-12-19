@@ -29,6 +29,7 @@ import "build/asm/unown/theory/array.asm" as tarr
 import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
+import "build/asm/unown/opt/omt.asm" as omt
 
 const MAX_ITEMS: u32 = 0x1fffffff
 const SAT_TRUE_LIT: u32 = 0
@@ -378,6 +379,41 @@ function _try_univar_nra(sess: *abi.SmtSession): u64
 	return abi.STATUS_SAT
 end
 
+function _free_objs_from(sess: *abi.SmtSession, start: u32)
+	local a = sess.*.alloc as *seg.SegAlloc
+	if ((a as u64) == 0) or (sess.*.objs == 0) then
+		sess.*.objs_len = start
+		return
+	end
+	local objs = sess.*.objs as *abi.OptObjective
+	local i = start
+	while i < sess.*.objs_len do
+		bn.br_free(a, (&objs[i].val_rat[0]) as *abi.BigRat)
+		if objs[i].val_bv_limbs ~= 0 then
+			seg.seg_free(a, objs[i].val_bv_limbs as *u8)
+			objs[i].val_bv_limbs = 0
+		end
+		objs[i].val_bv_nlimbs = 0
+		i = i + 1
+	end
+	sess.*.objs_len = start
+end
+
+function _free_softs_from(sess: *abi.SmtSession, start: u32)
+	local a = sess.*.alloc as *seg.SegAlloc
+	if ((a as u64) == 0) or (sess.*.softs == 0) then
+		sess.*.softs_len = start
+		return
+	end
+	local softs = sess.*.softs as *abi.SoftAssert
+	local i = start
+	while i < sess.*.softs_len do
+		bn.br_free(a, (&softs[i].weight[0]) as *abi.BigRat)
+		i = i + 1
+	end
+	sess.*.softs_len = start
+end
+
 export function destroy(sess: *abi.SmtSession)
 	if (sess as u64) == 0 then
 		return
@@ -388,6 +424,10 @@ export function destroy(sess: *abi.SmtSession)
 	end
 	_free_drat(sess)
 	_free_nla_alg(sess)
+	_free_objs_from(sess, 0)
+	_free_softs_from(sess, 0)
+	seg.seg_free(a, sess.*.objs as *u8)
+	seg.seg_free(a, sess.*.softs as *u8)
 	if sess.*.arith ~= 0 then
 		tarith.destroy(sess.*.arith as *abi.ArithState)
 		seg.seg_free(a, sess.*.arith as *u8)
@@ -476,6 +516,8 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 		end
 		sess.*.fun_decls_len = w
 	end
+	_free_objs_from(sess, 0)
+	_free_softs_from(sess, 0)
 	sess.*.asserts_len = 0
 	sess.*.named_len = 0
 	sess.*.non_bool_cnt = 0
@@ -2742,6 +2784,8 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 		arr[idx].dt_sels_len = actx_p.*.dt_sels_len
 		arr[idx].non_str_cnt = sess.*.non_str_cnt
 		arr[idx]._pad_sf3 = 0
+		arr[idx].objs_len = sess.*.objs_len
+		arr[idx].softs_len = sess.*.softs_len
 		sess.*.scopes_len = idx + 1
 		i = i + 1
 	end
@@ -2783,6 +2827,8 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		sess.*.non_fp_cnt = fr.non_fp_cnt
 		sess.*.non_dt_cnt = fr.non_dt_cnt
 		sess.*.non_str_cnt = fr.non_str_cnt
+		_free_objs_from(sess, fr.objs_len)
+		_free_softs_from(sess, fr.softs_len)
 		ast.dt_rollback(actx_m, fr.dt_sorts_len, fr.dt_ctors_len, fr.dt_sels_len)
 
 		// Unwind term_to_lit entries created inside the popped scope (prevents stale deactivated Tseitin vars!)
@@ -3002,6 +3048,954 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 end
 
 // ============================================================================
+// M9A: Optimization Modulo Theories (OMT) & Weighted MaxSMT (RC2/OLL)
+// ============================================================================
+
+const OPT_FRAG_BOOL_BV: u32 = 11
+const OPT_FRAG_ABV: u32     = 23
+const OPT_FRAG_FP: u32      = 37
+const OPT_FRAG_ARITH: u32   = 53
+const OPT_FRAG_DT: u32      = 71
+const OPT_FRAG_UF: u32      = 89
+
+// Silent internal SAT + Theory solver for OMT/MaxSMT loops (no stdout output; runs mandatory model_check on SAT!).
+function _solve_silent(sess: *abi.SmtSession, assumps: *const u32, num_a: u32, frag: u32): u64
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sctx = sess.*.sat as *abi.SatSolver
+	local bus = sess.*.bus as *abi.TheoryBus
+
+	tbus.invalidate_model(bus)
+	if sess.*.dt ~= 0 then
+		tdt.invalidate_model(sess.*.dt as *abi.DtState)
+	end
+
+	if frag == OPT_FRAG_BOOL_BV then
+		local st = sat.solve_with_assumptions(sctx, assumps, num_a)
+		if st ~= abi.STATUS_SAT then
+			return st
+		end
+		local bmv: abi.BvModelView
+		_fill_bv_view(sess, &bmv)
+		if (not mchk.verify_bv_assertions(actx, &bmv, sess.*.asserts as *const u32, sess.*.asserts_len, a)) or (not mchk.verify_bv_assertions(actx, &bmv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a)) then
+			return abi.STATUS_ERR
+		end
+		return abi.STATUS_SAT
+	end
+
+	if (frag == OPT_FRAG_ABV) or (frag == OPT_FRAG_FP) then
+		local arr_st = sess.*.arr as *abi.ArrState
+		local fp_st = sess.*.fp as *abi.FpState
+		if (frag == OPT_FRAG_FP) and (fp_st.*.unsupported ~= 0) then
+			return abi.STATUS_UNKNOWN
+		end
+		while true do
+			local st = sat.solve_with_assumptions(sctx, assumps, num_a)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local ares = tarr.check_and_refine(arr_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+			if ares == abi.ARR_REFINED then
+				continue
+			elseif ares == abi.ARR_SAT then
+				local bmv: abi.BvModelView
+				_fill_bv_view(sess, &bmv)
+				local amv: abi.ArrModelView
+				tarr.fill_model_view(arr_st, &amv)
+				if frag == OPT_FRAG_ABV then
+					if (mchk.verify_abv_assertions(actx, &bmv, &amv, sess.*.asserts as *const u32, sess.*.asserts_len, a) ~= abi.STATUS_SAT) or (mchk.verify_abv_assertions(actx, &bmv, &amv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a) ~= abi.STATUS_SAT) then
+						return abi.STATUS_ERR
+					end
+				else
+					local fmv: abi.FpModelView
+					fpb.fill_model_view(fp_st, &bmv, &fmv)
+					if (mchk.verify_fp_assertions(actx, &fmv, &amv, sess.*.asserts as *const u32, sess.*.asserts_len, a) ~= abi.STATUS_SAT) or (mchk.verify_fp_assertions(actx, &fmv, &amv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a) ~= abi.STATUS_SAT) then
+						return abi.STATUS_ERR
+					end
+				end
+				return abi.STATUS_SAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	end
+
+	if frag == OPT_FRAG_ARITH then
+		local arith_st = sess.*.arith as *abi.ArithState
+		_free_nla_alg(sess)
+		if arith_st.*.non_linear_seen ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		tarith.begin_check(arith_st)
+		while true do
+			local st = sat.solve_with_assumptions(sctx, assumps, num_a)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local ares = tarith.check_and_refine(arith_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+			if ares == abi.ARITH_REFINED then
+				continue
+			elseif ares == abi.ARITH_SAT then
+				local amv: abi.ArithModelView
+				tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv)
+				if (mchk.verify_arith_assertions(actx, &amv, sess.*.asserts as *const u32, sess.*.asserts_len, a) ~= abi.STATUS_SAT) or (mchk.verify_arith_assertions(actx, &amv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a) ~= abi.STATUS_SAT) then
+					return abi.STATUS_ERR
+				end
+				return abi.STATUS_SAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	end
+
+	if (frag == OPT_FRAG_UF) or (frag == OPT_FRAG_DT) then
+		local dt_st = sess.*.dt as *abi.DtState
+		while true do
+			local st = sat.solve_with_assumptions(sctx, assumps, num_a)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local svals = sat.model_ptr(sctx)
+			local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+			if tres == abi.BUS_CONFLICT then
+				local larr = bus.*.lemma as *const u32
+				local pos: u32 = 0
+				local llen = bus.*.lemma_len
+				while pos < llen do
+					local cl_len = larr[pos]
+					pos = pos + 1
+					if ((pos + cl_len) > llen) or (not _sat_add(sess, &larr[pos], cl_len)) then
+						return abi.STATUS_UNKNOWN
+					end
+					pos = pos + cl_len
+				end
+				continue
+			elseif tres == abi.BUS_SAT then
+				if not _ensure_term_to_lit(sess, actx.*.terms_len) then
+					tbus.invalidate_model(bus)
+					return abi.STATUS_UNKNOWN
+				end
+				if frag == OPT_FRAG_DT then
+					local dtres = tdt.check_and_propagate(dt_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+					if (dtres == abi.DT_CONFLICT) or (dtres == abi.DT_SPLIT) then
+						continue
+					elseif dtres == abi.DT_SAT then
+						local dmv: abi.DtModelView
+						tdt.fill_model_view(dt_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &dmv)
+						if (not dteval.verify_dt_assertions(actx, &dmv, sess.*.asserts as *const u32, sess.*.asserts_len, a)) or (not dteval.verify_dt_assertions(actx, &dmv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a)) then
+							return abi.STATUS_ERR
+						end
+						return abi.STATUS_SAT
+					end
+					return abi.STATUS_UNKNOWN
+				else
+					local umv: abi.UfModelView
+					if not tbus.build_model(bus, sess.*.term_to_lit as *const u32, svals, sctx.*.num_vars, &umv) then
+						tbus.invalidate_model(bus)
+						return abi.STATUS_UNKNOWN
+					end
+					if (not mchk.verify_uf_assertions(actx, &umv, sess.*.asserts as *const u32, sess.*.asserts_len, a)) or (not mchk.verify_uf_assertions(actx, &umv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a)) then
+						return abi.STATUS_ERR
+					end
+					return abi.STATUS_SAT
+				end
+			end
+			tbus.invalidate_model(bus)
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+// Convert exact BigRat `r` into an AST Int/Real term (`NUMERAL`, `(- NUMERAL)`, or `(/ NUM DEN)` for Real)
+function _mk_rat_ast_term(sess: *abi.SmtSession, r: *const abi.BigRat, is_int: bool): u32
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sort_id: u32 = abi.ID_NONE
+	if is_int then
+		sort_id = ast.mk_sort_prim(actx, abi.SORT_INT, 0, 0)
+	else
+		sort_id = ast.mk_sort_prim(actx, abi.SORT_REAL, 0, 0)
+	end
+	if sort_id == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local num = bn.br_num_c(r)
+	local den = bn.br_den_c(r)
+	local ob: abi.OutBuf
+	_zero(&ob as *u8, sizeof(abi.OutBuf))
+	ob.alloc = a as u64
+	defer seg.seg_free(a, ob.data as *u8)
+
+	if not bn.bi_fmt_abs(a, num, &ob) then
+		return abi.ID_NONE
+	end
+	if not is_int then
+		if (not hsh.out_byte(&ob, 46)) or (not hsh.out_byte(&ob, 48)) then
+			return abi.ID_NONE
+		end
+	end
+	local nsym = ast.intern_sym(actx, ob.data as *const u8, ob.len as usize)
+	if nsym == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local nkind: u32 = abi.EXPR_NUMERAL
+	if not is_int then
+		nkind = abi.EXPR_DECIMAL
+	end
+	local ntid = ast.mk_term(actx, nkind, sort_id, nsym, 0 as *const u32, 0)
+	if ntid == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	if num.*.sign < 0 then
+		local a1: [1]u32
+		a1[0] = ntid
+		ntid = ast.mk_arith_apply(actx, abi.ARITH_OP_NEG, sort_id, &a1[0], 1, 0)
+		if ntid == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+	end
+	if is_int or bn.bi_is_one(den) then
+		return ntid
+	end
+	// Rational non-integer Real: (/ ntid den.0)
+	ob.len = 0
+	if (not bn.bi_fmt_abs(a, den, &ob)) or (not hsh.out_byte(&ob, 46)) or (not hsh.out_byte(&ob, 48)) then
+		return abi.ID_NONE
+	end
+	local dsym = ast.intern_sym(actx, ob.data as *const u8, ob.len as usize)
+	if dsym == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local dtid = ast.mk_term(actx, abi.EXPR_DECIMAL, sort_id, dsym, 0 as *const u32, 0)
+	if dtid == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local a2: [2]u32
+	a2[0] = ntid
+	a2[1] = dtid
+	return ast.mk_arith_apply(actx, abi.ARITH_OP_RDIV, sort_id, &a2[0], 2, 0)
+end
+
+// Optimize one weighted MaxSMT soft-assertion group via RC2/OLL + Totalizer!
+function _opt_soft_group(sess: *abi.SmtSession, frag: u32, obj_idx: u32, lock_p: *u64, lock_len_p: *u32, lock_cap_p: *u32): u64
+	local a = sess.*.alloc as *seg.SegAlloc
+	local sctx = sess.*.sat as *abi.SatSolver
+	local objs = sess.*.objs as *abi.OptObjective
+	local gsym = objs[obj_idx].group_sym
+
+	local oll: omt.OllState
+	omt.oll_init(&oll, a, sctx)
+	defer omt.oll_destroy(&oll)
+
+	local softs = sess.*.softs as *const abi.SoftAssert
+	local i: u32 = 0
+	while i < sess.*.softs_len do
+		if softs[i].group_sym == gsym then
+			local flit = _tseitin_encode(sess, softs[i].term_id)
+			if flit == abi.LIT_NONE then
+				return abi.STATUS_UNKNOWN
+			end
+			local rv = sat.new_var(sctx)
+			if rv == abi.LIT_NONE then
+				sess.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+			local rlit = rv << 1
+			// Equisatisfiable soft relaxation clause: (f_i \/ r_i)
+			if not _add_c2(sess, flit, rlit) then
+				return abi.STATUS_UNKNOWN
+			end
+			if not omt.oll_add_soft(&oll, rlit, (&softs[i].weight[0]) as *const abi.BigRat) then
+				sess.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+		end
+		i = i + 1
+	end
+
+	while true do
+		local alits, alen = omt.oll_build_assumps(&oll, lock_p.* as *const u32, lock_len_p.*)
+		if oll.oom ~= 0 then
+			sess.*.oom = 1
+			return abi.STATUS_UNKNOWN
+		end
+		local st = _solve_silent(sess, alits, alen, frag)
+		if st == abi.STATUS_SAT then
+			objs = sess.*.objs as *abi.OptObjective
+			if not bn.br_copy(a, (&objs[obj_idx].val_rat[0]) as *abi.BigRat, &oll.lb) then
+				sess.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+			objs[obj_idx].res_kind = abi.OPT_RES_FINITE
+			// Lock final winning soft assumptions so subsequent lexicographic objectives preserve optimal penalty!
+			local extra = alen - lock_len_p.*
+			if extra > 0 then
+				if not _grow_arr(a, lock_p, lock_cap_p, alen, 4) then
+					sess.*.oom = 1
+					return abi.STATUS_UNKNOWN
+				end
+				local dst = lock_p.* as *u32
+				local k: u32 = 0
+				while k < extra do
+					dst[lock_len_p.* + k] = alits[lock_len_p.* + k]
+					k = k + 1
+				end
+				lock_len_p.* = alen
+			end
+			return abi.STATUS_SAT
+		elseif st == abi.STATUS_UNSAT then
+			local core, clen = sat.unsat_core_ptr(sctx)
+			local cres = omt.oll_process_core(&oll, core, clen)
+			if cres == 0 then
+				continue
+			elseif cres == 1 then
+				return abi.STATUS_UNSAT
+			end
+			return abi.STATUS_UNKNOWN
+		else
+			return st
+		end
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+// Optimize one unsigned BitVector objective via O(w) MSB-to-LSB binary search!
+function _opt_bv_obj(sess: *abi.SmtSession, frag: u32, obj_idx: u32, lock_p: *u64, lock_len_p: *u32, lock_cap_p: *u32): u64
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sctx = sess.*.sat as *abi.SatSolver
+	local bv = sess.*.bv as *abi.BvState
+	local objs = sess.*.objs as *abi.OptObjective
+	local tid = objs[obj_idx].term_id
+	local w = objs[obj_idx].bv_width
+	local is_max = objs[obj_idx].kind == abi.OPT_MAX
+	if w == 0 then
+		return abi.STATUS_UNKNOWN
+	end
+	// Ensure `tid` is bit-blasted into `bv` via a trivial (= tid tid) Tseitin walk
+	local eq_self = ast.mk_eq(actx, tid, tid)
+	if (eq_self == abi.ID_NONE) or (_tseitin_encode(sess, eq_self) == abi.LIT_NONE) or (not bvb.has_term(bv, tid)) then
+		return abi.STATUS_UNKNOWN
+	end
+	// Check initial feasibility
+	local st0 = _solve_silent(sess, lock_p.* as *const u32, lock_len_p.*, frag)
+	if st0 ~= abi.STATUS_SAT then
+		return st0
+	end
+	local best_ptr = seg.seg_alloc(a, w as usize)
+	if (best_ptr as u64) == 0 then
+		sess.*.oom = 1
+		return abi.STATUS_UNKNOWN
+	end
+	defer seg.seg_free(a, best_ptr)
+	local best = best_ptr as *u8
+
+	// Read initial concrete bit values
+	local svals = sat.model_ptr(sctx)
+	local nsv = sctx.*.num_vars
+	local bp = bvb.term_bits_ptr(bv, tid)
+	local bi: u32 = 0
+	while bi < w do
+		local bl = bp[bi]
+		local sv = bl >> 1
+		if (bl == 0) or ((bl > 1) and (sv < nsv) and (svals[sv] == ((1 + (bl & 1)) as u8))) then
+			best[bi] = 1
+		else
+			best[bi] = 0
+		end
+		bi = bi + 1
+	end
+
+	local last_unsat = false
+	local k = w
+	while k > 0 do
+		k = k - 1
+		bp = bvb.term_bits_ptr(bv, tid)
+		local bit_lit = bp[k]
+		local want_b: u8 = 0
+		local want_lit = bit_lit ^ 1
+		if is_max then
+			want_b = 1
+			want_lit = bit_lit
+		end
+		if not _grow_arr(a, lock_p, lock_cap_p, lock_len_p.* + 1, 4) then
+			sess.*.oom = 1
+			return abi.STATUS_UNKNOWN
+		end
+		local larr = lock_p.* as *u32
+		if best[k] == want_b then
+			larr[lock_len_p.*] = want_lit
+			lock_len_p.* = lock_len_p.* + 1
+		else
+			larr[lock_len_p.*] = want_lit
+			local pst = _solve_silent(sess, larr as *const u32, lock_len_p.* + 1, frag)
+			if pst == abi.STATUS_SAT then
+				lock_len_p.* = lock_len_p.* + 1
+				last_unsat = false
+				// Refresh all bit values from the improved model!
+				svals = sat.model_ptr(sctx)
+				nsv = sctx.*.num_vars
+				bp = bvb.term_bits_ptr(bv, tid)
+				bi = 0
+				while bi < w do
+					local bl = bp[bi]
+					local sv = bl >> 1
+					if (bl == 0) or ((bl > 1) and (sv < nsv) and (svals[sv] == ((1 + (bl & 1)) as u8))) then
+						best[bi] = 1
+					else
+						best[bi] = 0
+					end
+					bi = bi + 1
+				end
+			elseif pst == abi.STATUS_UNSAT then
+				larr[lock_len_p.*] = want_lit ^ 1
+				lock_len_p.* = lock_len_p.* + 1
+				last_unsat = true
+			else
+				return pst
+			end
+		end
+	end
+
+	if last_unsat then
+		local fin = _solve_silent(sess, lock_p.* as *const u32, lock_len_p.*, frag)
+		if fin ~= abi.STATUS_SAT then
+			return fin
+		end
+	end
+
+	// Pack optimal bits into obj.val_bv_limbs
+	local nlimbs = (w + 63) >> 6
+	local lptr = seg.seg_alloc(a, (nlimbs as usize) * 8)
+	if (lptr as u64) == 0 then
+		sess.*.oom = 1
+		return abi.STATUS_UNKNOWN
+	end
+	_zero(lptr, (nlimbs as usize) * 8)
+	local limbs = lptr as *u64
+	bi = 0
+	while bi < w do
+		if best[bi] ~= 0 then
+			limbs[bi >> 6] = limbs[bi >> 6] | ((1 as u64) << ((bi & 63) as u64))
+		end
+		bi = bi + 1
+	end
+	objs = sess.*.objs as *abi.OptObjective
+	if objs[obj_idx].val_bv_limbs ~= 0 then
+		seg.seg_free(a, objs[obj_idx].val_bv_limbs as *u8)
+	end
+	objs[obj_idx].val_bv_limbs = lptr as u64
+	objs[obj_idx].val_bv_nlimbs = nlimbs
+	objs[obj_idx].res_kind = abi.OPT_RES_FINITE
+	return abi.STATUS_SAT
+end
+
+// Optimize one QF_LRA (Real) or QF_LIA (Int) objective using Primal Simplex optimize_tableau + multi-branch / binary tightening!
+function _opt_arith_obj(sess: *abi.SmtSession, frag: u32, obj_idx: u32, lock_p: *u64, lock_len_p: *u32, lock_cap_p: *u32): u64
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sctx = sess.*.sat as *abi.SatSolver
+	local arith_st = sess.*.arith as *abi.ArithState
+	local objs = sess.*.objs as *abi.OptObjective
+	local tid = objs[obj_idx].term_id
+	local is_max = objs[obj_idx].kind == abi.OPT_MAX
+	local is_int = objs[obj_idx].sort_kind == abi.SORT_INT
+
+	// Pre-materialize objective term (lowers abs/div/mod/ite/mul into SAT+Simplex BEFORE optimize_tableau!)
+	local zero_init: abi.BigRat
+	bn.br_init(&zero_init)
+	local z0_tid = _mk_rat_ast_term(sess, &zero_init, is_int)
+	if z0_tid == abi.ID_NONE then
+		return abi.STATUS_UNKNOWN
+	end
+	local mat_a2: [2]u32
+	mat_a2[0] = tid
+	mat_a2[1] = z0_tid
+	local mat_tid = ast.mk_arith_apply(actx, abi.ARITH_OP_GE, actx.*.bool_sort, &mat_a2[0], 2, 0)
+	if (mat_tid == abi.ID_NONE) or (_tseitin_encode(sess, mat_tid) == abi.LIT_NONE) then
+		return abi.STATUS_UNKNOWN
+	end
+
+	local st0 = _solve_silent(sess, lock_p.* as *const u32, lock_len_p.*, frag)
+	if st0 ~= abi.STATUS_SAT then
+		return st0
+	end
+	if (arith_st.*.non_linear_seen ~= 0) or (arith_st.*.muls_len > 0) then
+		return abi.STATUS_UNKNOWN
+	end
+
+	// --- QF_LRA (Real): Primal Simplex over polyhedra + Boolean branch tightening ---
+	if not is_int then
+		// Continuous LP relaxation is ONLY exact when there are ZERO Int variables (fail closed on mixed QF_LIRA Real objectives!)
+		if tarith.has_int_vars(arith_st) then
+			return abi.STATUS_UNKNOWN
+		end
+		local best_dr: abi.DeltaRat
+		local cur_dr: abi.DeltaRat
+		bn.dr_init(&best_dr)
+		bn.dr_init(&cur_dr)
+		defer bn.dr_free(a, &best_dr)
+		defer bn.dr_free(a, &cur_dr)
+
+		local rounds: u32 = 0
+		while rounds < 4096 do
+			rounds = rounds + 1
+			local tres = tarith.optimize_tableau(arith_st, tid, is_max, &cur_dr)
+			if tres == abi.TAB_OPT_UNBOUNDED then
+				// Re-verify current feasible model via model_check
+				local amv_u: abi.ArithModelView
+				tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv_u)
+				if mchk.verify_arith_assertions(actx, &amv_u, sess.*.asserts as *const u32, sess.*.asserts_len, a) ~= abi.STATUS_SAT then
+					return abi.STATUS_ERR
+				end
+				objs = sess.*.objs as *abi.OptObjective
+				if is_max then
+					objs[obj_idx].res_kind = abi.OPT_RES_POS_INF
+				else
+					objs[obj_idx].res_kind = abi.OPT_RES_NEG_INF
+				end
+				return abi.STATUS_SAT
+			elseif tres ~= abi.TAB_OPT_FINITE then
+				return abi.STATUS_UNKNOWN
+			end
+			if not bn.dr_copy(a, &best_dr, &cur_dr) then
+				sess.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+			local best_v = bn.dr_v_c(&best_dr)
+			local d_sgn = bn.br_sign(bn.dr_d_c(&best_dr))
+			local v_tid = _mk_rat_ast_term(sess, best_v, false)
+			if v_tid == abi.ID_NONE then
+				return abi.STATUS_UNKNOWN
+			end
+			// Build strict improvement predicate:
+			//   max: (> tid v) if d == 0, else (>= tid v) (when d < 0, i.e., v - eps)
+			//   min: (< tid v) if d == 0, else (<= tid v) (when d > 0, i.e., v + eps)
+			local imp_op: u32 = abi.ARITH_OP_GT
+			if is_max then
+				if d_sgn < 0 then
+					imp_op = abi.ARITH_OP_GE
+				end
+			else
+				if d_sgn > 0 then
+					imp_op = abi.ARITH_OP_LE
+				else
+					imp_op = abi.ARITH_OP_LT
+				end
+			end
+			local a2: [2]u32
+			a2[0] = tid
+			a2[1] = v_tid
+			local imp_tid = ast.mk_arith_apply(actx, imp_op, actx.*.bool_sort, &a2[0], 2, 0)
+			if imp_tid == abi.ID_NONE then
+				return abi.STATUS_UNKNOWN
+			end
+			local imp_lit = _tseitin_encode(sess, imp_tid)
+			if imp_lit == abi.LIT_NONE then
+				return abi.STATUS_UNKNOWN
+			end
+			if not _grow_arr(a, lock_p, lock_cap_p, lock_len_p.* + 1, 4) then
+				sess.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+			local larr = lock_p.* as *u32
+			larr[lock_len_p.*] = imp_lit
+			local pst = _solve_silent(sess, larr as *const u32, lock_len_p.* + 1, frag)
+			if pst == abi.STATUS_SAT then
+				continue
+			elseif pst == abi.STATUS_UNSAT then
+				objs = sess.*.objs as *abi.OptObjective
+				if not bn.br_copy(a, (&objs[obj_idx].val_rat[0]) as *abi.BigRat, best_v) then
+					sess.*.oom = 1
+					return abi.STATUS_UNKNOWN
+				end
+				if d_sgn == 0 then
+					objs[obj_idx].res_kind = abi.OPT_RES_FINITE
+					local eq_tid = ast.mk_eq(actx, tid, v_tid)
+					if eq_tid == abi.ID_NONE then
+						return abi.STATUS_UNKNOWN
+					end
+					local eq_lit = _tseitin_encode(sess, eq_tid)
+					if eq_lit == abi.LIT_NONE then
+						return abi.STATUS_UNKNOWN
+					end
+					larr = lock_p.* as *u32
+					larr[lock_len_p.*] = eq_lit
+					lock_len_p.* = lock_len_p.* + 1
+					local fin = _solve_silent(sess, larr as *const u32, lock_len_p.*, frag)
+					if fin ~= abi.STATUS_SAT then
+						return abi.STATUS_UNKNOWN
+					end
+				else
+					if is_max then
+						objs[obj_idx].res_kind = abi.OPT_RES_EPS_MINUS
+					else
+						objs[obj_idx].res_kind = abi.OPT_RES_EPS_PLUS
+					end
+					// Leave live session at a verified feasible rational witness near the supremum/infimum!
+					local fin = _solve_silent(sess, larr as *const u32, lock_len_p.*, frag)
+					if fin ~= abi.STATUS_SAT then
+						return abi.STATUS_UNKNOWN
+					end
+					local _opt_w = tarith.optimize_tableau(arith_st, tid, is_max, &cur_dr)
+				end
+				return abi.STATUS_SAT
+			else
+				return pst
+			end
+		end
+		return abi.STATUS_UNKNOWN
+	end
+
+	// --- QF_LIA (Int): Integer Ray Theorem + LP-guided binary search + multi-branch improvement ---
+	local best_r: abi.BigRat
+	local lp_bound: abi.BigRat
+	local mid_r: abi.BigRat
+	local one_r: abi.BigRat
+	local two_r: abi.BigRat
+	local lp_dr: abi.DeltaRat
+	local tmp_bi: abi.BigInt
+	bn.br_init(&best_r)
+	bn.br_init(&lp_bound)
+	bn.br_init(&mid_r)
+	bn.br_init(&one_r)
+	bn.br_init(&two_r)
+	bn.dr_init(&lp_dr)
+	bn.bi_init(&tmp_bi)
+	defer bn.br_free(a, &best_r)
+	defer bn.br_free(a, &lp_bound)
+	defer bn.br_free(a, &mid_r)
+	defer bn.br_free(a, &one_r)
+	defer bn.br_free(a, &two_r)
+	defer bn.dr_free(a, &lp_dr)
+	defer bn.bi_free(a, &tmp_bi)
+	if (not bn.br_set_i64(a, &one_r, 1, 1)) or (not bn.br_set_i64(a, &two_r, 2, 1)) then
+		sess.*.oom = 1
+		return abi.STATUS_UNKNOWN
+	end
+
+	// Extract initial verified integer objective value `best_r`
+	local amv0: abi.ArithModelView
+	tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv0)
+	local _, eok0 = mchk.eval_arith_term(actx, &amv0, tid, &best_r, a)
+	if not eok0 then
+		return abi.STATUS_UNKNOWN
+	end
+
+	local step_r: abi.BigRat
+	bn.br_init(&step_r)
+	defer bn.br_free(a, &step_r)
+	if not bn.br_set_i64(a, &step_r, 1, 1) then
+		sess.*.oom = 1
+		return abi.STATUS_UNKNOWN
+	end
+
+	local outer: u32 = 0
+	local consec_sat: u32 = 0
+	while outer < 2048 do
+		outer = outer + 1
+		// 1. Optimize LP relaxation on current integer-feasible polyhedron (Integer Ray Theorem!)
+		local tres = tarith.optimize_tableau(arith_st, tid, is_max, &lp_dr)
+		if tres == abi.TAB_OPT_UNBOUNDED then
+			// Re-solve with lock so live model is a verified integer model!
+			local fin_u = _solve_silent(sess, lock_p.* as *const u32, lock_len_p.*, frag)
+			if fin_u ~= abi.STATUS_SAT then
+				return abi.STATUS_UNKNOWN
+			end
+			objs = sess.*.objs as *abi.OptObjective
+			if is_max then
+				objs[obj_idx].res_kind = abi.OPT_RES_POS_INF
+			else
+				objs[obj_idx].res_kind = abi.OPT_RES_NEG_INF
+			end
+			return abi.STATUS_SAT
+		elseif tres == abi.TAB_OPT_ERR then
+			return abi.STATUS_UNKNOWN
+		elseif tres == abi.TAB_OPT_FINITE then
+			// Compute integer bound from LP relaxation: floor(lp_v) for max, ceil(lp_v) for min
+			local lpv = bn.dr_v_c(&lp_dr)
+			local lpd_sgn = bn.br_sign(bn.dr_d_c(&lp_dr))
+			local ok_b = false
+			if is_max then
+				ok_b = bn.br_floor(a, &tmp_bi, lpv) and bn.br_set_bi(a, &lp_bound, &tmp_bi)
+				if ok_b and bn.br_is_int(lpv) and (lpd_sgn < 0) then
+					ok_b = bn.br_sub(a, &lp_bound, &lp_bound, &one_r)
+				end
+			else
+				ok_b = bn.br_ceil(a, &tmp_bi, lpv) and bn.br_set_bi(a, &lp_bound, &tmp_bi)
+				if ok_b and bn.br_is_int(lpv) and (lpd_sgn > 0) then
+					ok_b = bn.br_add(a, &lp_bound, &lp_bound, &one_r)
+				end
+			end
+			if not ok_b then
+				sess.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+			// Binary search between `best_r` and `lp_bound` while strictly separated!
+			local bsteps: u32 = 0
+			while bsteps < 256 do
+				bsteps = bsteps + 1
+				local cmp_b, cok = bn.br_cmp(a, &lp_bound, &best_r)
+				if not cok then
+					sess.*.oom = 1
+					return abi.STATUS_UNKNOWN
+				end
+				if (is_max and (cmp_b <= 0)) or ((not is_max) and (cmp_b >= 0)) then
+					break
+				end
+				// mid = floor((best_r + lp_bound) / 2) for min, ceil((best_r + lp_bound) / 2) for max!
+				if (not bn.br_add(a, &mid_r, &best_r, &lp_bound)) or (not bn.br_div(a, &mid_r, &mid_r, &two_r)) then
+					sess.*.oom = 1
+					return abi.STATUS_UNKNOWN
+				end
+				local ok_m = false
+				if is_max then
+					ok_m = bn.br_ceil(a, &tmp_bi, &mid_r) and bn.br_set_bi(a, &mid_r, &tmp_bi)
+				else
+					ok_m = bn.br_floor(a, &tmp_bi, &mid_r) and bn.br_set_bi(a, &mid_r, &tmp_bi)
+				end
+				if not ok_m then
+					sess.*.oom = 1
+					return abi.STATUS_UNKNOWN
+				end
+				local m_tid = _mk_rat_ast_term(sess, &mid_r, true)
+				if m_tid == abi.ID_NONE then
+					return abi.STATUS_UNKNOWN
+				end
+				local mop: u32 = abi.ARITH_OP_LE
+				if is_max then
+					mop = abi.ARITH_OP_GE
+				end
+				local a2: [2]u32
+				a2[0] = tid
+				a2[1] = m_tid
+				local p_tid = ast.mk_arith_apply(actx, mop, actx.*.bool_sort, &a2[0], 2, 0)
+				local p_lit = _tseitin_encode(sess, p_tid)
+				if (p_tid == abi.ID_NONE) or (p_lit == abi.LIT_NONE) or (not _grow_arr(a, lock_p, lock_cap_p, lock_len_p.* + 1, 4)) then
+					return abi.STATUS_UNKNOWN
+				end
+				local larr = lock_p.* as *u32
+				larr[lock_len_p.*] = p_lit
+				local pst = _solve_silent(sess, larr as *const u32, lock_len_p.* + 1, frag)
+				if pst == abi.STATUS_SAT then
+					local amv_m: abi.ArithModelView
+					tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv_m)
+					local _, ok_em = mchk.eval_arith_term(actx, &amv_m, tid, &best_r, a)
+					if not ok_em then
+						return abi.STATUS_UNKNOWN
+					end
+				elseif pst == abi.STATUS_UNSAT then
+					if is_max then
+						if not bn.br_sub(a, &lp_bound, &mid_r, &one_r) then
+							return abi.STATUS_UNKNOWN
+						end
+					else
+						if not bn.br_add(a, &lp_bound, &mid_r, &one_r) then
+							return abi.STATUS_UNKNOWN
+						end
+					end
+				else
+					return pst
+				end
+			end
+		end
+
+		// 2. Global step probe: exponential doubling when climbing across B&B splits / disjunctive branches!
+		if consec_sat >= 2 then
+			if not bn.br_mul(a, &step_r, &step_r, &two_r) then
+				return abi.STATUS_UNKNOWN
+			end
+		else
+			if not bn.br_set_i64(a, &step_r, 1, 1) then
+				return abi.STATUS_UNKNOWN
+			end
+		end
+		if is_max then
+			if not bn.br_add(a, &mid_r, &best_r, &step_r) then
+				return abi.STATUS_UNKNOWN
+			end
+		else
+			if not bn.br_sub(a, &mid_r, &best_r, &step_r) then
+				return abi.STATUS_UNKNOWN
+			end
+		end
+		local nxt_tid = _mk_rat_ast_term(sess, &mid_r, true)
+		if nxt_tid == abi.ID_NONE then
+			return abi.STATUS_UNKNOWN
+		end
+		local nop: u32 = abi.ARITH_OP_LE
+		if is_max then
+			nop = abi.ARITH_OP_GE
+		end
+		local a2: [2]u32
+		a2[0] = tid
+		a2[1] = nxt_tid
+		local n_tid = ast.mk_arith_apply(actx, nop, actx.*.bool_sort, &a2[0], 2, 0)
+		local n_lit = _tseitin_encode(sess, n_tid)
+		if (n_tid == abi.ID_NONE) or (n_lit == abi.LIT_NONE) or (not _grow_arr(a, lock_p, lock_cap_p, lock_len_p.* + 1, 4)) then
+			return abi.STATUS_UNKNOWN
+		end
+		local larr = lock_p.* as *u32
+		larr[lock_len_p.*] = n_lit
+		local nst = _solve_silent(sess, larr as *const u32, lock_len_p.* + 1, frag)
+		if nst == abi.STATUS_SAT then
+			local amv_n: abi.ArithModelView
+			tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv_n)
+			local _, ok_en = mchk.eval_arith_term(actx, &amv_n, tid, &best_r, a)
+			if not ok_en then
+				return abi.STATUS_UNKNOWN
+			end
+			consec_sat = consec_sat + 1
+			continue
+		elseif nst == abi.STATUS_UNSAT then
+			// If we overshot with step > 1, reset step = 1 and binary-search inside [best_r, mid_r)!
+			local c_s1, ok_s1 = bn.br_cmp(a, &step_r, &one_r)
+			if ok_s1 and (c_s1 > 0) then
+				consec_sat = 0
+				if is_max then
+					if not bn.br_sub(a, &lp_bound, &mid_r, &one_r) then
+						return abi.STATUS_UNKNOWN
+					end
+				else
+					if not bn.br_add(a, &lp_bound, &mid_r, &one_r) then
+						return abi.STATUS_UNKNOWN
+					end
+				end
+				// Binary-search strictly inside [best_r, lp_bound]!
+				local bsteps2: u32 = 0
+				while bsteps2 < 256 do
+					bsteps2 = bsteps2 + 1
+					local cb2, ok2 = bn.br_cmp(a, &lp_bound, &best_r)
+					if (not ok2) or (is_max and (cb2 <= 0)) or ((not is_max) and (cb2 >= 0)) then
+						break
+					end
+					if (not bn.br_add(a, &mid_r, &best_r, &lp_bound)) or (not bn.br_div(a, &mid_r, &mid_r, &two_r)) then
+						return abi.STATUS_UNKNOWN
+					end
+					local ok_m2 = false
+					if is_max then
+						ok_m2 = bn.br_ceil(a, &tmp_bi, &mid_r) and bn.br_set_bi(a, &mid_r, &tmp_bi)
+					else
+						ok_m2 = bn.br_floor(a, &tmp_bi, &mid_r) and bn.br_set_bi(a, &mid_r, &tmp_bi)
+					end
+					if not ok_m2 then
+						return abi.STATUS_UNKNOWN
+					end
+					local m2_tid = _mk_rat_ast_term(sess, &mid_r, true)
+					a2[0] = tid
+					a2[1] = m2_tid
+					local p2_tid = ast.mk_arith_apply(actx, nop, actx.*.bool_sort, &a2[0], 2, 0)
+					local p2_lit = _tseitin_encode(sess, p2_tid)
+					if (m2_tid == abi.ID_NONE) or (p2_tid == abi.ID_NONE) or (p2_lit == abi.LIT_NONE) then
+						return abi.STATUS_UNKNOWN
+					end
+					larr = lock_p.* as *u32
+					larr[lock_len_p.*] = p2_lit
+					local p2st = _solve_silent(sess, larr as *const u32, lock_len_p.* + 1, frag)
+					if p2st == abi.STATUS_SAT then
+						local amv2: abi.ArithModelView
+						tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv2)
+						local _, ok_e2 = mchk.eval_arith_term(actx, &amv2, tid, &best_r, a)
+						if not ok_e2 then
+							return abi.STATUS_UNKNOWN
+						end
+					elseif p2st == abi.STATUS_UNSAT then
+						if is_max then
+							if not bn.br_sub(a, &lp_bound, &mid_r, &one_r) then
+								return abi.STATUS_UNKNOWN
+							end
+						else
+							if not bn.br_add(a, &lp_bound, &mid_r, &one_r) then
+								return abi.STATUS_UNKNOWN
+							end
+						end
+					else
+						return p2st
+					end
+				end
+				continue
+			end
+			// PROVABLY GLOBALLY OPTIMAL (step == 1 probe returned UNSAT)! Lock `obj == best_r` and materialize final verified optimal model!
+			objs = sess.*.objs as *abi.OptObjective
+			if not bn.br_copy(a, (&objs[obj_idx].val_rat[0]) as *abi.BigRat, &best_r) then
+				sess.*.oom = 1
+				return abi.STATUS_UNKNOWN
+			end
+			objs[obj_idx].res_kind = abi.OPT_RES_FINITE
+			local bv_tid = _mk_rat_ast_term(sess, &best_r, true)
+			local eq_tid = ast.mk_eq(actx, tid, bv_tid)
+			local eq_lit = _tseitin_encode(sess, eq_tid)
+			if (bv_tid == abi.ID_NONE) or (eq_tid == abi.ID_NONE) or (eq_lit == abi.LIT_NONE) then
+				return abi.STATUS_UNKNOWN
+			end
+			larr = lock_p.* as *u32
+			larr[lock_len_p.*] = eq_lit
+			lock_len_p.* = lock_len_p.* + 1
+			local fin = _solve_silent(sess, larr as *const u32, lock_len_p.*, frag)
+			if fin ~= abi.STATUS_SAT then
+				return abi.STATUS_UNKNOWN
+			end
+			return abi.STATUS_SAT
+		else
+			return nst
+		end
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+// Lexicographic multi-objective OMT & Weighted MaxSMT driver!
+function _run_opt_check_sat(sess: *abi.SmtSession, base_a: *const u32, base_len: u32, frag: u32): u64
+	local a = sess.*.alloc as *seg.SegAlloc
+	local lock_p: u64 = 0
+	local lock_len: u32 = base_len
+	local lock_cap: u32 = 0
+	if base_len > 0 then
+		if not _grow_arr(a, &lock_p, &lock_cap, base_len, 4) then
+			sess.*.oom = 1
+			return abi.STATUS_UNKNOWN
+		end
+		local dst = lock_p as *u32
+		local k: u32 = 0
+		while k < base_len do
+			dst[k] = base_a[k]
+			k = k + 1
+		end
+	end
+	defer seg.seg_free(a, lock_p as *u8)
+
+	local oi: u32 = 0
+	while oi < sess.*.objs_len do
+		local objs = sess.*.objs as *abi.OptObjective
+		objs[oi].res_kind = abi.OPT_RES_NONE
+		local st: u64 = abi.STATUS_UNKNOWN
+		if objs[oi].is_soft_group ~= 0 then
+			st = _opt_soft_group(sess, frag, oi, &lock_p, &lock_len, &lock_cap)
+		elseif objs[oi].sort_kind == abi.SORT_BITVEC then
+			if (frag ~= OPT_FRAG_BOOL_BV) and (frag ~= OPT_FRAG_ABV) and (frag ~= OPT_FRAG_FP) then
+				return abi.STATUS_UNKNOWN
+			end
+			st = _opt_bv_obj(sess, frag, oi, &lock_p, &lock_len, &lock_cap)
+		elseif (objs[oi].sort_kind == abi.SORT_INT) or (objs[oi].sort_kind == abi.SORT_REAL) then
+			if frag ~= OPT_FRAG_ARITH then
+				return abi.STATUS_UNKNOWN
+			end
+			st = _opt_arith_obj(sess, frag, oi, &lock_p, &lock_len, &lock_cap)
+		else
+			return abi.STATUS_UNKNOWN
+		end
+		if st ~= abi.STATUS_SAT then
+			return st
+		end
+		objs = sess.*.objs as *abi.OptObjective
+		if ((oi + 1) < sess.*.objs_len) and (objs[oi].res_kind ~= abi.OPT_RES_FINITE) then
+			// Non-point optimum (oo / -oo / v +/- eps) cannot be pinned to an exact value for a subsequent lex objective!
+			return abi.STATUS_UNKNOWN
+		end
+		oi = oi + 1
+	end
+	return abi.STATUS_SAT
+end
+
+// ============================================================================
 // check-sat, check-sat-assuming & Mandatory Model Self-Verification
 // ============================================================================
 
@@ -3071,6 +4065,71 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		end
 		i = i + 1
 	end
+	// Fold any active objectives & soft assertions into theory-fragment classification!
+	if (sess.*.objs_len > 0) or (sess.*.softs_len > 0) then
+		local objs_c = sess.*.objs as *const abi.OptObjective
+		local oi: u32 = 0
+		while oi < sess.*.objs_len do
+			if objs_c[oi].is_soft_group == 0 then
+				local otid = objs_c[oi].term_id
+				if not ast.term_is_pure_bool(actx, otid) then
+					all_bool = false
+				end
+				if not ast.term_is_pure_uf(actx, otid) then
+					all_uf = false
+				end
+				if not ast.term_is_pure_bv(actx, otid) then
+					all_bv = false
+				end
+				if not ast.term_is_pure_abv(actx, otid) then
+					all_abv = false
+				end
+				if not ast.term_is_pure_arith(actx, otid) then
+					all_arith = false
+				end
+				if not ast.term_is_pure_fp(actx, otid) then
+					all_fp = false
+				end
+				if not ast.term_is_pure_dt(actx, otid) then
+					all_dt = false
+				end
+				if not ast.term_is_pure_str(actx, otid) then
+					all_str = false
+				end
+			end
+			oi = oi + 1
+		end
+		local softs_c = sess.*.softs as *const abi.SoftAssert
+		local si: u32 = 0
+		while si < sess.*.softs_len do
+			local stid = softs_c[si].term_id
+			if not ast.term_is_pure_bool(actx, stid) then
+				all_bool = false
+			end
+			if not ast.term_is_pure_uf(actx, stid) then
+				all_uf = false
+			end
+			if not ast.term_is_pure_bv(actx, stid) then
+				all_bv = false
+			end
+			if not ast.term_is_pure_abv(actx, stid) then
+				all_abv = false
+			end
+			if not ast.term_is_pure_arith(actx, stid) then
+				all_arith = false
+			end
+			if not ast.term_is_pure_fp(actx, stid) then
+				all_fp = false
+			end
+			if not ast.term_is_pure_dt(actx, stid) then
+				all_dt = false
+			end
+			if not ast.term_is_pure_str(actx, stid) then
+				all_str = false
+			end
+			si = si + 1
+		end
+	end
 	if (not all_bool) and (not all_bv) and (not all_abv) and (not all_arith) and (not all_fp) and (not all_dt) and (not all_str) and (not all_uf) then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
@@ -3097,7 +4156,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 	end
 
 	// QF_S / QF_SLIA path (self-contained scope-exact CDCL(T) + LIA Simplex + Brzozowski Minterm Regex + Slot Solver!)
-	if all_str and (not all_bool) and (not all_arith) and (not all_uf) and (not all_abv) and (not all_fp) and (not all_dt) then
+	if all_str and (sess.*.objs_len == 0) and (not all_bool) and (not all_arith) and (not all_uf) and (not all_abv) and (not all_fp) and (not all_dt) then
 		if sess.*.named_len > 0 then
 			// Fail closed cleanly when :named assertions are present (no SAT unsat-core proof for local QF_SLIA)
 			sess.*.last_status = abi.STATUS_UNKNOWN
@@ -3188,6 +4247,46 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		end
 		sat_a[sess.*.named_len + i] = alit
 		i = i + 1
+	end
+
+	// M9A: OMT & Weighted MaxSMT optimization path when objectives or soft assertions are active!
+	if sess.*.objs_len > 0 then
+		local frag: u32 = 0
+		if all_bool or all_bv then
+			frag = OPT_FRAG_BOOL_BV
+		elseif all_abv then
+			frag = OPT_FRAG_ABV
+		elseif all_fp then
+			frag = OPT_FRAG_FP
+		elseif all_arith then
+			frag = OPT_FRAG_ARITH
+		elseif all_dt and (not all_uf) then
+			frag = OPT_FRAG_DT
+		elseif all_uf then
+			frag = OPT_FRAG_UF
+		else
+			sess.*.last_status = abi.STATUS_UNKNOWN
+			local _ = hsh.out_cstr(out, &s_unk[0])
+			return abi.STATUS_UNKNOWN
+		end
+		local ost = _run_opt_check_sat(sess, sat_a as *const u32, total_a, frag)
+		if ost == abi.STATUS_SAT then
+			sess.*.last_status = abi.STATUS_SAT
+			local _ = hsh.out_cstr(out, &s_sat[0])
+			return abi.STATUS_SAT
+		elseif ost == abi.STATUS_UNSAT then
+			sess.*.last_status = abi.STATUS_UNSAT
+			local _ = hsh.out_cstr(out, &s_unsat[0])
+			return abi.STATUS_UNSAT
+		elseif ost == abi.STATUS_ERR then
+			sess.*.last_status = abi.STATUS_ERR
+			local em_opt = "internal soundness bug: OMT optimal model failed direct AST verification"
+			emit_error(sess, &em_opt[0])
+			return abi.STATUS_ERR
+		end
+		sess.*.last_status = abi.STATUS_UNKNOWN
+		local _ = hsh.out_cstr(out, &s_unk[0])
+		return abi.STATUS_UNKNOWN
 	end
 
 	// Pure QF_BOOL & QF_BV bit-blasted SAT path (zero theory overhead, full DRAT verification!)
@@ -3650,6 +4749,146 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 	sess.*.last_status = abi.STATUS_UNKNOWN
 	local _ = hsh.out_cstr(out, &s_unk[0])
 	return abi.STATUS_UNKNOWN
+end
+
+export function add_objective(sess: *abi.SmtSession, tid: u32, is_max: bool): bool
+	if sess.*.oom ~= 0 then
+		return false
+	end
+	local actx = sess.*.ast as *const abi.AstContext
+	local sid = ast.sort_of(actx, tid)
+	if sid >= actx.*.sorts_len then
+		return false
+	end
+	local snd = (actx.*.sorts as *const abi.SortNode)[sid]
+	if (snd.kind ~= abi.SORT_INT) and (snd.kind ~= abi.SORT_REAL) and (snd.kind ~= abi.SORT_BITVEC) then
+		return false
+	end
+	local a = sess.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &sess.*.objs, &sess.*.objs_cap, sess.*.objs_len + 1, sizeof(abi.OptObjective)) then
+		sess.*.oom = 1
+		return false
+	end
+	local objs = sess.*.objs as *abi.OptObjective
+	local idx = sess.*.objs_len
+	_zero(&objs[idx] as *u8, sizeof(abi.OptObjective))
+	objs[idx].term_id = tid
+	if is_max then
+		objs[idx].kind = abi.OPT_MAX
+	else
+		objs[idx].kind = abi.OPT_MIN
+	end
+	objs[idx].sort_kind = snd.kind
+	if snd.kind == abi.SORT_BITVEC then
+		objs[idx].bv_width = snd.param0
+	end
+	objs[idx].res_kind = abi.OPT_RES_NONE
+	objs[idx].group_sym = abi.ID_NONE
+	bn.br_init((&objs[idx].val_rat[0]) as *abi.BigRat)
+	sess.*.objs_len = idx + 1
+	sess.*.last_status = abi.STATUS_UNKNOWN
+	return true
+end
+
+export function add_soft_assert(sess: *abi.SmtSession, tid: u32, w_ptr: *const u8, w_len: usize, group_sym: u32): bool
+	if sess.*.oom ~= 0 then
+		return false
+	end
+	local actx = sess.*.ast as *const abi.AstContext
+	if ast.sort_of(actx, tid) ~= actx.*.bool_sort then
+		return false
+	end
+	local a = sess.*.alloc as *seg.SegAlloc
+	local w: abi.BigRat
+	bn.br_init(&w)
+	defer bn.br_free(a, &w)
+	if ((w_ptr as u64) == 0) or (w_len == 0) then
+		if not bn.br_set_i64(a, &w, 1, 1) then
+			sess.*.oom = 1
+			return false
+		end
+	else
+		if not bn.br_parse_dec(a, &w, w_ptr, w_len) then
+			return false
+		end
+		if bn.br_sign(&w) < 0 then
+			return false
+		end
+	end
+	if not _grow_arr(a, &sess.*.softs, &sess.*.softs_cap, sess.*.softs_len + 1, sizeof(abi.SoftAssert)) then
+		sess.*.oom = 1
+		return false
+	end
+	local softs = sess.*.softs as *abi.SoftAssert
+	local sidx = sess.*.softs_len
+	_zero(&softs[sidx] as *u8, sizeof(abi.SoftAssert))
+	softs[sidx].term_id = tid
+	softs[sidx].group_sym = group_sym
+	bn.br_init((&softs[sidx].weight[0]) as *abi.BigRat)
+	if not bn.br_copy(a, (&softs[sidx].weight[0]) as *abi.BigRat, &w) then
+		bn.br_free(a, (&softs[sidx].weight[0]) as *abi.BigRat)
+		sess.*.oom = 1
+		return false
+	end
+	sess.*.softs_len = sidx + 1
+
+	// Ensure a soft-group objective exists for `group_sym`!
+	local found_g = false
+	local objs_ro = sess.*.objs as *const abi.OptObjective
+	local oi: u32 = 0
+	while oi < sess.*.objs_len do
+		if (objs_ro[oi].is_soft_group ~= 0) and (objs_ro[oi].group_sym == group_sym) then
+			found_g = true
+			break
+		end
+		oi = oi + 1
+	end
+	if not found_g then
+		if not _grow_arr(a, &sess.*.objs, &sess.*.objs_cap, sess.*.objs_len + 1, sizeof(abi.OptObjective)) then
+			sess.*.oom = 1
+			return false
+		end
+		local objs = sess.*.objs as *abi.OptObjective
+		local oidx = sess.*.objs_len
+		_zero(&objs[oidx] as *u8, sizeof(abi.OptObjective))
+		objs[oidx].term_id = abi.ID_NONE
+		objs[oidx].kind = abi.OPT_MIN
+		objs[oidx].sort_kind = abi.SORT_INT
+		objs[oidx].res_kind = abi.OPT_RES_NONE
+		objs[oidx].is_soft_group = 1
+		objs[oidx].group_sym = group_sym
+		bn.br_init((&objs[oidx].val_rat[0]) as *abi.BigRat)
+		sess.*.objs_len = oidx + 1
+	end
+	sess.*.last_status = abi.STATUS_UNKNOWN
+	return true
+end
+
+export function cmd_get_objectives(sess: *abi.SmtSession): bool
+	if sess.*.last_status ~= abi.STATUS_SAT then
+		local em = "objectives are not available"
+		emit_error(sess, &em[0])
+		return false
+	end
+	local out = sess.*.out as *abi.OutBuf
+	local actx = sess.*.ast as *const abi.AstContext
+	local a = sess.*.alloc as *seg.SegAlloc
+	local s_hdr = "(objectives\n"
+	local s_end = ")\n"
+	if not hsh.out_cstr(out, &s_hdr[0]) then
+		sess.*.oom = 1
+		return false
+	end
+	local objs = sess.*.objs as *const abi.OptObjective
+	local i: u32 = 0
+	while i < sess.*.objs_len do
+		if not omt.fmt_objective(a, actx, &objs[i], out) then
+			sess.*.oom = 1
+			return false
+		end
+		i = i + 1
+	end
+	return hsh.out_cstr(out, &s_end[0])
 end
 
 export function check_sat(sess: *abi.SmtSession): u64

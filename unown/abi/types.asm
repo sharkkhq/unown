@@ -507,8 +507,10 @@ struct ScopeFrame, layout=c
 	dt_sels_len:         u32
 	non_str_cnt:         u32
 	_pad_sf3:            u32
+	objs_len:            u32
+	softs_len:           u32
 end
-assert ScopeFrame.SIZE == 72
+assert ScopeFrame.SIZE == 80
 
 // Freestanding incremental SMT-LIB 2.6 session (288 bytes)
 struct SmtSession, layout=c
@@ -568,8 +570,14 @@ struct SmtSession, layout=c
 	non_dt_cnt:          u32
 	non_str_cnt:         u32
 	str_st:              u64
+	objs:                u64
+	objs_len:            u32
+	objs_cap:            u32
+	softs:               u64
+	softs_len:           u32
+	softs_cap:           u32
 end
-assert SmtSession.SIZE == 320
+assert SmtSession.SIZE == 352
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
@@ -1569,3 +1577,49 @@ struct StrState, layout=c
 	oom:              u32
 end
 assert StrState.SIZE == 88
+
+// ============================================================================
+// M9A: Optimization Modulo Theories (OMT) & Weighted MaxSMT
+// ============================================================================
+
+OPT_MAX = 0 // advise:ignore enum-opportunity
+OPT_MIN = 1
+
+OPT_RES_NONE      = 0 // advise:ignore enum-opportunity
+OPT_RES_FINITE    = 1
+OPT_RES_POS_INF   = 2
+OPT_RES_NEG_INF   = 3
+OPT_RES_EPS_MINUS = 4 // v - epsilon (strict supremum on Real)
+OPT_RES_EPS_PLUS  = 5 // v + epsilon (strict infimum on Real)
+
+// Tableau Primal Simplex optimization status
+TAB_OPT_FINITE    = 0 // advise:ignore enum-opportunity
+TAB_OPT_UNBOUNDED = 1
+TAB_OPT_ERR       = 2
+
+// Registered maximize / minimize / soft-group objective (112 bytes)
+struct OptObjective, layout=c
+	term_id:       u32
+	kind:          u32 // OPT_MAX or OPT_MIN
+	sort_kind:     u32 // SORT_INT, SORT_REAL, or SORT_BITVEC
+	bv_width:      u32
+	res_kind:      u32 // OPT_RES_*
+	is_soft_group: u32
+	group_sym:     u32
+	_pad0:         u32
+	val_rat:       u8[64] // abi.BigRat exact optimum
+	val_bv_limbs:  u64    // *u64 for wide BV optimum (freed on clear/destroy)
+	val_bv_nlimbs: u32
+	_pad1:         u32
+end
+assert OptObjective.SIZE == 112
+
+// Registered weighted soft assertion (80 bytes)
+struct SoftAssert, layout=c
+	term_id:   u32
+	group_sym: u32
+	weight:    u8[64] // abi.BigRat positive weight
+	_pad0:     u32
+	_pad1:     u32
+end
+assert SoftAssert.SIZE == 80

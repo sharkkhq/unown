@@ -4011,6 +4011,313 @@ def run_str_mode(args: argparse.Namespace, z3_path: str) -> int:
     return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
 
 
+def _parse_obj_val_norm(raw_out: str) -> Optional[str]:
+    """Extract normalized optimal objective value from `(objectives ...)` output for exact comparison vs Z3."""
+    lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+    idx = -1
+    for i, ln in enumerate(lines):
+        if ln.startswith("(objectives"):
+            idx = i
+            break
+    if idx < 0 or idx + 1 >= len(lines):
+        return None
+    entry = lines[idx + 1]
+    if not (entry.startswith("(") and entry.endswith(")")):
+        return None
+    inner = entry[1:-1].strip()
+    # Skip objective term (first balanced S-expr or empty before value if soft group)
+    if inner.startswith("("):
+        depth = 0
+        pos = 0
+        while pos < len(inner):
+            if inner[pos] == "(":
+                depth += 1
+            elif inner[pos] == ")":
+                depth -= 1
+                if depth == 0:
+                    pos += 1
+                    break
+            pos += 1
+        val = inner[pos:].strip()
+    else:
+        parts = inner.split(None, 1)
+        val = parts[1].strip() if len(parts) == 2 else parts[0].strip()
+    if "oo" in val:
+        return "-oo" if "-" in val else "+oo"
+    # Normalize numeric or epsilon expressions via Z3-free Fraction parser
+    from fractions import Fraction
+
+    def parse_rat(tok: str) -> Optional[Fraction]:
+        tok = tok.strip()
+        if tok.startswith("(- ") and tok.endswith(")"):
+            r = parse_rat(tok[3:-1])
+            return -r if r is not None else None
+        if tok.startswith("(/ ") and tok.endswith(")"):
+            body = tok[3:-1].strip()
+            # handle (- n) d or n d
+            if body.startswith("("):
+                d = 0
+                p = 0
+                while p < len(body):
+                    if body[p] == "(":
+                        d += 1
+                    elif body[p] == ")":
+                        d -= 1
+                        if d == 0:
+                            p += 1
+                            break
+                    p += 1
+                a = parse_rat(body[:p])
+                b = parse_rat(body[p:])
+            else:
+                ps = body.split()
+                if len(ps) != 2:
+                    return None
+                a, b = parse_rat(ps[0]), parse_rat(ps[1])
+            if a is not None and b is not None and b != 0:
+                return a / b
+            return None
+        try:
+            return Fraction(tok)
+        except Exception:
+            return None
+
+    if "epsilon" in val:
+        if val.startswith("(+ ") and val.endswith(")"):
+            body = val[3:-1].strip()
+            if body.startswith("("):
+                d = 0
+                p = 0
+                while p < len(body):
+                    if body[p] == "(":
+                        d += 1
+                    elif body[p] == ")":
+                        d -= 1
+                        if d == 0:
+                            p += 1
+                            break
+                    p += 1
+                vpart = body[:p].strip()
+                epart = body[p:].strip()
+            else:
+                ps = body.split(None, 1)
+                if len(ps) != 2:
+                    return val
+                vpart, epart = ps[0], ps[1]
+            r = parse_rat(vpart)
+            if r is not None:
+                esgn = "-eps" if "-" in epart else "+eps"
+                return f"{r.numerator}/{r.denominator}{esgn}"
+            return val
+        esgn = "-eps" if "-" in val else "+eps"
+        return f"0/1{esgn}"
+    r = parse_rat(val)
+    if r is not None:
+        return f"{r.numerator}/{r.denominator}"
+    return val
+
+
+def gen_omt_script(rng: random.Random, idx: int) -> Tuple[str, str]:
+    """Generate randomized OMT (QF_LIA, QF_LRA, QF_BV) and weighted MaxSMT scripts."""
+    fam = idx % 5
+    if fam == 0:
+        # QF_LIA OMT
+        lines = ["(set-logic QF_LIA)", "(declare-const x Int)", "(declare-const y Int)"]
+        if rng.random() < 0.85:
+            lo_x, hi_x = rng.randint(-5, 3), rng.randint(4, 15)
+            lo_y, hi_y = rng.randint(-5, 3), rng.randint(4, 15)
+            lines.append(f"(assert (and (>= x {lo_x if lo_x >= 0 else f'(- {-lo_x})'}) (<= x {hi_x})))")
+            lines.append(f"(assert (and (>= y {lo_y if lo_y >= 0 else f'(- {-lo_y})'}) (<= y {hi_y})))")
+        else:
+            lines.append("(assert (>= x 0))")
+            lines.append("(assert (>= y 0))")
+        for _ in range(rng.randint(1, 3)):
+            c1, c2, rhs = rng.randint(-3, 3), rng.randint(-3, 3), rng.randint(-10, 25)
+            op = rng.choice(["<=", ">="])
+            rhs_s = str(rhs) if rhs >= 0 else f"(- {-rhs})"
+            c1_s = str(c1) if c1 >= 0 else f"(- {-c1})"
+            c2_s = str(c2) if c2 >= 0 else f"(- {-c2})"
+            lines.append(f"(assert ({op} (+ (* {c1_s} x) (* {c2_s} y)) {rhs_s}))")
+        oc1, oc2 = rng.choice([-3, -2, -1, 1, 2, 3]), rng.choice([-2, -1, 0, 1, 2])
+        oc1_s = str(oc1) if oc1 >= 0 else f"(- {-oc1})"
+        oc2_s = str(oc2) if oc2 >= 0 else f"(- {-oc2})"
+        kind = rng.choice(["maximize", "minimize"])
+        lines.append(f"({kind} (+ (* {oc1_s} x) (* {oc2_s} y)))")
+        lines.append("(check-sat)")
+        lines.append("(get-objectives)")
+        return f"omt_lia_{idx}", "\n".join(lines) + "\n"
+
+    if fam == 1:
+        # QF_LRA OMT (including strict < / > bounds and disjunctions!)
+        lines = ["(set-logic QF_LRA)", "(declare-const x Real)", "(declare-const y Real)"]
+        if rng.random() < 0.85:
+            lo_x, hi_x = rng.randint(-4, 2), rng.randint(3, 12)
+            lo_y, hi_y = rng.randint(-4, 2), rng.randint(3, 12)
+            op1 = rng.choice([">=", ">"])
+            op2 = rng.choice(["<=", "<"])
+            lines.append(f"(assert (and ({op1} x {f'{lo_x}.0' if lo_x >= 0 else f'(- {-lo_x}.0)'}) ({op2} x {hi_x}.0)))")
+            lines.append(f"(assert (and (>= y {f'{lo_y}.0' if lo_y >= 0 else f'(- {-lo_y}.0)'}) (<= y {hi_y}.0)))")
+        else:
+            lines.append("(assert (>= x 0.0))")
+        if rng.random() < 0.5:
+            c1, c2, rhs = rng.randint(-2, 3), rng.randint(-2, 3), rng.randint(-5, 15)
+            op = rng.choice(["<=", "<", ">="])
+            rhs_s = f"{rhs}.0" if rhs >= 0 else f"(- {-rhs}.0)"
+            c1_s = f"{c1}.0" if c1 >= 0 else f"(- {-c1}.0)"
+            c2_s = f"{c2}.0" if c2 >= 0 else f"(- {-c2}.0)"
+            lines.append(f"(assert ({op} (+ (* {c1_s} x) (* {c2_s} y)) {rhs_s}))")
+        oc1, oc2 = rng.choice([-2, -1, 1, 2]), rng.choice([-1, 0, 1])
+        oc1_s = f"{oc1}.0" if oc1 >= 0 else f"(- {-oc1}.0)"
+        oc2_s = f"{oc2}.0" if oc2 >= 0 else f"(- {-oc2}.0)"
+        kind = rng.choice(["maximize", "minimize"])
+        lines.append(f"({kind} (+ (* {oc1_s} x) (* {oc2_s} y)))")
+        lines.append("(check-sat)")
+        lines.append("(get-objectives)")
+        return f"omt_lra_{idx}", "\n".join(lines) + "\n"
+
+    if fam == 2:
+        # QF_BV OMT (4, 8, 16-bit unsigned)
+        w = rng.choice([4, 8, 16])
+        lines = ["(set-logic QF_BV)", f"(declare-const a (_ BitVec {w}))", f"(declare-const b (_ BitVec {w}))"]
+        def bv(v: int) -> str:
+            return f"#x{v & ((1 << w) - 1):0{w // 4}x}"
+        lim1 = rng.getrandbits(w)
+        lim2 = rng.getrandbits(w)
+        lines.append(f"(assert ({rng.choice(['bvule', 'bvult', 'bvuge'])} a {bv(lim1)}))")
+        lines.append(f"(assert ({rng.choice(['bvule', 'bvuge'])} (bvadd a b) {bv(lim2)}))")
+        obj = rng.choice(["a", "b", "(bvadd a b)", "(bvxor a b)"])
+        lines.append(f"({rng.choice(['maximize', 'minimize'])} {obj})")
+        lines.append("(check-sat)")
+        lines.append("(get-objectives)")
+        return f"omt_bv_{idx}", "\n".join(lines) + "\n"
+
+    if fam == 3:
+        # Weighted MaxSAT (QF_BOOL)
+        lines = ["(set-logic ALL)"]
+        n = rng.randint(4, 6)
+        vs = [f"p{k}" for k in range(n)]
+        for v in vs:
+            lines.append(f"(declare-const {v} Bool)")
+        for _ in range(rng.randint(2, 5)):
+            lits = [v if rng.random() < 0.5 else f"(not {v})" for v in rng.sample(vs, rng.randint(2, 3))]
+            lines.append(f"(assert (or {' '.join(lits)}))")
+        for _ in range(rng.randint(4, 8)):
+            lits = [v if rng.random() < 0.5 else f"(not {v})" for v in rng.sample(vs, rng.randint(1, 2))]
+            f = lits[0] if len(lits) == 1 else f"(or {' '.join(lits)})"
+            w = rng.choice(["1", "2", "3", "5", "1.5", "2.5"])
+            lines.append(f"(assert-soft {f} :weight {w})")
+        lines.append("(check-sat)")
+        lines.append("(get-objectives)")
+        return f"maxsat_bool_{idx}", "\n".join(lines) + "\n"
+
+    # fam == 4: Weighted MaxSMT over QF_LIA / QF_BV
+    if idx % 2 == 0:
+        lines = ["(set-logic QF_LIA)", "(declare-const x Int)", "(declare-const y Int)"]
+        lines.append("(assert (and (>= x 0) (<= x 10) (>= y 0) (<= y 10)))")
+        for _ in range(rng.randint(4, 6)):
+            op = rng.choice(["=", "<=", ">="])
+            rhs = rng.randint(0, 10)
+            term = rng.choice(["x", "y", "(+ x y)"])
+            w = rng.randint(1, 7)
+            lines.append(f"(assert-soft ({op} {term} {rhs}) :weight {w})")
+        lines.append("(check-sat)")
+        lines.append("(get-objectives)")
+        return f"maxsmt_lia_{idx}", "\n".join(lines) + "\n"
+    else:
+        lines = ["(set-logic QF_BV)", "(declare-const a (_ BitVec 4))"]
+        for _ in range(rng.randint(4, 6)):
+            op = rng.choice(["=", "bvult", "bvugt"])
+            rhs = f"#x{rng.randint(0, 15):x}"
+            w = rng.randint(1, 7)
+            lines.append(f"(assert-soft ({op} a {rhs}) :weight {w})")
+        lines.append("(check-sat)")
+        lines.append("(get-objectives)")
+        return f"maxsmt_bv_{idx}", "\n".join(lines) + "\n"
+
+
+def run_omt_mode(args: argparse.Namespace, z3_path: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_omt_script(rng, i) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    sat_cnt = 0
+    unsat_cnt = 0
+    unk_cnt = 0
+    soundness_bugs = 0
+    opt_bugs = 0
+    errors = 0
+    total_u_ms = 0.0
+    total_z_ms = 0.0
+
+    def eval_one(item: Tuple[str, str]):
+        name, script = item
+        base_script = script.replace("(get-objectives)\n", "")
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, base_script, args.timeout)
+        z_st, z_out, z_ms, z_rc = run_smt_script(z3_cmd, base_script, args.timeout)
+        if u_rc == 0 and z_rc == 0 and u_st == ["sat"] and z_st == ["sat"]:
+            _, u_out, _, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+            _, z_out, _, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_out, z_ms, z_rc
+
+    t_wall0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = [ex.submit(eval_one, item) for item in cases]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            name, script, u_st, u_out, u_ms, u_rc, z_st, z_out, z_ms, z_rc = fut.result()
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+
+            if z_rc != 0 or not z_st:
+                continue
+            if u_rc != 0 or len(u_st) != 1 or u_st[0] not in ("sat", "unsat", "unknown"):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[ERROR        ] {name}: unown={u_st} (rc={u_rc}, out={u_out.strip()[:80]!r}) "
+                    f"vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                errors += 1
+            elif u_st[0] in ("sat", "unsat") and z_st[0] in ("sat", "unsat") and u_st[0] != z_st[0]:
+                path = save_regression(name, script, ".smt2")
+                print(f"[SOUNDNESS-BUG] {name}: unown={u_st} vs z3={z_st} -> saved {path}", flush=True)
+                soundness_bugs += 1
+            elif u_st[0] == "sat" and z_st[0] == "sat":
+                uv = _parse_obj_val_norm(u_out)
+                zv = _parse_obj_val_norm(z_out)
+                if uv is None or zv is None or uv != zv:
+                    path = save_regression(name, script, ".smt2")
+                    print(
+                        f"[OPT-MISMATCH ] {name}: unown_opt={uv!r} vs z3_opt={zv!r} -> saved {path}",
+                        flush=True,
+                    )
+                    opt_bugs += 1
+                else:
+                    sat_cnt += 1
+            elif u_st[0] == "unsat":
+                unsat_cnt += 1
+            else:
+                unk_cnt += 1
+
+            if args.verbose or (done % 250 == 0 and done < len(cases)):
+                print(
+                    f"# progress: {done}/{len(cases)} (sat={sat_cnt}, unsat={unsat_cnt}, unk={unk_cnt}, "
+                    f"bugs={soundness_bugs + opt_bugs}, errs={errors})",
+                    flush=True,
+                )
+
+    wall_s = time.monotonic() - t_wall0
+    n = max(1, len(cases))
+    print(
+        f"# vapor OMT/MaxSMT summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat, {unk_cnt} unk), "
+        f"{soundness_bugs} soundness_bugs, {opt_bugs} opt_bugs, {errors} errors | "
+        f"wall={wall_s:.2f}s | avg unown={total_u_ms / n:.2f}ms vs z3={total_z_ms / n:.2f}ms"
+    )
+    return 0 if (soundness_bugs == 0 and opt_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
+
+
 def run_sat_mode(args: argparse.Namespace, z3_path: str) -> int:
     cases = build_sat_corpus(args.count, args.seed)
     unown_cmd = [args.unown, "--dimacs", "-in"]
@@ -4134,7 +4441,7 @@ def run_smt_mode(args: argparse.Namespace, z3_path: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia", "fp", "dt", "str"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia", "fp", "dt", "str", "omt"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
@@ -4173,6 +4480,8 @@ def main() -> int:
         return run_dt_mode(args, z3_path)
     if args.mode == "str":
         return run_str_mode(args, z3_path)
+    if args.mode == "omt":
+        return run_omt_mode(args, z3_path)
     return run_smt_mode(args, z3_path)
 
 

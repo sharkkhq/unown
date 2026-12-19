@@ -51,6 +51,7 @@ HYDRO_SRCS := \
 	unown/theory/simplex.hydro \
 	unown/theory/nla/poly.hydro \
 	unown/theory/str.hydro \
+	unown/opt/omt.hydro \
 	unown/smt2/session.hydro \
 	unown/smt2/parser.hydro \
 	cli/main.hydro
@@ -170,6 +171,15 @@ $(BUILD_DIR)/asm/unown/theory/nla/poly.asm: unown/theory/nla/poly.hydro \
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
+$(BUILD_DIR)/asm/unown/opt/omt.asm: unown/opt/omt.hydro \
+		$(BUILD_DIR)/asm/unown/core/hash.asm \
+		$(BUILD_DIR)/asm/unown/core/bignum.asm \
+		$(BUILD_DIR)/asm/unown/core/ast.asm \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
 $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/core/bignum.asm \
@@ -187,6 +197,7 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/theory/simplex.asm \
 		$(BUILD_DIR)/asm/unown/theory/nla/poly.asm \
 		$(BUILD_DIR)/asm/unown/theory/str.asm \
+		$(BUILD_DIR)/asm/unown/opt/omt.asm \
 		$(HYDRO)
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
@@ -246,6 +257,7 @@ test: build check
 	bash tests/test_m8a.sh
 	bash tests/test_m8b.sh
 	bash tests/test_m8c.sh
+	bash tests/test_m9a.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown
@@ -261,6 +273,7 @@ vapor: build
 	python3 tools/vapor_diff.py --mode fp --unown $(BUILD_DIR)/unown --count 500 --strict
 	python3 tools/vapor_diff.py --mode dt --unown $(BUILD_DIR)/unown --count 500 --strict
 	python3 tools/vapor_diff.py --mode str --unown $(BUILD_DIR)/unown --count 500
+	python3 tools/vapor_diff.py --mode omt --unown $(BUILD_DIR)/unown --count 500 --strict
 
 vapor-sat: build
 	python3 tools/vapor_diff.py --mode sat --unown $(BUILD_DIR)/unown --count 10000

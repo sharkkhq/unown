@@ -27,6 +27,10 @@ const MAX_GOMORY_CUTS: u32 = 16
 const MAX_NLA_ROUNDS: u32 = 400
 const MAX_REAL_NLA_ROUNDS: u32 = 48
 const MAX_NLA_LIMBS: u32 = 4
+const MAX_OPT_ITERS: u32 = 50000
+const RATIO_UNBOUNDED: u32 = 0
+const RATIO_BOUNDED: u32 = 1
+const RATIO_ERR: u32 = 2
 
 // Simplex variable (non-basic or basic)
 struct ArithVar
@@ -4079,6 +4083,485 @@ export function fill_model_view(st: *const abi.ArithState, sctx: *const abi.SatS
 	out.*.lit_map_len = term_to_lit_cap
 	out.*.num_sat_vars = sctx.*.num_vars
 	out.*.valid = st.*.model_valid
+end
+
+// ============================================================================
+// Primal Simplex Objective Optimization (Bland's Rule)
+// ============================================================================
+
+function _opt_rc_free(a: *seg.SegAlloc, ptr: u64, n: u32)
+	if ptr ~= 0 then
+		local rc = ptr as *abi.BigRat
+		local i: u32 = 0
+		while i < n do
+			bn.br_free(a, &rc[i])
+			i = i + 1
+		end
+		seg.seg_free(a, ptr as *u8)
+	end
+end
+
+function _opt_pick_entering(st: *abi.ArithState, rc: *const abi.BigRat, nvars: u32): (u32, bool)
+	local a = st.*.alloc as *seg.SegAlloc
+	local vs = st.*.vars as *const ArithVar
+	local j: u32 = 0
+	while j < nvars do
+		if vs[j].is_basic == 0 then
+			local s = bn.br_sign(&rc[j])
+			if s > 0 then
+				local room = true
+				if vs[j].has_hi ~= 0 then
+					local c, ok = bn.dr_cmp(a, &vs[j].val, &vs[j].hi)
+					if not ok then
+						st.*.oom = 1
+						return abi.ID_NONE, false
+					end
+					if c >= 0 then
+						room = false
+					end
+				end
+				if room then
+					return j, true
+				end
+			elseif s < 0 then
+				local room = true
+				if vs[j].has_lo ~= 0 then
+					local c, ok = bn.dr_cmp(a, &vs[j].val, &vs[j].lo)
+					if not ok then
+						st.*.oom = 1
+						return abi.ID_NONE, false
+					end
+					if c <= 0 then
+						room = false
+					end
+				end
+				if room then
+					return j, true
+				end
+			end
+		end
+		j = j + 1
+	end
+	return abi.ID_NONE, true
+end
+
+function _opt_ratio(st: *abi.ArithState, j: u32, dir: i32, out_theta: *abi.DeltaRat, out_leave: *u32, out_leave_hi: *u32): u32
+	local a = st.*.alloc as *seg.SegAlloc
+	local vs = st.*.vars as *const ArithVar
+	local best: abi.DeltaRat
+	local cand: abi.DeltaRat
+	local denom: abi.BigRat
+	local inv: abi.BigRat
+	local one: abi.BigRat
+	bn.dr_init(&best)
+	bn.dr_init(&cand)
+	bn.br_init(&denom)
+	bn.br_init(&inv)
+	bn.br_init(&one)
+	defer bn.dr_free(a, &best)
+	defer bn.dr_free(a, &cand)
+	defer bn.br_free(a, &denom)
+	defer bn.br_free(a, &inv)
+	defer bn.br_free(a, &one)
+	if not bn.br_set_i64(a, &one, 1, 1) then
+		st.*.oom = 1
+		return RATIO_ERR
+	end
+
+	local has_best = false
+	local best_leave: u32 = abi.ID_NONE
+	local best_hi: u32 = 0
+	if dir > 0 then
+		if vs[j].has_hi ~= 0 then
+			if not bn.dr_sub(a, &best, &vs[j].hi, &vs[j].val) then
+				st.*.oom = 1
+				return RATIO_ERR
+			end
+			has_best = true
+			best_leave = abi.ID_NONE
+			best_hi = 1
+		end
+	else
+		if vs[j].has_lo ~= 0 then
+			if not bn.dr_sub(a, &best, &vs[j].val, &vs[j].lo) then
+				st.*.oom = 1
+				return RATIO_ERR
+			end
+			has_best = true
+			best_leave = abi.ID_NONE
+			best_hi = 0
+		end
+	end
+
+	local rs = st.*.rows as *const TableauRow
+	local r: u32 = 0
+	while r < st.*.rows_len do
+		local es = rs[r].entries as *const RowEntry
+		local rlen = rs[r].len
+		local pos: u32 = abi.ID_NONE
+		local k: u32 = 0
+		while k < rlen do
+			if es[k].var_id == j then
+				pos = k
+				break
+			end
+			k = k + 1
+		end
+		if pos ~= abi.ID_NONE then
+			local b = rs[r].basic_var
+			local coeff = &es[pos].coeff
+			local sc = bn.br_sign(coeff)
+			local dsgn: i32 = sc
+			if dir < 0 then
+				dsgn = 0 - dsgn
+			end
+			local use_bnd: u32 = 0
+			if dsgn > 0 then
+				if vs[b].has_hi ~= 0 then
+					use_bnd = 1
+				end
+			elseif dsgn < 0 then
+				if vs[b].has_lo ~= 0 then
+					use_bnd = 2
+				end
+			end
+			if use_bnd ~= 0 then
+				if use_bnd == 1 then
+					if not bn.dr_sub(a, &cand, &vs[b].hi, &vs[b].val) then
+						st.*.oom = 1
+						return RATIO_ERR
+					end
+				else
+					if not bn.dr_sub(a, &cand, &vs[b].val, &vs[b].lo) then
+						st.*.oom = 1
+						return RATIO_ERR
+					end
+				end
+				if not bn.br_copy(a, &denom, coeff) then
+					st.*.oom = 1
+					return RATIO_ERR
+				end
+				if bn.br_sign(&denom) < 0 then
+					bn.br_neg(&denom)
+				end
+				if not bn.br_div(a, &inv, &one, &denom) then
+					st.*.oom = 1
+					return RATIO_ERR
+				end
+				if not bn.br_mul(a, bn.dr_v(&cand), bn.dr_v(&cand), &inv) then
+					st.*.oom = 1
+					return RATIO_ERR
+				end
+				if not bn.br_mul(a, bn.dr_d(&cand), bn.dr_d(&cand), &inv) then
+					st.*.oom = 1
+					return RATIO_ERR
+				end
+				local better = false
+				if not has_best then
+					better = true
+				else
+					local c, ok = bn.dr_cmp(a, &cand, &best)
+					if not ok then
+						st.*.oom = 1
+						return RATIO_ERR
+					end
+					if c < 0 then
+						better = true
+					elseif (c == 0) and (best_leave ~= abi.ID_NONE) then
+						if b < best_leave then
+							better = true
+						end
+					end
+				end
+				if better then
+					if not bn.dr_copy(a, &best, &cand) then
+						st.*.oom = 1
+						return RATIO_ERR
+					end
+					best_leave = b
+					if use_bnd == 1 then
+						best_hi = 1
+					else
+						best_hi = 0
+					end
+					has_best = true
+				end
+			end
+		end
+		r = r + 1
+	end
+
+	if not has_best then
+		return RATIO_UNBOUNDED
+	end
+	if not bn.dr_copy(a, out_theta, &best) then
+		st.*.oom = 1
+		return RATIO_ERR
+	end
+	out_leave.* = best_leave
+	out_leave_hi.* = best_hi
+	return RATIO_BOUNDED
+end
+
+function _opt_update_rc(st: *abi.ArithState, rc: *abi.BigRat, entering: u32, leaving: u32): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	local rcj: abi.BigRat
+	bn.br_init(&rcj)
+	defer bn.br_free(a, &rcj)
+	if not bn.br_copy(a, &rcj, &rc[entering]) then
+		return false
+	end
+	bn.br_set_zero(&rc[entering])
+	bn.br_set_zero(&rc[leaving])
+	local vs = st.*.vars as *const ArithVar
+	local rid = vs[entering].row_id
+	local rs = st.*.rows as *const TableauRow
+	local es = rs[rid].entries as *const RowEntry
+	local k: u32 = 0
+	while k < rs[rid].len do
+		if not bn.br_add_mul(a, &rc[es[k].var_id], &rcj, &es[k].coeff) then
+			return false
+		end
+		k = k + 1
+	end
+	return true
+end
+
+function _opt_eval_obj(st: *abi.ArithState, rc: *const abi.BigRat, nvars: u32, c0: *const abi.BigRat, out: *abi.DeltaRat): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	if not bn.dr_set_rat(a, out, c0, 0) then
+		return false
+	end
+	local vs = st.*.vars as *const ArithVar
+	local j: u32 = 0
+	while j < nvars do
+		if vs[j].is_basic == 0 then
+			if not bn.dr_add_mul(a, out, &vs[j].val, &rc[j]) then
+				return false
+			end
+		end
+		j = j + 1
+	end
+	return true
+end
+
+export function optimize_tableau(st: *abi.ArithState, obj_tid: u32, is_max: bool, out_val: *abi.DeltaRat): u32
+	local a = st.*.alloc as *seg.SegAlloc
+	if (st.*.oom ~= 0) or (st.*.non_linear_seen ~= 0) then
+		return abi.TAB_OPT_ERR
+	end
+
+	local obj: LinExpr
+	_lin_init(&obj)
+	defer _lin_free(a, &obj)
+	if not _lower_to_lin(st, obj_tid, &obj) then
+		return abi.TAB_OPT_ERR
+	end
+	if (st.*.oom ~= 0) or (st.*.non_linear_seen ~= 0) then
+		return abi.TAB_OPT_ERR
+	end
+
+	local nvars = st.*.vars_len
+	local rc_ptr: u64 = 0
+	if nvars > 0 then
+		local p = seg.seg_alloc(a, (nvars as usize) * sizeof(abi.BigRat))
+		if (p as u64) == 0 then
+			st.*.oom = 1
+			return abi.TAB_OPT_ERR
+		end
+		rc_ptr = p as u64
+	end
+	local rc = rc_ptr as *abi.BigRat
+	local ri: u32 = 0
+	while ri < nvars do
+		bn.br_init(&rc[ri])
+		ri = ri + 1
+	end
+	defer _opt_rc_free(a, rc_ptr, nvars)
+
+	local c0: abi.BigRat
+	bn.br_init(&c0)
+	defer bn.br_free(a, &c0)
+	if not bn.br_copy(a, &c0, &obj.c) then
+		st.*.oom = 1
+		return abi.TAB_OPT_ERR
+	end
+
+	local ts = obj.terms as *const RowEntry
+	local ti: u32 = 0
+	while ti < obj.len do
+		local vid = ts[ti].var_id
+		local vs = st.*.vars as *const ArithVar
+		if vs[vid].is_basic == 0 then
+			if not bn.br_add(a, &rc[vid], &rc[vid], &ts[ti].coeff) then
+				st.*.oom = 1
+				return abi.TAB_OPT_ERR
+			end
+		else
+			local rid = vs[vid].row_id
+			local rs = st.*.rows as *const TableauRow
+			local es = rs[rid].entries as *const RowEntry
+			local k: u32 = 0
+			while k < rs[rid].len do
+				if not bn.br_add_mul(a, &rc[es[k].var_id], &ts[ti].coeff, &es[k].coeff) then
+					st.*.oom = 1
+					return abi.TAB_OPT_ERR
+				end
+				k = k + 1
+			end
+		end
+		ti = ti + 1
+	end
+
+	if not is_max then
+		bn.br_neg(&c0)
+		local ni: u32 = 0
+		while ni < nvars do
+			bn.br_neg(&rc[ni])
+			ni = ni + 1
+		end
+	end
+
+	local theta: abi.DeltaRat
+	local target: abi.DeltaRat
+	local new_xj: abi.DeltaRat
+	local one: abi.BigRat
+	local neg_one: abi.BigRat
+	bn.dr_init(&theta)
+	bn.dr_init(&target)
+	bn.dr_init(&new_xj)
+	bn.br_init(&one)
+	bn.br_init(&neg_one)
+	defer bn.dr_free(a, &theta)
+	defer bn.dr_free(a, &target)
+	defer bn.dr_free(a, &new_xj)
+	defer bn.br_free(a, &one)
+	defer bn.br_free(a, &neg_one)
+	if (not bn.br_set_i64(a, &one, 1, 1)) or (not bn.br_set_i64(a, &neg_one, -1, 1)) then
+		st.*.oom = 1
+		return abi.TAB_OPT_ERR
+	end
+
+	local iters: u32 = 0
+	while iters < MAX_OPT_ITERS do
+		iters = iters + 1
+		local entering, ok_pick = _opt_pick_entering(st, rc, nvars)
+		if not ok_pick then
+			return abi.TAB_OPT_ERR
+		end
+		if entering == abi.ID_NONE then
+			if not _opt_eval_obj(st, rc, nvars, &c0, &target) then
+				st.*.oom = 1
+				return abi.TAB_OPT_ERR
+			end
+			if not is_max then
+				bn.br_neg(bn.dr_v(&target))
+				bn.br_neg(bn.dr_d(&target))
+			end
+			if not bn.dr_copy(a, out_val, &target) then
+				st.*.oom = 1
+				return abi.TAB_OPT_ERR
+			end
+			local snapped = _snap_nonbasic_deltas(st)
+			if st.*.oom ~= 0 then
+				return abi.TAB_OPT_ERR
+			end
+			if snapped then
+				local sres = _simplex_solve(st)
+				if sres ~= abi.ARITH_SAT then
+					return abi.TAB_OPT_ERR
+				end
+			end
+			if not materialize_current_model(st) then
+				return abi.TAB_OPT_ERR
+			end
+			return abi.TAB_OPT_FINITE
+		end
+
+		local dir: i32 = 1
+		if bn.br_sign(&rc[entering]) < 0 then
+			dir = -1
+		end
+		local leave: u32 = abi.ID_NONE
+		local leave_hi: u32 = 0
+		local rstat = _opt_ratio(st, entering, dir, &theta, &leave, &leave_hi)
+		if rstat == RATIO_ERR then
+			return abi.TAB_OPT_ERR
+		end
+		if rstat == RATIO_UNBOUNDED then
+			return abi.TAB_OPT_UNBOUNDED
+		end
+		local vs = st.*.vars as *ArithVar
+		if leave == abi.ID_NONE then
+			if dir > 0 then
+				if not bn.dr_copy(a, &target, &vs[entering].hi) then
+					st.*.oom = 1
+					return abi.TAB_OPT_ERR
+				end
+			else
+				if not bn.dr_copy(a, &target, &vs[entering].lo) then
+					st.*.oom = 1
+					return abi.TAB_OPT_ERR
+				end
+			end
+			if not _update_nonbasic(st, entering, &target) then
+				return abi.TAB_OPT_ERR
+			end
+		else
+			if not bn.dr_copy(a, &new_xj, &vs[entering].val) then
+				st.*.oom = 1
+				return abi.TAB_OPT_ERR
+			end
+			if dir > 0 then
+				if not bn.dr_add_mul(a, &new_xj, &theta, &one) then
+					st.*.oom = 1
+					return abi.TAB_OPT_ERR
+				end
+			else
+				if not bn.dr_add_mul(a, &new_xj, &theta, &neg_one) then
+					st.*.oom = 1
+					return abi.TAB_OPT_ERR
+				end
+			end
+			if not _update_nonbasic(st, entering, &new_xj) then
+				return abi.TAB_OPT_ERR
+			end
+			if leave_hi ~= 0 then
+				if not bn.dr_copy(a, &target, &vs[leave].hi) then
+					st.*.oom = 1
+					return abi.TAB_OPT_ERR
+				end
+			else
+				if not bn.dr_copy(a, &target, &vs[leave].lo) then
+					st.*.oom = 1
+					return abi.TAB_OPT_ERR
+				end
+			end
+			if not _pivot_and_update(st, leave, entering, &target) then
+				return abi.TAB_OPT_ERR
+			end
+			if not _opt_update_rc(st, rc, entering, leave) then
+				st.*.oom = 1
+				return abi.TAB_OPT_ERR
+			end
+		end
+	end
+	return abi.TAB_OPT_ERR
+end
+
+export function has_int_vars(st: *const abi.ArithState): bool
+	if ((st as u64) == 0) or (st.*.vars == 0) then
+		return false
+	end
+	local vs = st.*.vars as *const ArithVar
+	local i: u32 = 0
+	while i < st.*.vars_len do
+		if vs[i].is_int ~= 0 then
+			return true
+		end
+		i = i + 1
+	end
+	return false
 end
 
 end
