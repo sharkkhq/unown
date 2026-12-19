@@ -6,9 +6,12 @@ module_version 0, 1, 0
 import "unown/abi/types.asm" as abi
 import "std/alloc/seg.asm" as seg
 import "std/mem.asm" as smem
+import "build/asm/unown/core/bignum.asm" as bn
 
 const MAX_FRAMES: u32 = 0x0fffffff
 const MEMO_VISITING: u8 = 3
+const ARITH_MS_VISITING: u8 = 1
+const ARITH_MS_DONE: u8 = 2
 
 // QF_ABV iterative job kinds (explicit continuation stack, no recursion)
 const ABV_JT_TERM  = 0
@@ -4818,6 +4821,1099 @@ export function verify_abv_assertions(actx: *const abi.AstContext, bmv: *const a
 		local off = offp[root]
 		local pool = st.limb_pool as *const u64
 		if (pool[off as usize] & 1) ~= 1 then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+	return abi.STATUS_SAT
+end
+
+// ============================================================================
+// QF_LRA / QF_LIA / QF_LIRA Independent Direct AST Model Evaluator
+// Exact arbitrary-precision BigRat semantics, strictly iterative DFS.
+// ============================================================================
+
+// Explicit iterative DFS work entry for arithmetic evaluation (24 bytes)
+struct ArithWorkEntry
+	tid:      u32
+	mode:     u32
+	next:     u32
+	args_off: u32
+	args_len: u32
+	_pad:     u32
+end
+
+// Shared arithmetic evaluator state (caller-owned, zero globals)
+struct ArithState
+	ast:           u64
+	model:         u64
+	alloc:         u64
+	terms:         u64
+	term_args:     u64
+	sorts:         u64
+	syms:          u64
+	str_bytes:     u64
+	memo_state:    u64
+	memo_rat:      u64
+	work:          u64
+	str_len:       u64
+	terms_len:     u32
+	term_args_len: u32
+	sorts_len:     u32
+	syms_len:      u32
+	bool_sort:     u32
+	work_len:      u32
+	work_cap:      u32
+	_pad:          u32
+end
+
+function _arith_state_init(st: *ArithState, ast: *const abi.AstContext, model: *const abi.ArithModelView, alloc: *seg.SegAlloc)
+	local _ = smem.zero(st as *u8, sizeof(ArithState) as usize)
+	st.*.ast = ast as u64
+	st.*.model = model as u64
+	st.*.alloc = alloc as u64
+	st.*.terms = ast.*.terms
+	st.*.term_args = ast.*.term_args
+	st.*.sorts = ast.*.sorts
+	st.*.syms = ast.*.syms
+	st.*.str_bytes = ast.*.str_bytes
+	st.*.str_len = ast.*.str_len
+	st.*.terms_len = ast.*.terms_len
+	st.*.term_args_len = ast.*.term_args_len
+	st.*.sorts_len = ast.*.sorts_len
+	st.*.syms_len = ast.*.syms_len
+	st.*.bool_sort = ast.*.bool_sort
+end
+
+function _arith_state_destroy(st: *ArithState)
+	local alloc = st.*.alloc as *seg.SegAlloc
+	if (alloc as u64) == 0 then
+		return
+	end
+	if st.*.memo_rat ~= 0 then
+		local rats = st.*.memo_rat as *abi.BigRat
+		local i: u32 = 0
+		while i < st.*.terms_len do
+			bn.br_free(alloc, &rats[i])
+			i = i + 1
+		end
+		seg.seg_free(alloc, st.*.memo_rat as *u8)
+		st.*.memo_rat = 0
+	end
+	if st.*.memo_state ~= 0 then
+		seg.seg_free(alloc, st.*.memo_state as *u8)
+		st.*.memo_state = 0
+	end
+	if st.*.work ~= 0 then
+		seg.seg_free(alloc, st.*.work as *u8)
+		st.*.work = 0
+	end
+	st.*.work_len = 0
+	st.*.work_cap = 0
+end
+
+function _arith_ensure_buffers(st: *ArithState): bool
+	if st.*.terms == 0 then
+		return false
+	end
+	if st.*.terms_len == 0 then
+		return false
+	end
+	local state_bytes = st.*.terms_len as u64
+	local state_ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, state_bytes as usize)
+	if (state_ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.zero(state_ptr, state_bytes as usize)
+	st.*.memo_state = state_ptr as u64
+	local rat_bytes = state_bytes * 64
+	local rat_ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, rat_bytes as usize)
+	if (rat_ptr as u64) == 0 then
+		return false
+	end
+	local _rz = smem.zero(rat_ptr, rat_bytes as usize)
+	st.*.memo_rat = rat_ptr as u64
+	return true
+end
+
+function _arith_reserve_work(st: *ArithState, need: u32): bool
+	if need <= st.*.work_cap then
+		return true
+	end
+	if need > MAX_FRAMES then
+		return false
+	end
+	local cap: u64 = st.*.work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < (need as u64) do
+		cap = cap * 2
+	end
+	if cap > (MAX_FRAMES as u64) then
+		cap = need as u64
+	end
+	local bytes = cap * (sizeof(ArithWorkEntry) as u64)
+	local new_ptr = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.work as *u8, bytes as usize)
+	if (new_ptr as u64) == 0 then
+		return false
+	end
+	st.*.work = new_ptr as u64
+	st.*.work_cap = cap as u32
+	return true
+end
+
+function _arith_push_entry(st: *ArithState, tid: u32): bool
+	local need = st.*.work_len + 1
+	if not _arith_reserve_work(st, need) then
+		return false
+	end
+	local entries = st.*.work as *ArithWorkEntry
+	local idx = st.*.work_len as usize
+	entries[idx].tid = tid
+	entries[idx].mode = 0
+	entries[idx].next = 0
+	entries[idx].args_off = 0
+	entries[idx].args_len = 0
+	entries[idx]._pad = 0
+	st.*.work_len = need
+	return true
+end
+
+function _arith_sort_kind(st: *const ArithState, sid: u32): u32
+	if sid >= st.*.sorts_len then
+		return abi.ID_NONE
+	end
+	if st.*.sorts == 0 then
+		return abi.ID_NONE
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	return sorts[sid].kind
+end
+
+function _arith_kind_ok(k: u32): bool
+	if k == abi.SORT_BOOL then
+		return true
+	end
+	if k == abi.SORT_INT then
+		return true
+	end
+	return k == abi.SORT_REAL
+end
+
+function _arith_operand_ok(ck: u32, rk: u32): bool
+	if rk == abi.SORT_INT then
+		return ck == abi.SORT_INT
+	elseif rk == abi.SORT_REAL then
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	end
+	return false
+end
+
+function _arith_truth(r: *const abi.BigRat): (u32, bool)
+	if not bn.br_is_int(r) then
+		return 0, false
+	end
+	if bn.br_is_zero(r) then
+		return 0, true
+	end
+	if bn.bi_is_one(bn.br_num_c(r)) then
+		return 1, true
+	end
+	return 0, false
+end
+
+function _arith_set_bool(alloc: *seg.SegAlloc, dst: *abi.BigRat, v: u32): bool
+	if v ~= 0 then
+		return bn.br_set_i64(alloc, dst, 1, 1)
+	end
+	return bn.br_set_i64(alloc, dst, 0, 1)
+end
+
+function _arith_validate_apply(st: *const ArithState, op: u32, nsort_k: u32, args_off: u32, args_len: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local argp = st.*.term_args as *const u32
+	if (op == abi.ARITH_OP_ADD) or (op == abi.ARITH_OP_SUB) or (op == abi.ARITH_OP_MUL) then
+		if args_len < 2 then
+			return false
+		end
+		if (nsort_k ~= abi.SORT_INT) and (nsort_k ~= abi.SORT_REAL) then
+			return false
+		end
+		local j: u32 = 0
+		while j < args_len do
+			local ck = _arith_sort_kind(st, nodes[argp[args_off + j]].sort)
+			if not _arith_operand_ok(ck, nsort_k) then
+				return false
+			end
+			j = j + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_NEG then
+		if args_len ~= 1 then
+			return false
+		end
+		if (nsort_k ~= abi.SORT_INT) and (nsort_k ~= abi.SORT_REAL) then
+			return false
+		end
+		local ck = _arith_sort_kind(st, nodes[argp[args_off]].sort)
+		return _arith_operand_ok(ck, nsort_k)
+	elseif op == abi.ARITH_OP_RDIV then
+		if args_len < 2 then
+			return false
+		end
+		if nsort_k ~= abi.SORT_REAL then
+			return false
+		end
+		local j: u32 = 0
+		while j < args_len do
+			local ck = _arith_sort_kind(st, nodes[argp[args_off + j]].sort)
+			if (ck ~= abi.SORT_INT) and (ck ~= abi.SORT_REAL) then
+				return false
+			end
+			j = j + 1
+		end
+		return true
+	elseif (op == abi.ARITH_OP_IDIV) or (op == abi.ARITH_OP_MOD) then
+		if op == abi.ARITH_OP_MOD then
+			if args_len ~= 2 then
+				return false
+			end
+		else
+			if args_len < 2 then
+				return false
+			end
+		end
+		if nsort_k ~= abi.SORT_INT then
+			return false
+		end
+		local j: u32 = 0
+		while j < args_len do
+			local ck = _arith_sort_kind(st, nodes[argp[args_off + j]].sort)
+			if ck ~= abi.SORT_INT then
+				return false
+			end
+			j = j + 1
+		end
+		return true
+	elseif op == abi.ARITH_OP_ABS then
+		if args_len ~= 1 then
+			return false
+		end
+		if (nsort_k ~= abi.SORT_INT) and (nsort_k ~= abi.SORT_REAL) then
+			return false
+		end
+		local ck = _arith_sort_kind(st, nodes[argp[args_off]].sort)
+		return _arith_operand_ok(ck, nsort_k)
+	elseif op == abi.ARITH_OP_TO_REAL then
+		if args_len ~= 1 then
+			return false
+		end
+		if nsort_k ~= abi.SORT_REAL then
+			return false
+		end
+		local ck = _arith_sort_kind(st, nodes[argp[args_off]].sort)
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	elseif op == abi.ARITH_OP_TO_INT then
+		if args_len ~= 1 then
+			return false
+		end
+		if nsort_k ~= abi.SORT_INT then
+			return false
+		end
+		local ck = _arith_sort_kind(st, nodes[argp[args_off]].sort)
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	elseif op == abi.ARITH_OP_IS_INT then
+		if args_len ~= 1 then
+			return false
+		end
+		if nsort_k ~= abi.SORT_BOOL then
+			return false
+		end
+		local ck = _arith_sort_kind(st, nodes[argp[args_off]].sort)
+		return (ck == abi.SORT_INT) or (ck == abi.SORT_REAL)
+	elseif op == abi.ARITH_OP_DIVISIBLE then
+		if args_len ~= 2 then
+			return false
+		end
+		if nsort_k ~= abi.SORT_BOOL then
+			return false
+		end
+		local k0 = _arith_sort_kind(st, nodes[argp[args_off]].sort)
+		local k1 = _arith_sort_kind(st, nodes[argp[args_off + 1]].sort)
+		return (k0 == abi.SORT_INT) and (k1 == abi.SORT_INT)
+	elseif (op == abi.ARITH_OP_LT) or (op == abi.ARITH_OP_LE) or (op == abi.ARITH_OP_GT) or (op == abi.ARITH_OP_GE) then
+		if args_len < 2 then
+			return false
+		end
+		if nsort_k ~= abi.SORT_BOOL then
+			return false
+		end
+		local k0 = _arith_sort_kind(st, nodes[argp[args_off]].sort)
+		if (k0 ~= abi.SORT_INT) and (k0 ~= abi.SORT_REAL) then
+			return false
+		end
+		local j: u32 = 1
+		while j < args_len do
+			local ck = _arith_sort_kind(st, nodes[argp[args_off + j]].sort)
+			if ck ~= k0 then
+				return false
+			end
+			j = j + 1
+		end
+		return true
+	end
+	return false
+end
+
+function _arith_validate_compound(st: *const ArithState, tid: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local kind = node.kind
+	local args_off = node.args_off
+	local args_len = node.args_len
+	local nsort_k = _arith_sort_kind(st, node.sort)
+	if ((args_off as u64) + (args_len as u64)) > (st.*.term_args_len as u64) then
+		return false
+	end
+	if args_len > 0 then
+		if st.*.term_args == 0 then
+			return false
+		end
+	end
+	local argp = st.*.term_args as *const u32
+	local j: u32 = 0
+	while j < args_len do
+		local cid = argp[args_off + j]
+		if cid >= st.*.terms_len then
+			return false
+		end
+		j = j + 1
+	end
+	if kind == abi.EXPR_NOT then
+		if (args_len ~= 1) or (nsort_k ~= abi.SORT_BOOL) then
+			return false
+		end
+		return _arith_sort_kind(st, nodes[argp[args_off]].sort) == abi.SORT_BOOL
+	elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+		if (args_len < 1) or (nsort_k ~= abi.SORT_BOOL) then
+			return false
+		end
+		local k: u32 = 0
+		while k < args_len do
+			if _arith_sort_kind(st, nodes[argp[args_off + k]].sort) ~= abi.SORT_BOOL then
+				return false
+			end
+			k = k + 1
+		end
+		return true
+	elseif kind == abi.EXPR_IMPLIES then
+		if (args_len < 2) or (nsort_k ~= abi.SORT_BOOL) then
+			return false
+		end
+		local k: u32 = 0
+		while k < args_len do
+			if _arith_sort_kind(st, nodes[argp[args_off + k]].sort) ~= abi.SORT_BOOL then
+				return false
+			end
+			k = k + 1
+		end
+		return true
+	elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+		if (args_len < 2) or (nsort_k ~= abi.SORT_BOOL) then
+			return false
+		end
+		local k0 = _arith_sort_kind(st, nodes[argp[args_off]].sort)
+		if not _arith_kind_ok(k0) then
+			return false
+		end
+		local k: u32 = 1
+		while k < args_len do
+			if _arith_sort_kind(st, nodes[argp[args_off + k]].sort) ~= k0 then
+				return false
+			end
+			k = k + 1
+		end
+		return true
+	elseif kind == abi.EXPR_ITE then
+		if (args_len ~= 3) or not _arith_kind_ok(nsort_k) then
+			return false
+		end
+		if _arith_sort_kind(st, nodes[argp[args_off]].sort) ~= abi.SORT_BOOL then
+			return false
+		end
+		if _arith_sort_kind(st, nodes[argp[args_off + 1]].sort) ~= nsort_k then
+			return false
+		end
+		return _arith_sort_kind(st, nodes[argp[args_off + 2]].sort) == nsort_k
+	elseif kind == abi.EXPR_APPLY then
+		if (node.aux < abi.ARITH_OP_MIN) or (node.aux > abi.ARITH_OP_MAX) then
+			return false
+		end
+		return _arith_validate_apply(st, node.aux, nsort_k, args_off, args_len)
+	end
+	return false
+end
+
+function _arith_eval_bool_const(st: *ArithState, tid: u32, dst: *abi.BigRat): bool
+	local alloc = st.*.alloc as *seg.SegAlloc
+	local amv = st.*.model as *const abi.ArithModelView
+	if tid >= amv.*.lit_map_len then
+		return _arith_set_bool(alloc, dst, 0)
+	end
+	local map = amv.*.term_to_lit as *const u32
+	if (map as u64) == 0 then
+		return false
+	end
+	local lit = map[tid]
+	if lit == abi.LIT_NONE then
+		return _arith_set_bool(alloc, dst, 0)
+	end
+	local var = lit >> 1
+	if var >= amv.*.num_sat_vars then
+		return _arith_set_bool(alloc, dst, 0)
+	end
+	local sat_vals = amv.*.sat_vals as *const u8
+	if (sat_vals as u64) == 0 then
+		return false
+	end
+	local bv: u32 = 0
+	if sat_vals[var] == ((1 + (lit & 1)) as u8) then
+		bv = 1
+	end
+	return _arith_set_bool(alloc, dst, bv)
+end
+
+function _arith_find_entry(amv: *const abi.ArithModelView, tid: u32): (u32, bool)
+	if amv.*.entries_len == 0 then
+		return abi.ID_NONE, true
+	end
+	if amv.*.entries == 0 then
+		return abi.ID_NONE, false
+	end
+	local entries = amv.*.entries as *const abi.ArithModelEntry
+	local i: u32 = 0
+	while i < amv.*.entries_len do
+		if entries[i].term_id == tid then
+			return i, true
+		end
+		i = i + 1
+	end
+	return abi.ID_NONE, true
+end
+
+// val_raw is at byte offset 8 inside ArithModelEntry (term_id, is_int, val_raw)
+function _arith_entry_rat(amv: *const abi.ArithModelView, idx: u32): *const abi.BigRat
+	local base = amv.*.entries as *const u8
+	local off = ((idx as usize) * (sizeof(abi.ArithModelEntry) as usize)) + 8
+	return (&base[off]) as *const abi.BigRat
+end
+
+function _arith_eval_arith_const(st: *ArithState, tid: u32, sort_k: u32, dst: *abi.BigRat): bool
+	local alloc = st.*.alloc as *seg.SegAlloc
+	local amv = st.*.model as *const abi.ArithModelView
+	local idx, ok = _arith_find_entry(amv, tid)
+	if not ok then
+		return false
+	end
+	if idx == abi.ID_NONE then
+		return bn.br_set_i64(alloc, dst, 0, 1)
+	end
+	local er = _arith_entry_rat(amv, idx)
+	if sort_k == abi.SORT_INT then
+		if not bn.br_is_int(er) then
+			return false
+		end
+	end
+	return bn.br_copy(alloc, dst, er)
+end
+
+function _arith_parse_lit(st: *ArithState, tid: u32, dst: *abi.BigRat): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local sym = node.sym
+	if sym >= st.*.syms_len then
+		return false
+	end
+	if (st.*.syms == 0) or (st.*.str_bytes == 0) then
+		return false
+	end
+	local syms = st.*.syms as *const abi.SymSpan
+	local span = syms[sym]
+	local endoff = span.off + (span.len as u64)
+	if endoff > st.*.str_len then
+		return false
+	end
+	local sbuf = st.*.str_bytes as *const u8
+	local ptr = &sbuf[span.off as usize]
+	return bn.br_parse_dec(st.*.alloc as *seg.SegAlloc, dst, ptr, span.len as usize)
+end
+
+function _arith_op_to_int(alloc: *seg.SegAlloc, dst: *abi.BigRat, src: *const abi.BigRat): bool
+	local tmp: abi.BigInt
+	bn.bi_init(&tmp)
+	defer bn.bi_free(alloc, &tmp)
+	if not bn.br_floor(alloc, &tmp, src) then
+		return false
+	end
+	return bn.br_set_bi(alloc, dst, &tmp)
+end
+
+function _arith_op_idiv(alloc: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	if (not bn.br_is_int(x)) or (not bn.br_is_int(y)) then
+		return false
+	end
+	if bn.br_is_zero(y) then
+		return false
+	end
+	local q: abi.BigInt
+	local r: abi.BigInt
+	bn.bi_init(&q)
+	bn.bi_init(&r)
+	defer bn.bi_free(alloc, &q)
+	defer bn.bi_free(alloc, &r)
+	if not bn.bi_divmod_euclid(alloc, &q, &r, bn.br_num_c(x), bn.br_num_c(y)) then
+		return false
+	end
+	return bn.br_set_bi(alloc, dst, &q)
+end
+
+function _arith_op_mod(alloc: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	if (not bn.br_is_int(x)) or (not bn.br_is_int(y)) then
+		return false
+	end
+	if bn.br_is_zero(y) then
+		return false
+	end
+	local q: abi.BigInt
+	local r: abi.BigInt
+	bn.bi_init(&q)
+	bn.bi_init(&r)
+	defer bn.bi_free(alloc, &q)
+	defer bn.bi_free(alloc, &r)
+	if not bn.bi_divmod_euclid(alloc, &q, &r, bn.br_num_c(x), bn.br_num_c(y)) then
+		return false
+	end
+	return bn.br_set_bi(alloc, dst, &r)
+end
+
+function _arith_op_divisible(alloc: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, n: *const abi.BigRat): bool
+	if (not bn.br_is_int(x)) or (not bn.br_is_int(n)) then
+		return false
+	end
+	local ns = bn.br_sign(n)
+	if ns < 0 then
+		return false
+	end
+	if ns == 0 then
+		if bn.br_is_zero(x) then
+			return _arith_set_bool(alloc, dst, 1)
+		end
+		return _arith_set_bool(alloc, dst, 0)
+	end
+	local q: abi.BigInt
+	local r: abi.BigInt
+	bn.bi_init(&q)
+	bn.bi_init(&r)
+	defer bn.bi_free(alloc, &q)
+	defer bn.bi_free(alloc, &r)
+	if not bn.bi_divmod_euclid(alloc, &q, &r, bn.br_num_c(x), bn.br_num_c(n)) then
+		return false
+	end
+	if bn.bi_is_zero(&r) then
+		return _arith_set_bool(alloc, dst, 1)
+	end
+	return _arith_set_bool(alloc, dst, 0)
+end
+
+function _arith_compute(st: *ArithState, tid: u32): bool
+	local nodes = st.*.terms as *const abi.TermNode
+	local node = nodes[tid]
+	local kind = node.kind
+	local args_off = node.args_off
+	local args_len = node.args_len
+	local argp = st.*.term_args as *const u32
+	local memo_rat = st.*.memo_rat as *abi.BigRat
+	local alloc = st.*.alloc as *seg.SegAlloc
+	local dst = &memo_rat[tid]
+	if kind == abi.EXPR_NOT then
+		local t, tok = _arith_truth(&memo_rat[argp[args_off]])
+		if not tok then
+			return false
+		end
+		if t == 0 then
+			return _arith_set_bool(alloc, dst, 1)
+		end
+		return _arith_set_bool(alloc, dst, 0)
+	elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+		local res: u32 = 0
+		if kind == abi.EXPR_AND then
+			res = 1
+		end
+		local i: u32 = 0
+		while i < args_len do
+			local t, tok = _arith_truth(&memo_rat[argp[args_off + i]])
+			if not tok then
+				return false
+			end
+			if kind == abi.EXPR_AND then
+				if t == 0 then
+					res = 0
+				end
+			elseif kind == abi.EXPR_OR then
+				if t ~= 0 then
+					res = 1
+				end
+			else
+				if t ~= 0 then
+					res = res ^ 1
+				end
+			end
+			i = i + 1
+		end
+		return _arith_set_bool(alloc, dst, res)
+	elseif kind == abi.EXPR_IMPLIES then
+		local res: u32 = 0
+		local i: u32 = 0
+		while i < args_len do
+			local t, tok = _arith_truth(&memo_rat[argp[args_off + i]])
+			if not tok then
+				return false
+			end
+			if i < (args_len - 1) then
+				if t == 0 then
+					res = 1
+				end
+			else
+				if t ~= 0 then
+					res = 1
+				end
+			end
+			i = i + 1
+		end
+		return _arith_set_bool(alloc, dst, res)
+	elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+		local res: u32 = 1
+		if kind == abi.EXPR_EQ then
+			local first = argp[args_off]
+			local i: u32 = 1
+			while i < args_len do
+				local cmp, ok = bn.br_cmp(alloc, &memo_rat[first], &memo_rat[argp[args_off + i]])
+				if not ok then
+					return false
+				end
+				if cmp ~= 0 then
+					res = 0
+					break
+				end
+				i = i + 1
+			end
+		else
+			local i: u32 = 0
+			while i < args_len do
+				local k: u32 = i + 1
+				while k < args_len do
+					local cmp, ok = bn.br_cmp(alloc, &memo_rat[argp[args_off + i]], &memo_rat[argp[args_off + k]])
+					if not ok then
+						return false
+					end
+					if cmp == 0 then
+						res = 0
+						break
+					end
+					k = k + 1
+				end
+				if res == 0 then
+					break
+				end
+				i = i + 1
+			end
+		end
+		return _arith_set_bool(alloc, dst, res)
+	elseif kind == abi.EXPR_ITE then
+		local t, tok = _arith_truth(&memo_rat[argp[args_off]])
+		if not tok then
+			return false
+		end
+		local chosen = args_off + 2
+		if t ~= 0 then
+			chosen = args_off + 1
+		end
+		return bn.br_copy(alloc, dst, &memo_rat[argp[chosen]])
+	elseif kind == abi.EXPR_APPLY then
+		local op = node.aux
+		if op == abi.ARITH_OP_ADD then
+			if not bn.br_copy(alloc, dst, &memo_rat[argp[args_off]]) then
+				return false
+			end
+			local i: u32 = 1
+			while i < args_len do
+				if not bn.br_add(alloc, dst, dst, &memo_rat[argp[args_off + i]]) then
+					return false
+				end
+				i = i + 1
+			end
+			return true
+		elseif op == abi.ARITH_OP_SUB then
+			if not bn.br_copy(alloc, dst, &memo_rat[argp[args_off]]) then
+				return false
+			end
+			local i: u32 = 1
+			while i < args_len do
+				if not bn.br_sub(alloc, dst, dst, &memo_rat[argp[args_off + i]]) then
+					return false
+				end
+				i = i + 1
+			end
+			return true
+		elseif op == abi.ARITH_OP_MUL then
+			if not bn.br_copy(alloc, dst, &memo_rat[argp[args_off]]) then
+				return false
+			end
+			local i: u32 = 1
+			while i < args_len do
+				if not bn.br_mul(alloc, dst, dst, &memo_rat[argp[args_off + i]]) then
+					return false
+				end
+				i = i + 1
+			end
+			return true
+		elseif op == abi.ARITH_OP_NEG then
+			if not bn.br_copy(alloc, dst, &memo_rat[argp[args_off]]) then
+				return false
+			end
+			bn.br_neg(dst)
+			return true
+		elseif op == abi.ARITH_OP_RDIV then
+			if not bn.br_copy(alloc, dst, &memo_rat[argp[args_off]]) then
+				return false
+			end
+			local i: u32 = 1
+			while i < args_len do
+				if not bn.br_div(alloc, dst, dst, &memo_rat[argp[args_off + i]]) then
+					return false
+				end
+				i = i + 1
+			end
+			return true
+		elseif op == abi.ARITH_OP_IDIV then
+			if not bn.br_copy(alloc, dst, &memo_rat[argp[args_off]]) then
+				return false
+			end
+			local i: u32 = 1
+			while i < args_len do
+				if not _arith_op_idiv(alloc, dst, dst, &memo_rat[argp[args_off + i]]) then
+					return false
+				end
+				i = i + 1
+			end
+			return true
+		elseif op == abi.ARITH_OP_MOD then
+			if not bn.br_copy(alloc, dst, &memo_rat[argp[args_off]]) then
+				return false
+			end
+			return _arith_op_mod(alloc, dst, dst, &memo_rat[argp[args_off + 1]])
+		elseif op == abi.ARITH_OP_ABS then
+			if not bn.br_copy(alloc, dst, &memo_rat[argp[args_off]]) then
+				return false
+			end
+			bn.bi_abs(bn.br_num(dst))
+			return true
+		elseif op == abi.ARITH_OP_TO_REAL then
+			return bn.br_copy(alloc, dst, &memo_rat[argp[args_off]])
+		elseif op == abi.ARITH_OP_TO_INT then
+			return _arith_op_to_int(alloc, dst, &memo_rat[argp[args_off]])
+		elseif op == abi.ARITH_OP_IS_INT then
+			local iv: u32 = 0
+			if bn.br_is_int(&memo_rat[argp[args_off]]) then
+				iv = 1
+			end
+			return _arith_set_bool(alloc, dst, iv)
+		elseif op == abi.ARITH_OP_DIVISIBLE then
+			return _arith_op_divisible(alloc, dst, &memo_rat[argp[args_off]], &memo_rat[argp[args_off + 1]])
+		elseif (op == abi.ARITH_OP_LT) or (op == abi.ARITH_OP_LE) or (op == abi.ARITH_OP_GT) or (op == abi.ARITH_OP_GE) then
+			local res: u32 = 1
+			local i: u32 = 0
+			while i < (args_len - 1) do
+				local cmp, ok = bn.br_cmp(alloc, &memo_rat[argp[args_off + i]], &memo_rat[argp[args_off + i + 1]])
+				if not ok then
+					return false
+				end
+				local keep = false
+				if op == abi.ARITH_OP_LT then
+					if cmp < 0 then
+						keep = true
+					end
+				elseif op == abi.ARITH_OP_LE then
+					if cmp <= 0 then
+						keep = true
+					end
+				elseif op == abi.ARITH_OP_GT then
+					if cmp > 0 then
+						keep = true
+					end
+				else
+					if cmp >= 0 then
+						keep = true
+					end
+				end
+				if not keep then
+					res = 0
+					break
+				end
+				i = i + 1
+			end
+			return _arith_set_bool(alloc, dst, res)
+		end
+	end
+	return false
+end
+
+function _arith_run(st: *ArithState, root: u32): bool
+	if (st.*.memo_state == 0) or (st.*.memo_rat == 0) then
+		return false
+	end
+	if st.*.terms == 0 then
+		return false
+	end
+	if root >= st.*.terms_len then
+		return false
+	end
+	st.*.work_len = 0
+	if not _arith_push_entry(st, root) then
+		return false
+	end
+	local memo_state = st.*.memo_state as *u8
+	local memo_rat = st.*.memo_rat as *abi.BigRat
+	local nodes = st.*.terms as *const abi.TermNode
+	local alloc = st.*.alloc as *seg.SegAlloc
+	while st.*.work_len > 0 do
+		local top_idx = st.*.work_len - 1
+		local entries = st.*.work as *ArithWorkEntry
+		local tid = entries[top_idx].tid
+		if entries[top_idx].mode == 0 then
+			local cached = memo_state[tid]
+			if cached == ARITH_MS_DONE then
+				st.*.work_len = top_idx
+				continue
+			end
+			if cached ~= 0 then
+				st.*.work_len = 0
+				return false
+			end
+			local node = nodes[tid]
+			local kind = node.kind
+			local nsort_k = _arith_sort_kind(st, node.sort)
+			if not _arith_kind_ok(nsort_k) then
+				st.*.work_len = 0
+				return false
+			end
+			local dst = &memo_rat[tid]
+			bn.br_init(dst)
+			if kind == abi.EXPR_TRUE then
+				if (node.args_len ~= 0) or (nsort_k ~= abi.SORT_BOOL) then
+					st.*.work_len = 0
+					return false
+				end
+				if not _arith_set_bool(alloc, dst, 1) then
+					st.*.work_len = 0
+					return false
+				end
+				memo_state[tid] = ARITH_MS_DONE
+				st.*.work_len = top_idx
+				continue
+			elseif kind == abi.EXPR_FALSE then
+				if (node.args_len ~= 0) or (nsort_k ~= abi.SORT_BOOL) then
+					st.*.work_len = 0
+					return false
+				end
+				if not _arith_set_bool(alloc, dst, 0) then
+					st.*.work_len = 0
+					return false
+				end
+				memo_state[tid] = ARITH_MS_DONE
+				st.*.work_len = top_idx
+				continue
+			elseif (kind == abi.EXPR_NUMERAL) or (kind == abi.EXPR_DECIMAL) then
+				if (node.args_len ~= 0) or (nsort_k == abi.SORT_BOOL) then
+					st.*.work_len = 0
+					return false
+				end
+				if not _arith_parse_lit(st, tid, dst) then
+					st.*.work_len = 0
+					return false
+				end
+				if nsort_k == abi.SORT_INT then
+					if not bn.br_is_int(dst) then
+						st.*.work_len = 0
+						return false
+					end
+				end
+				memo_state[tid] = ARITH_MS_DONE
+				st.*.work_len = top_idx
+				continue
+			elseif kind == abi.EXPR_CONST then
+				if node.args_len ~= 0 then
+					st.*.work_len = 0
+					return false
+				end
+				local okc = false
+				if nsort_k == abi.SORT_BOOL then
+					okc = _arith_eval_bool_const(st, tid, dst)
+				elseif (nsort_k == abi.SORT_INT) or (nsort_k == abi.SORT_REAL) then
+					okc = _arith_eval_arith_const(st, tid, nsort_k, dst)
+					if okc and (nsort_k == abi.SORT_INT) then
+						if not bn.br_is_int(dst) then
+							okc = false
+						end
+					end
+				end
+				if not okc then
+					st.*.work_len = 0
+					return false
+				end
+				memo_state[tid] = ARITH_MS_DONE
+				st.*.work_len = top_idx
+				continue
+			end
+			if not _arith_validate_compound(st, tid) then
+				st.*.work_len = 0
+				return false
+			end
+			memo_state[tid] = ARITH_MS_VISITING
+			entries[top_idx].mode = 1
+			entries[top_idx].next = 0
+			entries[top_idx].args_off = node.args_off
+			entries[top_idx].args_len = node.args_len
+			continue
+		end
+		local args_len = entries[top_idx].args_len
+		local args_off = entries[top_idx].args_off
+		local next_idx = entries[top_idx].next
+		local argp = st.*.term_args as *const u32
+		if next_idx < args_len then
+			local cid = argp[args_off + next_idx]
+			entries[top_idx].next = next_idx + 1
+			local cs = memo_state[cid]
+			if cs == ARITH_MS_DONE then
+				continue
+			end
+			if cs ~= 0 then
+				st.*.work_len = 0
+				return false
+			end
+			if not _arith_push_entry(st, cid) then
+				st.*.work_len = 0
+				return false
+			end
+			continue
+		end
+		if not _arith_compute(st, tid) then
+			st.*.work_len = 0
+			return false
+		end
+		if _arith_sort_kind(st, nodes[tid].sort) == abi.SORT_INT then
+			if not bn.br_is_int(&memo_rat[tid]) then
+				st.*.work_len = 0
+				return false
+			end
+		end
+		memo_state[tid] = ARITH_MS_DONE
+		st.*.work_len = top_idx
+		continue
+	end
+	if memo_state[root] ~= ARITH_MS_DONE then
+		return false
+	end
+	return true
+end
+
+// Evaluates any pure-arith (Bool / Int / Real) term directly from original AST using exact BigRat.
+// Bool root: writes 0/1 into out_rat if non-null and returns (0 or 1, true).
+// Int/Real root: writes exact reduced BigRat into caller-initialized out_rat and returns (0, true).
+// Any error, division by zero, or non-integer Int leaf yields (0, false).
+export function eval_arith_term(actx: *const abi.AstContext, amv: *const abi.ArithModelView, root: u32, out_rat: *abi.BigRat, alloc: *seg.SegAlloc): (u32, bool)
+	if ((actx as u64) == 0) or ((amv as u64) == 0) or ((alloc as u64) == 0) then
+		return 0, false
+	end
+	if root >= actx.*.terms_len then
+		return 0, false
+	end
+	if actx.*.terms == 0 then
+		return 0, false
+	end
+	local st: ArithState
+	_arith_state_init(&st, actx, amv, alloc)
+	defer _arith_state_destroy(&st)
+	if not _arith_ensure_buffers(&st) then
+		return 0, false
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	local rkind = _arith_sort_kind(&st, nodes[root].sort)
+	if not _arith_kind_ok(rkind) then
+		return 0, false
+	end
+	if (rkind ~= abi.SORT_BOOL) and ((out_rat as u64) == 0) then
+		return 0, false
+	end
+	if not _arith_run(&st, root) then
+		return 0, false
+	end
+	local memo_rat = st.memo_rat as *abi.BigRat
+	if rkind == abi.SORT_BOOL then
+		local t, tok = _arith_truth(&memo_rat[root])
+		if not tok then
+			return 0, false
+		end
+		if (out_rat as u64) ~= 0 then
+			if not _arith_set_bool(alloc, out_rat, t) then
+				return 0, false
+			end
+		end
+		return t, true
+	end
+	if not bn.br_copy(alloc, out_rat, &memo_rat[root]) then
+		return 0, false
+	end
+	return 0, true
+end
+
+// Verifies every assertion evaluates to true (1). Any mismatch or error yields STATUS_UNKNOWN.
+export function verify_arith_assertions(actx: *const abi.AstContext, amv: *const abi.ArithModelView, asserts: *const u32, asserts_len: u32, alloc: *seg.SegAlloc): u8
+	if ((actx as u64) == 0) or ((amv as u64) == 0) or ((alloc as u64) == 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	if asserts_len == 0 then
+		return abi.STATUS_SAT
+	end
+	if (asserts as u64) == 0 then
+		return abi.STATUS_UNKNOWN
+	end
+	if (actx.*.terms_len == 0) or (actx.*.terms == 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	local st: ArithState
+	_arith_state_init(&st, actx, amv, alloc)
+	defer _arith_state_destroy(&st)
+	if not _arith_ensure_buffers(&st) then
+		return abi.STATUS_UNKNOWN
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	local memo_rat = st.memo_rat as *abi.BigRat
+	local i: u32 = 0
+	while i < asserts_len do
+		local root = asserts[i]
+		if root >= st.terms_len then
+			return abi.STATUS_UNKNOWN
+		end
+		if _arith_sort_kind(&st, nodes[root].sort) ~= abi.SORT_BOOL then
+			return abi.STATUS_UNKNOWN
+		end
+		if not _arith_run(&st, root) then
+			return abi.STATUS_UNKNOWN
+		end
+		local t, tok = _arith_truth(&memo_rat[root])
+		if (not tok) or (t ~= 1) then
 			return abi.STATUS_UNKNOWN
 		end
 		i = i + 1

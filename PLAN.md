@@ -124,7 +124,7 @@ L3 (Standalone CLI & portfolio)
   - **Sapphire Integration:** Mount `sharkkhq/unown` as a submodule (or package) in Sapphire, wire `--solver builtin` directly in-process in `src/verify.asm` (unlocking `sapphire prove` inside zero-syscall Ruby `EXE1` sandboxes!).
 - **VAPOR Gate:** 10,000+ random `QF_ABV`/`QF_AX` formulas + **100% of Sapphire's `tests/test_prove_*.sh` suites** (`frontend`, `core`, `loops_calls`, `adversarial`, `equiv`, and real `std/math_f64_bits.asm` proofs) passing with `--solver ./build/unown` and matching Z3 100%!
 
-### M6 — Linear Arithmetic (`QF_LRA`, `QF_LIA`, `QF_IDL`, `QF_RDL`, `QF_AUFLIA`, `QF_AUFLIRA`)
+### M6 — Linear Arithmetic (`QF_LRA`, `QF_LIA`, `QF_IDL`, `QF_RDL`, `QF_AUFLIA`, `QF_AUFLIRA`) *(Complete)*
 - **Modules:** `unown/core/bignum.hydro`, `unown/theory/arith/{simplex,lia,diff}.hydro`.
 - **Features:**
   - Uncapped arbitrary-precision `BigInt` & exact reduced `BigRat` (Karatsuba/limb ops, Stein/Euclidean GCD).

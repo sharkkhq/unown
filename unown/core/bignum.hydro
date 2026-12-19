@@ -508,6 +508,9 @@ export function bi_divmod_trunc(a: *seg.SegAlloc, q_out: *abi.BigInt, r_out: *ab
 	if y.*.sign == 0 then
 		return false
 	end
+	if ((q_out as u64) ~= 0) and ((q_out as u64) == (r_out as u64)) then
+		return false
+	end
 	if x.*.sign == 0 then
 		if (q_out as u64) ~= 0 then
 			bi_zero(q_out)
@@ -844,6 +847,10 @@ end
 
 // Multiply |x| by u32 m and add u32 add_d (used for fast arbitrary-length decimal parsing)
 function _bi_mul_add_u32(a: *seg.SegAlloc, x: *abi.BigInt, m: u32, add_d: u32): bool
+	if m == 0 then
+		bi_set_u64(x, add_d as u64, 1)
+		return true
+	end
 	if x.*.sign == 0 then
 		if add_d ~= 0 then
 			bi_set_u64(x, add_d as u64, 1)
@@ -963,6 +970,9 @@ export function bi_fmt_abs(a: *seg.SegAlloc, x: *const abi.BigInt, out: *abi.Out
 			return false
 		end
 		if ch_len >= ch_cap then
+			if ch_cap > (MAX_LIMBS >> 1) then
+				return false
+			end
 			local ncap = ch_cap * 2
 			local np = seg.seg_realloc(a, ch_ptr, (ncap as usize) * 4)
 			if (np as u64) == 0 then

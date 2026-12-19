@@ -1901,6 +1901,256 @@ def gen_abv_script(rng: random.Random, idx: int) -> Tuple[str, str, bool]:
     return _ABVGen(rng, idx).build_script()
 
 
+class _ArithGen:
+    """Randomized SMT-LIB 2.6 QF_LRA / QF_LIA / QF_LIRA differential fuzzer."""
+
+    def __init__(self, rng: random.Random, idx: int, kind: str) -> None:
+        self.rng = rng
+        self.idx = idx
+        self.kind = kind  # "lra" or "lia"
+        if kind == "lra":
+            self.real_vars = [f"r{i}" for i in range(rng.randint(2, 5))]
+            self.int_vars: List[str] = []
+        else:
+            # Mix pure QF_LIA (75%) and mixed QF_LIRA (25%)
+            self.int_vars = [f"x{i}" for i in range(rng.randint(2, 4))]
+            self.real_vars = [f"r{i}" for i in range(rng.randint(1, 2))] if (idx % 4 == 3) else []
+        self.bool_vars = [f"p{i}" for i in range(2)]
+
+    def _int_lit(self) -> str:
+        rng = self.rng
+        r = rng.random()
+        if r < 0.08:
+            # Huge >64-bit integer numeral to stress BigInt promotion!
+            v = rng.randint(10**20, 10**28)
+            return f"(- {v})" if rng.getrandbits(1) else str(v)
+        v = rng.choice([-12, -7, -5, -3, -2, -1, 0, 1, 2, 3, 5, 7, 12, rng.randint(-50, 50)])
+        return f"(- {-v})" if v < 0 else str(v)
+
+    def _real_lit(self) -> str:
+        rng = self.rng
+        r = rng.random()
+        if r < 0.35:
+            a = rng.randint(-15, 15)
+            b = rng.choice([2, 3, 4, 5, 7])
+            num = f"(- {-a}.0)" if a < 0 else f"{a}.0"
+            return f"(/ {num} {b}.0)"
+        if r < 0.70:
+            v = rng.randint(-40, 40)
+            frac = rng.choice([0, 25, 5, 75, 125])
+            s = f"{abs(v)}.{frac}"
+            return f"(- {s})" if v < 0 else s
+        return self._int_lit()
+
+    def gen_int_term(self, depth: int) -> str:
+        rng = self.rng
+        if depth <= 0 or rng.random() < 0.45:
+            return rng.choice(self.int_vars) if rng.random() < 0.70 else self._int_lit()
+        ops = ["add", "sub", "neg", "mul_c", "ite", "abs", "idiv", "imod"]
+        if self.real_vars:
+            ops.append("to_int")
+        op = rng.choice(ops)
+        if op == "add":
+            k = rng.choice([2, 2, 3])
+            return f"(+ {' '.join(self.gen_int_term(depth - 1) for _ in range(k))})"
+        if op == "sub":
+            k = rng.choice([2, 2, 3])
+            return f"(- {' '.join(self.gen_int_term(depth - 1) for _ in range(k))})"
+        if op == "neg":
+            return f"(- {self.gen_int_term(depth - 1)})"
+        if op == "mul_c":
+            c = rng.choice([-5, -3, -2, 0, 1, 2, 3, 4, 6])
+            cs = f"(- {-c})" if c < 0 else str(c)
+            t = self.gen_int_term(depth - 1)
+            return f"(* {cs} {t})" if rng.getrandbits(1) else f"(* {t} {cs})"
+        if op == "ite":
+            return f"(ite {self.gen_bool(depth - 1)} {self.gen_int_term(depth - 1)} {self.gen_int_term(depth - 1)})"
+        if op == "abs":
+            return f"(abs {self.gen_int_term(depth - 1)})"
+        if op in ("idiv", "imod"):
+            c = rng.choice([-7, -3, -2, 2, 3, 5, 7])
+            cs = f"(- {-c})" if c < 0 else str(c)
+            fn = "div" if op == "idiv" else "mod"
+            return f"({fn} {self.gen_int_term(depth - 1)} {cs})"
+        return f"(to_int {self.gen_real_term(depth - 1)})"
+
+    def gen_real_term(self, depth: int) -> str:
+        rng = self.rng
+        if depth <= 0 or rng.random() < 0.45:
+            return rng.choice(self.real_vars) if (self.real_vars and rng.random() < 0.70) else self._real_lit()
+        ops = ["add", "sub", "neg", "mul_c", "rdiv_c", "ite"]
+        if self.int_vars:
+            ops.append("to_real")
+        op = rng.choice(ops)
+        if op == "add":
+            k = rng.choice([2, 2, 3])
+            return f"(+ {' '.join(self.gen_real_term(depth - 1) for _ in range(k))})"
+        if op == "sub":
+            k = rng.choice([2, 2, 3])
+            return f"(- {' '.join(self.gen_real_term(depth - 1) for _ in range(k))})"
+        if op == "neg":
+            return f"(- {self.gen_real_term(depth - 1)})"
+        if op == "mul_c":
+            c = self._real_lit()
+            t = self.gen_real_term(depth - 1)
+            return f"(* {c} {t})" if rng.getrandbits(1) else f"(* {t} {c})"
+        if op == "rdiv_c":
+            d = rng.choice(["2.0", "3.0", "(- 4.0)", "0.5", "(/ 3.0 2.0)"])
+            return f"(/ {self.gen_real_term(depth - 1)} {d})"
+        if op == "ite":
+            return f"(ite {self.gen_bool(depth - 1)} {self.gen_real_term(depth - 1)} {self.gen_real_term(depth - 1)})"
+        return f"(to_real {self.gen_int_term(depth - 1)})"
+
+    def _gen_atom(self, depth: int) -> str:
+        rng = self.rng
+        use_real = bool(self.real_vars) and (not self.int_vars or rng.random() < 0.5)
+        if use_real:
+            op = rng.choice(["<", "<=", ">", ">=", "=", "=", "distinct", "is_int"])
+            if op == "is_int":
+                if self.kind == "lia":
+                    return f"(is_int {self.gen_real_term(depth)})"
+                op = "<="
+            if op == "distinct":
+                k = rng.choice([2, 3])
+                return f"(distinct {' '.join(self.gen_real_term(depth) for _ in range(k))})"
+            k = rng.choice([2, 2, 3]) if op in ("<", "<=", ">", ">=", "=") else 2
+            return f"({op} {' '.join(self.gen_real_term(depth) for _ in range(k))})"
+        op = rng.choice(["<", "<=", ">", ">=", "=", "=", "distinct", "divisible"])
+        if op == "divisible":
+            d = rng.choice([2, 3, 5, 7])
+            return f"(= (mod {self.gen_int_term(depth)} {d}) 0)"
+        if op == "distinct":
+            k = rng.choice([2, 3])
+            return f"(distinct {' '.join(self.gen_int_term(depth) for _ in range(k))})"
+        k = rng.choice([2, 2, 3])
+        return f"({op} {' '.join(self.gen_int_term(depth) for _ in range(k))})"
+
+    def gen_bool(self, depth: int) -> str:
+        rng = self.rng
+        if depth <= 0 or rng.random() < 0.45:
+            if rng.random() < 0.25:
+                return rng.choice(self.bool_vars)
+            return self._gen_atom(max(0, depth))
+        op = rng.choice(["not", "and", "or", "xor", "=>", "ite", "atom", "atom"])
+        if op == "atom":
+            return self._gen_atom(depth - 1)
+        if op == "not":
+            return f"(not {self.gen_bool(depth - 1)})"
+        if op in ("and", "or", "xor", "=>"):
+            return f"({op} {self.gen_bool(depth - 1)} {self.gen_bool(depth - 1)})"
+        return f"(ite {self.gen_bool(depth - 1)} {self.gen_bool(depth - 1)} {self.gen_bool(depth - 1)})"
+
+    def build_script(self) -> Tuple[str, str, bool]:
+        rng = self.rng
+        idx = self.idx
+        mode = idx % 6
+        if self.kind == "lra":
+            logic = "QF_LRA"
+        else:
+            # Z3 only permits ((_ divisible d) x) under (set-logic ALL) or LIA; use ALL when divisible/mixed may appear
+            logic = "ALL"
+        lines = [f"(set-logic {logic})"]
+        for nm in self.bool_vars:
+            lines.append(f"(declare-const {nm} Bool)")
+        for nm in self.int_vars:
+            lines.append(f"(declare-const {nm} Int)")
+        for nm in self.real_vars:
+            lines.append(f"(declare-const {nm} Real)")
+
+        if mode == 1:
+            # Incremental push/pop + check-sat-assuming
+            for _ in range(rng.randint(2, 4)):
+                lines.append(f"(assert {self.gen_bool(2)})")
+            lines.append("(check-sat)")
+            lines.append("(push 1)")
+            for _ in range(rng.randint(1, 3)):
+                lines.append(f"(assert {self.gen_bool(2)})")
+            lines.append("(check-sat)")
+            lines.append("(pop 1)")
+            a1 = self.gen_bool(1)
+            a2 = self.gen_bool(1)
+            lines.append(f"(check-sat-assuming ({a1} {a2}))")
+            lines.append("(check-sat)")
+            return f"{self.kind}_inc_{idx}", "\n".join(lines) + "\n", False
+
+        if mode == 2:
+            # Linear system (Farkas/Simplex/Gomory stress: tight bounds + coupled equations)
+            vs = self.real_vars if self.kind == "lra" else self.int_vars
+            for v in vs:
+                lo = rng.randint(-10, 5)
+                hi = lo + rng.randint(1, 12)
+                los = f"(- {-lo})" if lo < 0 else str(lo)
+                his = f"(- {-hi})" if hi < 0 else str(hi)
+                op_lo = rng.choice([">=", ">"]) if self.kind == "lra" else ">="
+                op_hi = rng.choice(["<=", "<"]) if self.kind == "lra" else "<="
+                lines.append(f"(assert ({op_lo} {v} {los}))")
+                lines.append(f"(assert ({op_hi} {v} {his}))")
+            for _ in range(rng.randint(2, 4)):
+                terms = []
+                for v in vs:
+                    c = rng.randint(-4, 4)
+                    if c != 0:
+                        cs = f"(- {-c})" if c < 0 else str(c)
+                        terms.append(f"(* {cs} {v})")
+                if not terms:
+                    terms = [vs[0]]
+                lhs = terms[0] if len(terms) == 1 else f"(+ {' '.join(terms)})"
+                rhs = rng.randint(-20, 20)
+                rhss = f"(- {-rhs})" if rhs < 0 else str(rhs)
+                cop = rng.choice(["<=", ">=", "<", ">", "="])
+                lines.append(f"(assert ({cop} {lhs} {rhss}))")
+            lines.append("(check-sat)")
+            return f"{self.kind}_sys_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 3 and self.kind == "lia":
+            # Diophantine / GCD / Gomory parity & divisibility stress
+            a, b = self.int_vars[0], self.int_vars[1]
+            c1 = rng.choice([2, 3, 4, 6])
+            c2 = rng.choice([2, 4, 6, 9])
+            rhs = rng.randint(-5, 11)
+            rhss = f"(- {-rhs})" if rhs < 0 else str(rhs)
+            lines.append(f"(assert (= (+ (* {c1} {a}) (* {c2} {b})) {rhss}))")
+            lines.append(f"(assert (>= {a} (- 5)))")
+            lines.append(f"(assert (<= {a} 10))")
+            if rng.getrandbits(1):
+                lines.append(f"(assert (>= {b} (- 5)))")
+                lines.append(f"(assert (<= {b} 10))")
+            lines.append("(check-sat)")
+            return f"lia_dioph_{idx}", "\n".join(lines) + "\n", True
+
+        if mode == 4:
+            # :named unsat core + reset-assertions + reset
+            v0 = self.real_vars[0] if self.kind == "lra" else self.int_vars[0]
+            lines.append("(set-option :produce-unsat-cores true)")
+            lines.append(f"(assert (! (> {v0} 10) :named c_hi))")
+            lines.append(f"(assert (! (< {v0} 5) :named c_lo))")
+            lines.append(f"(assert (! {self.gen_bool(1)} :named c_extra))")
+            lines.append("(check-sat)")
+            lines.append("(get-unsat-core)")
+            lines.append("(reset-assertions)")
+            for _ in range(rng.randint(2, 4)):
+                lines.append(f"(assert {self.gen_bool(2)})")
+            lines.append("(check-sat)")
+            lines.append("(reset)")
+            lines.append(f"(set-logic {logic})")
+            s_t = "Real" if self.kind == "lra" else "Int"
+            lines.append(f"(declare-const z {s_t})")
+            lines.append("(assert (> z 1))")
+            lines.append("(assert (< z 5))")
+            lines.append("(check-sat)")
+            return f"{self.kind}_named_{idx}", "\n".join(lines) + "\n", False
+
+        # General random assertions
+        for _ in range(rng.randint(2, 5)):
+            lines.append(f"(assert {self.gen_bool(2)})")
+        lines.append("(check-sat)")
+        return f"{self.kind}_rand_{idx}", "\n".join(lines) + "\n", True
+
+
+def gen_arith_script(rng: random.Random, idx: int, kind: str) -> Tuple[str, str, bool]:
+    return _ArithGen(rng, idx, kind).build_script()
+
+
 def save_regression(name: str, text: str, ext: str = ".cnf") -> str:
     reg_dir = os.path.join("tests", "regressions")
     os.makedirs(reg_dir, exist_ok=True)
@@ -2612,6 +2862,98 @@ def run_abv_mode(args: argparse.Namespace, z3_path: str) -> int:
     return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0) else 1
 
 
+def run_arith_mode(args: argparse.Namespace, z3_path: str, kind: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_arith_script(rng, i, kind) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    if args.check_drat:
+        unown_cmd.insert(2, "--check-drat")
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    sat_cnt = 0
+    unsat_cnt = 0
+    unk_cnt = 0
+    soundness_bugs = 0
+    model_bugs = 0
+    errors = 0
+    total_u_ms = 0.0
+    total_z_ms = 0.0
+
+    def eval_one(item: Tuple[str, str, bool]):
+        name, script, check_model = item
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+        z_st, z_out, z_ms, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        if z_rc != 0 or "(error" in z_out:
+            return name, script, u_st, u_out, u_ms, u_rc, ["z3_err:" + z_out.strip()[:60]], z_ms, z_rc, False
+        model_ok = True
+        if check_model and u_rc == 0 and u_st == ["sat"]:
+            m_st, m_out, _, m_rc = run_smt_script(
+                unown_cmd, script + "(get-model)\n", args.timeout
+            )
+            if m_rc != 0 or m_st != ["sat"]:
+                model_ok = False
+            else:
+                model_ok = verify_bv_model_with_z3(z3_path, script, m_out, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, z_rc, model_ok
+
+    t_wall0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = [ex.submit(eval_one, item) for item in cases]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, _z_rc, model_ok = fut.result()
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+
+            if u_rc != 0 or len(u_st) != len(z_st) or any(s not in ("sat", "unsat", "unknown") for s in u_st):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[ERROR        ] {name}: unown={u_st} (rc={u_rc}, out={u_out.strip()[:80]!r}) "
+                    f"vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                errors += 1
+            elif any(
+                u in ("sat", "unsat") and z in ("sat", "unsat") and u != z
+                for u, z in zip(u_st, z_st)
+            ):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[SOUNDNESS-BUG] {name}: unown={u_st} vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                soundness_bugs += 1
+            elif not model_ok:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[MODEL-BUG    ] {name}: Z3 rejected Unown's {kind.upper()} get-model -> saved {path}",
+                    flush=True,
+                )
+                model_bugs += 1
+            else:
+                sat_cnt += sum(1 for s in u_st if s == "sat")
+                unsat_cnt += sum(1 for s in u_st if s == "unsat")
+                unk_cnt += sum(1 for s in u_st if s == "unknown")
+
+            if args.verbose or (done % 500 == 0 and done < len(cases)):
+                print(
+                    f"# progress: {done}/{len(cases)} (sat={sat_cnt}, unsat={unsat_cnt}, unk={unk_cnt}, "
+                    f"bugs={soundness_bugs + model_bugs}, errs={errors})",
+                    flush=True,
+                )
+
+    wall_s = time.monotonic() - t_wall0
+    n = max(1, len(cases))
+    tag = "QF_LRA" if kind == "lra" else "QF_LIA/LIRA"
+    print(
+        f"# vapor {tag} summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat, {unk_cnt} unk), "
+        f"{soundness_bugs} soundness_bugs, {model_bugs} model_bugs, {errors} errors | "
+        f"wall={wall_s:.2f}s | avg unown={total_u_ms / n:.2f}ms vs z3={total_z_ms / n:.2f}ms"
+    )
+    return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
+
+
 def run_sat_mode(args: argparse.Namespace, z3_path: str) -> int:
     cases = build_sat_corpus(args.count, args.seed)
     unown_cmd = [args.unown, "--dimacs", "-in"]
@@ -2735,7 +3077,7 @@ def run_smt_mode(args: argparse.Namespace, z3_path: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
@@ -2760,6 +3102,10 @@ def main() -> int:
         return run_bv_mode(args, z3_path)
     if args.mode == "abv":
         return run_abv_mode(args, z3_path)
+    if args.mode == "lra":
+        return run_arith_mode(args, z3_path, "lra")
+    if args.mode == "lia":
+        return run_arith_mode(args, z3_path, "lia")
     return run_smt_mode(args, z3_path)
 
 
