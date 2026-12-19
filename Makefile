@@ -238,6 +238,7 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/proof/alethe.asm \
 		$(BUILD_DIR)/asm/unown/proof/dt_eval.asm \
 		$(BUILD_DIR)/asm/unown/proof/str_eval.asm \
+		$(BUILD_DIR)/asm/unown/proof/auflia_eval.asm \
 		$(BUILD_DIR)/asm/unown/proof/model_check.asm \
 		$(BUILD_DIR)/asm/unown/theory/bus.asm \
 		$(BUILD_DIR)/asm/unown/theory/dt.asm \

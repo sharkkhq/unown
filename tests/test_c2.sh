@@ -262,20 +262,43 @@ EOF
 printf '%s\n' "$OUT5"
 test "$(printf '%s\n' "$OUT5" | grep -c '^sat$')" -eq 5
 test "$(printf '%s\n' "$OUT5" | grep -c '^unsat$')" -eq 1
-# Hydrogen P1 #1 & DeepSeek P0-1: get-model fails closed cleanly instead of printing bogus x=0!
-OUT5M="$("$UNOWN" -smt2 -in <<'EOF' || true
+# C4: Real independently verified get-model & get-value for QF_AUFLIA (cross-verified in Z3!)
+OUT5M="$("$UNOWN" -smt2 -in <<'EOF'
 (set-logic QF_AUFLIA)
 (declare-const a (Array Int Int))
 (declare-const x Int)
-(assert (= (select a 0) 1))
+(declare-fun f (Int) Int)
 (assert (= x 42))
+(assert (= (select a x) 7))
+(assert (= (f x) 9))
 (check-sat)
+(get-value (x (select a x) (f x)))
 (get-model)
 EOF
 )"
+printf '%s\n' "$OUT5M"
 printf '%s\n' "$OUT5M" | grep -q '^sat$'
-printf '%s\n' "$OUT5M" | grep -q 'model is not available'
-! printf '%s\n' "$OUT5M" | grep -q '(define-fun x () Int 0)'
-echo "  PASS: all Hydrogen & DeepSeek adversarial C2 P0/P1 regressions verified"
+printf '%s\n' "$OUT5M" | grep -qF '((x 42) ((select a x) 7) ((f x) 9))'
+printf '%s\n' "$OUT5M" | grep -qF '(define-fun x () Int 42)'
+printf '%s\n' "$OUT5M" | grep -qF '(define-fun a () (Array Int Int)'
+printf '%s\n' "$OUT5M" | grep -qF '(define-fun f ((x!0 Int)) Int'
+# Hydrogen C4 P1 #1 & #3: quoted sort names emit valid |My Sort!val!0|, and unused unsupported-sort decls don't truncate get-model!
+OUT5H="$("$UNOWN" -smt2 -in <<'EOF'
+(set-logic ALL)
+(declare-sort |My Sort| 0)
+(declare-const bv (_ BitVec 8))
+(declare-const a (Array |My Sort| Int))
+(declare-const i |My Sort|)
+(assert (= (select a i) 42))
+(check-sat)
+(get-model)
+(get-value (i (select a i)))
+EOF
+)"
+printf '%s\n' "$OUT5H"
+printf '%s\n' "$OUT5H" | grep -q '^sat$'
+printf '%s\n' "$OUT5H" | grep -qF '|My Sort!val!0|'
+printf '%s\n' "$OUT5H" | grep -qF '((i |My Sort!val!0|) ((select a i) 42))'
+echo "  PASS: all Hydrogen & DeepSeek adversarial C2/C4 regressions + verified get-model/get-value passed"
 
 echo "ALL UNOWN C2 TESTS PASSED"

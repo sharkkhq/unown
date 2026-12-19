@@ -607,8 +607,7 @@ struct SmtSession, layout=c
 	chc_preds:           u64
 	chc_preds_len:       u32
 	chc_preds_cap:       u32
-	auflia_no_model:     u32
-	_pad_au:             u32
+	auflia_model:        u64 // *abi.AufliaModelView (owned when non-zero)
 end
 assert SmtSession.SIZE == 384
 

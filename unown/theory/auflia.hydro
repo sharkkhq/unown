@@ -1578,12 +1578,37 @@ struct VerifyInputs
 	num_assumps: u32
 end
 
-// Build complete `AufliaModelView` and run independent `auflia_eval.verify_assertions` on ALL original asserts & assumps!
+// Free all buffers owned by an exported `AufliaModelView` (and zero the struct).
+export function free_model(a: *seg.SegAlloc, mv: *abi.AufliaModelView)
+	if ((a as u64) == 0) or ((mv as u64) == 0) then
+		return
+	end
+	if mv.*.rats ~= 0 then
+		local rs = mv.*.rats as *abi.BigRat
+		local i: u32 = 0
+		while i < mv.*.rats_len do
+			bn.br_free(a, &rs[i])
+			i = i + 1
+		end
+		seg.seg_free(a, mv.*.rats as *u8)
+	end
+	seg.seg_free(a, mv.*.vals as *u8)
+	seg.seg_free(a, mv.*.arrs as *u8)
+	seg.seg_free(a, mv.*.arr_pairs as *u8)
+	seg.seg_free(a, mv.*.uf_entries as *u8)
+	seg.seg_free(a, mv.*.uf_args as *u8)
+	seg.seg_free(a, mv.*.consts as *u8)
+	_zero(mv as *u8, sizeof(abi.AufliaModelView))
+end
+
+// Build complete `AufliaModelView`, run independent `auflia_eval.verify_assertions` on ALL original asserts & assumps,
+// and if `out_mv ~= 0` and verification PASSES, transfer ownership of the verified model arrays into `out_mv`!
 function _verify_full_model(
 	ls: *const LocalSolver,
 	amv: *const abi.ArithModelView,
 	umv: *const abi.UfModelView,
-	vin: *const VerifyInputs
+	vin: *const VerifyInputs,
+	out_mv: *abi.AufliaModelView
 ): bool
 	local asserts = vin.*.asserts as *const u32
 	local asserts_len = vin.*.asserts_len
@@ -1882,6 +1907,18 @@ function _verify_full_model(
 			return false
 		end
 	end
+	if (out_mv as u64) ~= 0 then
+		// Transfer ownership of verified model buffers out of `mb` into `out_mv` (zero-copy!)
+		out_mv.* = view
+		mb.vals = 0
+		mb.rats = 0
+		mb.rats_len = 0
+		mb.arrs = 0
+		mb.pairs = 0
+		mb.ufs = 0
+		mb.uf_args = 0
+		mb.consts = 0
+	end
 	return true
 end
 
@@ -1907,14 +1944,23 @@ end
 // Master Unified Solver Entry Point
 // ============================================================================
 
-export function solve(
+export struct SolveQuery
+	asserts:     u64
+	assumps:     u64
+	asserts_len: u32
+	num_assumps: u32
+end
+
+export function solve_model(
 	alloc: *seg.SegAlloc,
 	actx: *abi.AstContext,
-	asserts: *const u32,
-	asserts_len: u32,
-	assumps: *const u32,
-	num_assumps: u32
+	q: *const SolveQuery,
+	out_mv: *abi.AufliaModelView
 ): u64
+	local asserts = q.*.asserts as *const u32
+	local asserts_len = q.*.asserts_len
+	local assumps = q.*.assumps as *const u32
+	local num_assumps = q.*.num_assumps
 	local ls_ptr = seg.seg_alloc(alloc, sizeof(LocalSolver))
 	if (ls_ptr as u64) == 0 then
 		return abi.STATUS_UNKNOWN
@@ -2315,7 +2361,7 @@ export function solve(
 		vin.assumps = assumps as u64
 		vin.asserts_len = asserts_len
 		vin.num_assumps = num_assumps
-		if _verify_full_model(ls, &amv, &umv, &vin) then
+		if _verify_full_model(ls, &amv, &umv, &vin, out_mv) then
 			return abi.STATUS_SAT
 		end
 		// Fail closed if direct model verification couldn't certify (e.g. subtle store-chain default interaction)!

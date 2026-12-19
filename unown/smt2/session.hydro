@@ -21,6 +21,7 @@ import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/proof/alethe.asm" as alethe
 import "build/asm/unown/proof/dt_eval.asm" as dteval
 import "build/asm/unown/proof/str_eval.asm" as streval
+import "build/asm/unown/proof/auflia_eval.asm" as aeval
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/theory/bus.asm" as tbus
 import "build/asm/unown/theory/dt.asm" as tdt
@@ -419,6 +420,17 @@ function _free_softs_from(sess: *abi.SmtSession, start: u32)
 	sess.*.softs_len = start
 end
 
+function _free_auflia_model(sess: *abi.SmtSession)
+	if sess.*.auflia_model == 0 then
+		return
+	end
+	local a = sess.*.alloc as *seg.SegAlloc
+	local mv = sess.*.auflia_model as *abi.AufliaModelView
+	tauflia.free_model(a, mv)
+	seg.seg_free(a, mv as *u8)
+	sess.*.auflia_model = 0
+end
+
 export function destroy(sess: *abi.SmtSession)
 	if (sess as u64) == 0 then
 		return
@@ -429,6 +441,7 @@ export function destroy(sess: *abi.SmtSession)
 	end
 	_free_drat(sess)
 	_free_nla_alg(sess)
+	_free_auflia_model(sess)
 	_free_objs_from(sess, 0)
 	_free_softs_from(sess, 0)
 	seg.seg_free(a, sess.*.objs as *u8)
@@ -524,6 +537,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	end
 	_free_objs_from(sess, 0)
 	_free_softs_from(sess, 0)
+	_free_auflia_model(sess)
 	sess.*.asserts_len = 0
 	sess.*.named_len = 0
 	sess.*.chc_preds_len = 0
@@ -2850,6 +2864,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		end
 
 		_free_nla_alg(sess)
+		_free_auflia_model(sess)
 		if sess.*.str_st ~= 0 then
 			tstr.reset(sess.*.str_st as *abi.StrState)
 		end
@@ -2956,6 +2971,7 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	if sess.*.str_st ~= 0 then
 		tstr.invalidate_model(sess.*.str_st as *abi.StrState)
 	end
+	_free_auflia_model(sess)
 
 	if not ast.term_is_pure_bool(actx, tid) then
 		sess.*.non_bool_cnt = sess.*.non_bool_cnt + 1
@@ -5799,7 +5815,7 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 	end
 
 	sess.*.chc_preds_len = 0
-	sess.*.auflia_no_model = 0
+	_free_auflia_model(sess)
 	if sess.*.oom ~= 0 then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
@@ -6033,17 +6049,31 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 					local dp_au = sess.*.drat_proof as *abi.DratProof
 					dp_au.*.steps_len = 0
 				end
-				local ax_st = tauflia.solve(a_au, actx, sess.*.asserts as *const u32, sess.*.asserts_len, assumps, num_assumps)
+				local mv_ptr = seg.seg_alloc(a_au, sizeof(abi.AufliaModelView))
+				if (mv_ptr as u64) == 0 then
+					sess.*.oom = 1
+					sess.*.last_status = abi.STATUS_UNKNOWN
+					local _ = hsh.out_cstr(out, &s_unk[0])
+					return abi.STATUS_UNKNOWN
+				end
+				local sq: tauflia.SolveQuery
+				sq.asserts = sess.*.asserts
+				sq.assumps = assumps as u64
+				sq.asserts_len = sess.*.asserts_len
+				sq.num_assumps = num_assumps
+				local ax_st = tauflia.solve_model(a_au, actx, &sq, mv_ptr as *abi.AufliaModelView)
 				if ax_st == abi.STATUS_SAT then
 					sess.*.last_status = abi.STATUS_SAT
-					sess.*.auflia_no_model = 1
+					sess.*.auflia_model = mv_ptr as u64
 					local _ = hsh.out_cstr(out, &s_sat[0])
 					return abi.STATUS_SAT
 				elseif ax_st == abi.STATUS_UNSAT then
+					seg.seg_free(a_au, mv_ptr)
 					sess.*.last_status = abi.STATUS_UNSAT
 					local _ = hsh.out_cstr(out, &s_unsat[0])
 					return abi.STATUS_UNSAT
 				end
+				seg.seg_free(a_au, mv_ptr)
 			end
 		end
 		sess.*.last_status = abi.STATUS_UNKNOWN
@@ -7347,7 +7377,7 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 		emit_error(sess, &em0[0])
 		return false
 	end
-	if (sess.*.last_status ~= abi.STATUS_SAT) or (sess.*.auflia_no_model ~= 0) then
+	if sess.*.last_status ~= abi.STATUS_SAT then
 		local em = "model is not available"
 		emit_error(sess, &em[0])
 		return false
@@ -7403,6 +7433,93 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 		local eo = "out of memory formatting model"
 		emit_error(sess, &eo[0])
 		return false
+	end
+
+	// C4 Unified QF_AX / QF_UFLIA / QF_AUFLIA verified model emitter!
+	if sess.*.auflia_model ~= 0 then
+		local amv_au = sess.*.auflia_model as *const abi.AufliaModelView
+		// 1. Emit uninterpreted sort universe element declarations!
+		local si_u: u32 = 0
+		while si_u < actx.*.sorts_len do
+			if sorts[si_u].kind == abi.SORT_UNINTERP then
+				local card_u = aeval.sort_max_uninterp(amv_au, si_u)
+				local ei_u: u64 = 0
+				while ei_u < card_u do
+					if not hsh.out_cstr(out, &s_dcl[0]) then
+						return false
+					end
+					local snp, snl = ast.sym_bytes(actx, sorts[si_u].name)
+					local s_vb = "!val!"
+					local tmp_uv: abi.OutBuf
+					hsh.out_init(&tmp_uv, a)
+					local ok_uv1 = hsh.out_bytes(&tmp_uv, snp, snl) and hsh.out_cstr(&tmp_uv, &s_vb[0]) and hsh.out_u64(&tmp_uv, ei_u)
+					local ok_uv2 = ok_uv1 and hsh.out_smt_sym(out, tmp_uv.data as *const u8, tmp_uv.len as usize)
+					hsh.out_free(&tmp_uv)
+					if (not ok_uv2) or (not hsh.out_cstr(out, &s_dcl_mid[0])) or (not _out_sort(out, actx, si_u, a)) or (not hsh.out_cstr(out, &s_end_nl[0])) then
+						return false
+					end
+					ei_u = ei_u + 1
+				end
+			end
+			si_u = si_u + 1
+		end
+		// 2. Emit every user-declared constant & UF function!
+		local fi_u: u32 = 0
+		while fi_u < sess.*.fun_decls_len do
+			local fd_u = fds[fi_u]
+			if fd_u.is_defined == 0 then
+				// Format body into temporary buffer first so any unused unsupported-sort decl is skipped cleanly without truncating output!
+				local body_ob: abi.OutBuf
+				hsh.out_init(&body_ob, a)
+				local ok_body = false
+				if fd_u.arity == 0 then
+					local actx_m = sess.*.ast as *abi.AstContext
+					local ctid_u = ast.mk_const(actx_m, fd_u.sym, fd_u.ret_sort)
+					if ctid_u ~= abi.ID_NONE then
+						ok_body = aeval.eval_format_term(actx_m, amv_au, ctid_u, &body_ob, a)
+					end
+				else
+					local sa_u: u64 = ((fd_u.sym as u64) << 32) | (fd_u.arity as u64)
+					ok_body = aeval.fmt_uf_body(actx, amv_au, sa_u, fd_u.ret_sort, &body_ob, a)
+				end
+				if not ok_body then
+					hsh.out_free(&body_ob)
+					fi_u = fi_u + 1
+					continue
+				end
+				if not hsh.out_cstr(out, &s_df[0]) then
+					hsh.out_free(&body_ob)
+					return false
+				end
+				local fnp, fnl = ast.sym_bytes(actx, fd_u.sym)
+				if (not hsh.out_smt_sym(out, fnp, fnl)) or (not hsh.out_byte(out, 32)) or (not hsh.out_byte(out, 40)) then
+					hsh.out_free(&body_ob)
+					return false
+				end
+				local pi_u: u32 = 0
+				while pi_u < fd_u.arity do
+					if pi_u > 0 then
+						if not hsh.out_byte(out, 32) then
+							hsh.out_free(&body_ob)
+							return false
+						end
+					end
+					if (not hsh.out_cstr(out, &s_xarg[0])) or (not hsh.out_u64(out, pi_u as u64)) or (not hsh.out_byte(out, 32)) or (not _out_sort(out, actx, psorts[fd_u.params_off + pi_u], a)) or (not hsh.out_byte(out, 41)) then
+						hsh.out_free(&body_ob)
+						return false
+					end
+					pi_u = pi_u + 1
+				end
+				local s_sp_au = ") "
+				local ok_em = hsh.out_cstr(out, &s_sp_au[0]) and _out_sort(out, actx, fd_u.ret_sort, a) and hsh.out_byte(out, 32) and hsh.out_bytes(out, body_ob.data as *const u8, body_ob.len as usize) and hsh.out_cstr(out, &s_end_nl[0])
+				hsh.out_free(&body_ob)
+				if not ok_em then
+					return false
+				end
+			end
+			fi_u = fi_u + 1
+		end
+		return hsh.out_cstr(out, &s_close[0])
 	end
 
 	// M9C CHC (HORN) synthesized inductive invariant model emitter!
@@ -8048,8 +8165,11 @@ end
 // Evaluates any QF_BOOL / QF_UF / arbitrary-width QF_BV term under the current verified model
 // and formats its SMT-LIB 2.6 literal directly into `out`.
 export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *abi.OutBuf): bool
-	if (sess.*.produce_models == 0) or (sess.*.last_status ~= abi.STATUS_SAT) or (sess.*.auflia_no_model ~= 0) then
+	if (sess.*.produce_models == 0) or (sess.*.last_status ~= abi.STATUS_SAT) then
 		return false
+	end
+	if sess.*.auflia_model ~= 0 then
+		return aeval.eval_format_term(sess.*.ast as *const abi.AstContext, sess.*.auflia_model as *const abi.AufliaModelView, tid, out, sess.*.alloc as *seg.SegAlloc)
 	end
 	local actx = sess.*.ast as *const abi.AstContext
 	local a = sess.*.alloc as *seg.SegAlloc

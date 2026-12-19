@@ -9,7 +9,9 @@ module_version 0, 1, 0
 import "unown/abi/types.asm" as abi
 import "std/alloc/seg.asm" as seg
 import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
 import "build/asm/unown/core/bignum.asm" as bn
+import "build/asm/unown/core/ast.asm" as ast
 
 const MAX_ITEMS: u32 = 0x1fffffff
 
@@ -17,6 +19,10 @@ const MAX_ITEMS: u32 = 0x1fffffff
 const EQ_OP_COMPARE: u32 = 101
 const EQ_OP_ARR:     u32 = 211
 const EQ_OP_SEL:     u32 = 307
+const FMT_ITEM_SORT:  u32 = 409
+const FMT_ITEM_BYTE:  u32 = 503
+const FMT_FRAME_VAL:  u32 = 601
+const FMT_FRAME_ARR:  u32 = 701
 
 // Explicit iterative DFS stack entry for AST term evaluation (16 bytes)
 struct AufliaWorkEntry
@@ -41,6 +47,36 @@ struct EqFrame
 	sel2:  u32
 	cur:   u32
 	_pad0: u32
+end
+
+// Explicit iterative value formatting frame (24 bytes)
+struct FmtFrame
+	kind:    u32
+	state:   u32
+	val_idx: u32
+	arr_idx: u32
+	cur:     u32
+	_pad:    u32
+end
+
+// Growable formatting frame stack header
+struct FmtStack
+	ptr: u64
+	len: u32
+	cap: u32
+end
+
+// Explicit iterative sort formatting task entry (8 bytes)
+struct FmtSortEntry
+	kind: u32
+	val:  u32
+end
+
+// Growable sort formatting task stack header
+struct FmtSortStack
+	ptr: u64
+	len: u32
+	cap: u32
 end
 
 // Independent AUFLIA evaluator state (caller-owned, zero globals)
@@ -2378,6 +2414,481 @@ function _eval_root(p: *EvalPool, actx: *const abi.AstContext, root: u32, a: *se
 		return 0, false
 	end
 	return memo_val[root], true
+end
+
+// ============================================================================
+// Iterative SMT-LIB 2.6 Value & Sort Formatting (zero recursion)
+// ============================================================================
+
+function _fmt_stack_push(s: *FmtStack, a: *seg.SegAlloc, kind: u32, vidx: u32): bool
+	if not _grow(a, &s.*.ptr, &s.*.cap, s.*.len + 1, sizeof(FmtFrame)) then
+		return false
+	end
+	local frames = s.*.ptr as *FmtFrame
+	local idx = s.*.len
+	frames[idx].kind = kind
+	frames[idx].state = 0
+	frames[idx].val_idx = vidx
+	frames[idx].arr_idx = 0
+	frames[idx].cur = 0
+	frames[idx]._pad = 0
+	s.*.len = idx + 1
+	return true
+end
+
+function _fmt_sort_push(s: *FmtSortStack, a: *seg.SegAlloc, kind: u32, val: u32): bool
+	if not _grow(a, &s.*.ptr, &s.*.cap, s.*.len + 1, sizeof(FmtSortEntry)) then
+		return false
+	end
+	local es = s.*.ptr as *FmtSortEntry
+	local idx = s.*.len
+	es[idx].kind = kind
+	es[idx].val = val
+	s.*.len = idx + 1
+	return true
+end
+
+function _fmt_sort(actx: *const abi.AstContext, root_sid: u32, out: *abi.OutBuf, a: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((out as u64) == 0) or ((a as u64) == 0) then
+		return false
+	end
+	if (actx.*.sorts == 0) or (actx.*.sorts_len == 0) then
+		return false
+	end
+	local stk: FmtSortStack
+	stk.ptr = 0
+	stk.len = 0
+	stk.cap = 0
+	defer seg.seg_free(a, stk.ptr as *u8)
+	if not _fmt_sort_push(&stk, a, FMT_ITEM_SORT, root_sid) then
+		return false
+	end
+	local s_bool = "Bool"
+	local s_int = "Int"
+	local s_real = "Real"
+	local s_arr = "(Array"
+	while stk.len > 0 do
+		local top = stk.len - 1
+		stk.len = top
+		local es = stk.ptr as *const FmtSortEntry
+		local ek = es[top].kind
+		local ev = es[top].val
+		if ek == FMT_ITEM_BYTE then
+			if not hsh.out_byte(out, ev as u8) then
+				return false
+			end
+			continue
+		end
+		if ek ~= FMT_ITEM_SORT then
+			return false
+		end
+		if ev >= actx.*.sorts_len then
+			return false
+		end
+		local sorts = actx.*.sorts as *const abi.SortNode
+		local nd = sorts[ev]
+		if nd.kind == abi.SORT_BOOL then
+			if not hsh.out_cstr(out, &s_bool[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_INT then
+			if not hsh.out_cstr(out, &s_int[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_REAL then
+			if not hsh.out_cstr(out, &s_real[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_UNINTERP then
+			local sp, sl = ast.sym_bytes(actx, nd.name)
+			if ((sp as u64) == 0) and (sl > 0) then
+				return false
+			end
+			if not hsh.out_smt_sym(out, sp, sl) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_ARRAY then
+			if nd.args_len ~= 2 then
+				return false
+			end
+			if actx.*.sort_args == 0 then
+				return false
+			end
+			if ((nd.args_off as u64) + 2) > (actx.*.sort_args_len as u64) then
+				return false
+			end
+			local sargs = actx.*.sort_args as *const u32
+			local ks = sargs[nd.args_off]
+			local vs = sargs[nd.args_off + 1]
+			if not hsh.out_cstr(out, &s_arr[0]) then
+				return false
+			end
+			if not _fmt_sort_push(&stk, a, FMT_ITEM_BYTE, 41) then
+				return false
+			end
+			if not _fmt_sort_push(&stk, a, FMT_ITEM_SORT, vs) then
+				return false
+			end
+			if not _fmt_sort_push(&stk, a, FMT_ITEM_BYTE, 32) then
+				return false
+			end
+			if not _fmt_sort_push(&stk, a, FMT_ITEM_SORT, ks) then
+				return false
+			end
+			if not _fmt_sort_push(&stk, a, FMT_ITEM_BYTE, 32) then
+				return false
+			end
+		else
+			return false
+		end
+	end
+	return true
+end
+
+function _fmt_val(p: *EvalPool, actx: *const abi.AstContext, root: u32, out: *abi.OutBuf, a: *seg.SegAlloc): bool
+	if ((p as u64) == 0) or ((actx as u64) == 0) or ((out as u64) == 0) or ((a as u64) == 0) then
+		return false
+	end
+	local stk: FmtStack
+	stk.ptr = 0
+	stk.len = 0
+	stk.cap = 0
+	defer seg.seg_free(a, stk.ptr as *u8)
+	if not _fmt_stack_push(&stk, a, FMT_FRAME_VAL, root) then
+		return false
+	end
+	local s_true = "true"
+	local s_false = "false"
+	local s_bang = "!val!"
+	local s_const = "((as const "
+	local s_const_end = ") "
+	local s_store = "(store "
+	while stk.len > 0 do
+		local top = stk.len - 1
+		local frames = stk.ptr as *FmtFrame
+		local fk = frames[top].kind
+		if fk == FMT_FRAME_VAL then
+			local vid = frames[top].val_idx
+			if vid >= p.*.vals_len then
+				return false
+			end
+			local v = (p.*.vals as *const abi.AufliaVal)[vid]
+			if v.kind == abi.AVAL_BOOL then
+				if v.data ~= 0 then
+					if not hsh.out_cstr(out, &s_true[0]) then
+						return false
+					end
+				else
+					if not hsh.out_cstr(out, &s_false[0]) then
+						return false
+					end
+				end
+				stk.len = top
+			elseif v.kind == abi.AVAL_RAT then
+				if v.data >= (p.*.rats_len as u64) then
+					return false
+				end
+				local sk, sok = _sort_kind(actx, v.sort_id)
+				if not sok then
+					return false
+				end
+				local is_int = sk == abi.SORT_INT
+				local rats = p.*.rats as *const abi.BigRat
+				if not bn.br_fmt_smt2(a, &rats[v.data as usize], is_int, out) then
+					return false
+				end
+				stk.len = top
+			elseif v.kind == abi.AVAL_UNINTERP then
+				if (actx.*.sorts_len == 0) or (actx.*.sorts == 0) then
+					return false
+				end
+				if v.sort_id >= actx.*.sorts_len then
+					return false
+				end
+				local sorts = actx.*.sorts as *const abi.SortNode
+				local nd = sorts[v.sort_id]
+				local sp, sl = ast.sym_bytes(actx, nd.name)
+				if ((sp as u64) == 0) and (sl > 0) then
+					return false
+				end
+				local tmp_sym: abi.OutBuf
+				hsh.out_init(&tmp_sym, a)
+				local ok_s = hsh.out_bytes(&tmp_sym, sp, sl) and hsh.out_cstr(&tmp_sym, &s_bang[0]) and hsh.out_u64(&tmp_sym, v.data)
+				local ok_o = ok_s and hsh.out_smt_sym(out, tmp_sym.data as *const u8, tmp_sym.len as usize)
+				hsh.out_free(&tmp_sym)
+				if not ok_o then
+					return false
+				end
+				stk.len = top
+			elseif v.kind == abi.AVAL_ARR then
+				if v.data >= (p.*.arrs_len as u64) then
+					return false
+				end
+				local ai = v.data as u32
+				local e = (p.*.arrs as *const abi.AufliaArrEntry)[ai]
+				if ((e.pairs_off as u64) + (e.pairs_len as u64)) > (p.*.pairs_len as u64) then
+					return false
+				end
+				if e.pairs_len > 0 then
+					local k: u32 = 0
+					while k < e.pairs_len do
+						if not hsh.out_cstr(out, &s_store[0]) then
+							return false
+						end
+						k = k + 1
+					end
+				end
+				if not hsh.out_cstr(out, &s_const[0]) then
+					return false
+				end
+				if not _fmt_sort(actx, v.sort_id, out, a) then
+					return false
+				end
+				if not hsh.out_cstr(out, &s_const_end[0]) then
+					return false
+				end
+				frames[top].kind = FMT_FRAME_ARR
+				frames[top].val_idx = 0
+				frames[top].arr_idx = ai
+				frames[top].cur = 0
+				if e.pairs_len == 0 then
+					frames[top].state = 1
+				else
+					frames[top].state = 2
+				end
+				if not _fmt_stack_push(&stk, a, FMT_FRAME_VAL, e.default_val) then
+					return false
+				end
+			else
+				return false
+			end
+		elseif fk == FMT_FRAME_ARR then
+			local ai2 = frames[top].arr_idx
+			if ai2 >= p.*.arrs_len then
+				return false
+			end
+			local e2 = (p.*.arrs as *const abi.AufliaArrEntry)[ai2]
+			if ((e2.pairs_off as u64) + (e2.pairs_len as u64)) > (p.*.pairs_len as u64) then
+				return false
+			end
+			local st = frames[top].state
+			if st == 1 then
+				if not hsh.out_byte(out, 41) then
+					return false
+				end
+				stk.len = top
+			elseif st == 2 then
+				if not hsh.out_byte(out, 41) then
+					return false
+				end
+				frames[top].state = 3
+				frames[top].cur = 0
+			elseif st == 3 then
+				local cur = frames[top].cur
+				if cur >= e2.pairs_len then
+					stk.len = top
+					continue
+				end
+				if not hsh.out_byte(out, 32) then
+					return false
+				end
+				local pairs = p.*.pairs as *const abi.AufliaArrPair
+				local pr = pairs[e2.pairs_off + cur]
+				frames[top].state = 4
+				if not _fmt_stack_push(&stk, a, FMT_FRAME_VAL, pr.key_val) then
+					return false
+				end
+			elseif st == 4 then
+				local cur2 = frames[top].cur
+				if cur2 >= e2.pairs_len then
+					return false
+				end
+				if not hsh.out_byte(out, 32) then
+					return false
+				end
+				local pairs2 = p.*.pairs as *const abi.AufliaArrPair
+				local pr2 = pairs2[e2.pairs_off + cur2]
+				frames[top].state = 5
+				if not _fmt_stack_push(&stk, a, FMT_FRAME_VAL, pr2.elem_val) then
+					return false
+				end
+			elseif st == 5 then
+				if not hsh.out_byte(out, 41) then
+					return false
+				end
+				frames[top].cur = frames[top].cur + 1
+				frames[top].state = 3
+			else
+				return false
+			end
+		else
+			return false
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Public Formatting Exports (Milestone C4 get-model / get-value)
+// ============================================================================
+
+export function eval_format_term(actx: *const abi.AstContext, mv: *const abi.AufliaModelView, tid: u32, out: *abi.OutBuf, a: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((out as u64) == 0) or ((a as u64) == 0) then
+		return false
+	end
+	local pool: EvalPool
+	if not _pool_init(&pool, actx, mv, a) then
+		_pool_destroy(&pool)
+		return false
+	end
+	defer _pool_destroy(&pool)
+	if pool.fail ~= 0 then
+		return false
+	end
+	if not _ensure_memo(&pool, actx, a) then
+		return false
+	end
+	local vidx, ok = _eval_root(&pool, actx, tid, a)
+	if (not ok) or (pool.fail ~= 0) then
+		return false
+	end
+	if vidx >= pool.vals_len then
+		return false
+	end
+	return _fmt_val(&pool, actx, vidx, out, a)
+end
+
+export function fmt_uf_body(actx: *const abi.AstContext, mv: *const abi.AufliaModelView, sym_arity: u64, ret_sort: u32, out: *abi.OutBuf, a: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((out as u64) == 0) or ((a as u64) == 0) then
+		return false
+	end
+	local pool: EvalPool
+	if not _pool_init(&pool, actx, mv, a) then
+		_pool_destroy(&pool)
+		return false
+	end
+	defer _pool_destroy(&pool)
+	if pool.fail ~= 0 then
+		return false
+	end
+	local sym = (sym_arity >> 32) as u32
+	local arity = (sym_arity & 0xffffffff) as u32
+	local s_ite = "(ite "
+	local s_eq0 = "(= x!0 "
+	local s_and = "(and"
+	local s_eqx = " (= x!"
+	local s_true = "true"
+	local matched: u32 = 0
+	local ui: u32 = 0
+	while ui < pool.uf_len do
+		local ue = (pool.uf_entries as *const abi.AufliaUfEntry)[ui]
+		if (ue.sym == sym) and (ue.args_len == arity) then
+			if ((ue.args_off as u64) + (arity as u64)) > (pool.uf_args_len as u64) then
+				return false
+			end
+			if ue.ret_val >= pool.vals_len then
+				return false
+			end
+			if not hsh.out_cstr(out, &s_ite[0]) then
+				return false
+			end
+			if arity == 1 then
+				if not hsh.out_cstr(out, &s_eq0[0]) then
+					return false
+				end
+				local arg0 = (pool.uf_args as *const u32)[ue.args_off]
+				if not _fmt_val(&pool, actx, arg0, out, a) then
+					return false
+				end
+				if not hsh.out_byte(out, 41) then
+					return false
+				end
+			elseif arity >= 2 then
+				if not hsh.out_cstr(out, &s_and[0]) then
+					return false
+				end
+				local j: u32 = 0
+				while j < arity do
+					if not hsh.out_cstr(out, &s_eqx[0]) then
+						return false
+					end
+					if not hsh.out_u64(out, j as u64) then
+						return false
+					end
+					if not hsh.out_byte(out, 32) then
+						return false
+					end
+					local av = (pool.uf_args as *const u32)[ue.args_off + j]
+					if not _fmt_val(&pool, actx, av, out, a) then
+						return false
+					end
+					if not hsh.out_byte(out, 41) then
+						return false
+					end
+					j = j + 1
+				end
+				if not hsh.out_byte(out, 41) then
+					return false
+				end
+			else
+				if not hsh.out_cstr(out, &s_true[0]) then
+					return false
+				end
+			end
+			if not hsh.out_byte(out, 32) then
+				return false
+			end
+			if not _fmt_val(&pool, actx, ue.ret_val, out, a) then
+				return false
+			end
+			if not hsh.out_byte(out, 32) then
+				return false
+			end
+			matched = matched + 1
+		end
+		ui = ui + 1
+	end
+	local def_idx = _default_val_for_sort(&pool, actx, ret_sort, a)
+	if (def_idx == abi.ID_NONE) or (pool.fail ~= 0) then
+		return false
+	end
+	if not _fmt_val(&pool, actx, def_idx, out, a) then
+		return false
+	end
+	while matched > 0 do
+		if not hsh.out_byte(out, 41) then
+			return false
+		end
+		matched = matched - 1
+	end
+	return true
+end
+
+export function sort_max_uninterp(mv: *const abi.AufliaModelView, sid: u32): u64
+	if (mv as u64) == 0 then
+		return 1
+	end
+	if (mv.*.vals_len == 0) or (mv.*.vals == 0) then
+		return 1
+	end
+	local vals = mv.*.vals as *const abi.AufliaVal
+	local found = false
+	local mx: u64 = 0
+	local i: u32 = 0
+	while i < mv.*.vals_len do
+		local v = vals[i]
+		if (v.kind == abi.AVAL_UNINTERP) and (v.sort_id == sid) then
+			if (not found) or (v.data > mx) then
+				mx = v.data
+				found = true
+			end
+		end
+		i = i + 1
+	end
+	if not found then
+		return 1
+	end
+	return mx + 1
 end
 
 // ============================================================================

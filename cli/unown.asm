@@ -83,6 +83,7 @@ emit dteval.rodata
 emit streval.text
 emit streval.rodata
 emit aeval.text
+emit aeval.rodata
 emit mchk.text
 emit cdcl.text
 emit inproc.text
