@@ -12,6 +12,7 @@ import "std/fmt.asm" as sfmt
 import "unown/host/os_bridge.asm" as host_os
 import "build/asm/unown/core/arena.asm" as arena
 import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/bignum.asm" as bignum
 import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/smt2/lexer.asm" as lexer
 import "build/asm/unown/proof/drat.asm" as drat
@@ -47,6 +48,8 @@ emit host_os.text
 emit arena.text
 emit hsh.text
 emit hsh.rodata
+emit bignum.text
+emit bignum.rodata
 emit ast.text
 emit lexer.text
 emit drat.text

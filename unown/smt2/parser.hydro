@@ -40,6 +40,7 @@ const ERR_UNKNOWN_SORT: u32 = 4
 const OP_IMPLIES: u32 = 5
 const THY_BVCOMP: u32 = 5
 const QIDX_ROT: u32 = 5
+const QIDX_DIVISIBLE: u32 = 6
 const ERR_SORT_MISMATCH: u32 = 5
 const OP_EQ: u32 = 6
 const THY_STORE: u32 = 6
@@ -60,6 +61,7 @@ const OP_AS: u32 = 11
 const THY_REAL_DIV: u32 = 11
 const ERR_SCOPE: u32 = 11
 const THY_BV_BIN_ASSOC: u32 = 12
+const THY_ARITH_FUN: u32 = 13
 const OP_INDEXED: u32 = 12
 const ERR_FUN_ARGS: u32 = 12
 const ERR_ALREADY_DECLARED: u32 = 13
@@ -759,13 +761,13 @@ function _theory_kind(p: *const PState, off: usize, len: usize): (u32, u32)
 	elseif _tok_eq_cstr(p, off, len, &s_pred8[0]) then
 		return THY_BV_PRED, abi.BV_OP_SGE
 	elseif _tok_eq_cstr(p, off, len, &s_lt[0]) then
-		return THY_ARITH_PRED, 0
+		return THY_ARITH_PRED, abi.ARITH_OP_LT
 	elseif _tok_eq_cstr(p, off, len, &s_le[0]) then
-		return THY_ARITH_PRED, 0
+		return THY_ARITH_PRED, abi.ARITH_OP_LE
 	elseif _tok_eq_cstr(p, off, len, &s_gt[0]) then
-		return THY_ARITH_PRED, 0
+		return THY_ARITH_PRED, abi.ARITH_OP_GT
 	elseif _tok_eq_cstr(p, off, len, &s_ge[0]) then
-		return THY_ARITH_PRED, 0
+		return THY_ARITH_PRED, abi.ARITH_OP_GE
 	end
 	local s_select = "select"
 	if _tok_eq_cstr(p, off, len, &s_select[0]) then
@@ -846,17 +848,30 @@ function _theory_kind(p: *const PState, off: usize, len: usize): (u32, u32)
 	elseif _tok_eq_cstr(p, off, len, &s_bv19[0]) then
 		return THY_BV_BIN, abi.BV_OP_XNOR
 	elseif _tok_eq_cstr(p, off, len, &s_add[0]) then
-		return THY_ARITH_OP, 0
+		return THY_ARITH_OP, abi.ARITH_OP_ADD
 	elseif _tok_eq_cstr(p, off, len, &s_sub[0]) then
-		return THY_ARITH_OP, 0
+		return THY_ARITH_OP, abi.ARITH_OP_SUB
 	elseif _tok_eq_cstr(p, off, len, &s_mul[0]) then
-		return THY_ARITH_OP, 0
+		return THY_ARITH_OP, abi.ARITH_OP_MUL
 	elseif _tok_eq_cstr(p, off, len, &s_div[0]) then
-		return THY_REAL_DIV, 0
+		return THY_REAL_DIV, abi.ARITH_OP_RDIV
 	elseif _tok_eq_cstr(p, off, len, &s_idiv[0]) then
-		return THY_INT_OP, 0
+		return THY_INT_OP, abi.ARITH_OP_IDIV
 	elseif _tok_eq_cstr(p, off, len, &s_imod[0]) then
-		return THY_INT_OP, 0
+		return THY_INT_OP, abi.ARITH_OP_MOD
+	end
+	local s_abs = "abs"
+	local s_to_real = "to_real"
+	local s_to_int = "to_int"
+	local s_is_int = "is_int"
+	if _tok_eq_cstr(p, off, len, &s_abs[0]) then
+		return THY_INT_OP, abi.ARITH_OP_ABS
+	elseif _tok_eq_cstr(p, off, len, &s_to_real[0]) then
+		return THY_ARITH_FUN, abi.ARITH_OP_TO_REAL
+	elseif _tok_eq_cstr(p, off, len, &s_to_int[0]) then
+		return THY_ARITH_FUN, abi.ARITH_OP_TO_INT
+	elseif _tok_eq_cstr(p, off, len, &s_is_int[0]) then
+		return THY_ARITH_FUN, abi.ARITH_OP_IS_INT
 	end
 	return 0, 0
 end
@@ -868,6 +883,7 @@ function _indexed_kind(p: *const PState, off: usize, len: usize): (u32, u32)
 	local s_repeat = "repeat"
 	local s_rotl = "rotate_left"
 	local s_rotr = "rotate_right"
+	local s_divisible = "divisible"
 	if _tok_eq_cstr(p, off, len, &s_extract[0]) then
 		return QIDX_EXTRACT, abi.BV_OP_EXTRACT
 	elseif _tok_eq_cstr(p, off, len, &s_zext[0]) then
@@ -880,6 +896,8 @@ function _indexed_kind(p: *const PState, off: usize, len: usize): (u32, u32)
 		return QIDX_ROT, abi.BV_OP_ROTL
 	elseif _tok_eq_cstr(p, off, len, &s_rotr[0]) then
 		return QIDX_ROT, abi.BV_OP_ROTR
+	elseif _tok_eq_cstr(p, off, len, &s_divisible[0]) then
+		return QIDX_DIVISIBLE, abi.ARITH_OP_DIVISIBLE
 	end
 	return 0, 0
 end
@@ -933,6 +951,153 @@ function _all_same_sort(actx: *const abi.AstContext, vals: *const u32, start: u3
 		i = i + 1
 	end
 	return true
+end
+
+function _numeral_is_zero(p: *const PState, off: usize, len: usize): bool
+	if len == 0 then
+		return false
+	end
+	local src = p.*.src as *const u8
+	local i: usize = 0
+	while i < len do
+		if src[off + i] ~= 48 then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _int_to_real(p: *PState, tid: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local rs = _mk_prim_sort(p, abi.SORT_REAL, 0, 0)
+	if rs == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local arg: [1]u32
+	arg[0] = tid
+	local r = ast.mk_arith_apply(actx, abi.ARITH_OP_TO_REAL, rs, &arg[0], 1, 0)
+	if r == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+	end
+	return r
+end
+
+function _promote_arith_args(p: *PState, vals: *u32, start: u32, n: u32): (u32, bool)
+	if n == 0 then
+		return abi.ID_NONE, false
+	end
+	local actx = p.*.actx as *const abi.AstContext
+	local any_real = false
+	local i: u32 = 0
+	while i < n do
+		local k = _sort_kind_of(actx, ast.sort_of(actx, vals[start + i]))
+		if k == abi.SORT_REAL then
+			any_real = true
+		elseif k ~= abi.SORT_INT then
+			return abi.ID_NONE, false
+		end
+		i = i + 1
+	end
+	if any_real then
+		local rs = _mk_prim_sort(p, abi.SORT_REAL, 0, 0)
+		if rs == abi.ID_NONE then
+			return abi.ID_NONE, false
+		end
+		local j: u32 = 0
+		while j < n do
+			if _sort_kind_of(actx, ast.sort_of(actx, vals[start + j])) == abi.SORT_INT then
+				local tr = _int_to_real(p, vals[start + j])
+				if tr == abi.ID_NONE then
+					return abi.ID_NONE, false
+				end
+				vals[start + j] = tr
+			end
+			j = j + 1
+		end
+		return rs, true
+	end
+	return ast.sort_of(actx, vals[start]), true
+end
+
+function _coerce_arith_to_real(p: *PState, vals: *u32, start: u32, n: u32): bool
+	local actx = p.*.actx as *const abi.AstContext
+	local i: u32 = 0
+	while i < n do
+		local k = _sort_kind_of(actx, ast.sort_of(actx, vals[start + i]))
+		if k == abi.SORT_INT then
+			local tr = _int_to_real(p, vals[start + i])
+			if tr == abi.ID_NONE then
+				return false
+			end
+			vals[start + i] = tr
+		elseif k ~= abi.SORT_REAL then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _fold_bin_arith(p: *PState, op: u32, ret_sort: u32, vals: *const u32, start: u32, n: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local acc = vals[start]
+	local i: u32 = 1
+	while i < n do
+		local pair: [2]u32
+		pair[0] = acc
+		pair[1] = vals[start + i]
+		acc = ast.mk_arith_apply(actx, op, ret_sort, &pair[0], 2, 0)
+		if acc == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+		i = i + 1
+	end
+	return acc
+end
+
+function _build_arith_cmp(p: *PState, op: u32, vals: *const u32, start: u32, n: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local bs = actx.*.bool_sort
+	if n == 2 then
+		local pair: [2]u32
+		pair[0] = vals[start]
+		pair[1] = vals[start + 1]
+		return ast.mk_arith_apply(actx, op, bs, &pair[0], 2, 0)
+	end
+	local pairs = n - 1
+	local a = p.*.alloc as *seg.SegAlloc
+	local eq_ptr = seg.seg_alloc(a, (pairs as usize) * 4)
+	if (eq_ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local cmps = eq_ptr as *u32
+	local i: u32 = 0
+	local fail = false
+	while i < pairs do
+		local pair: [2]u32
+		pair[0] = vals[start + i]
+		pair[1] = vals[start + i + 1]
+		cmps[i] = ast.mk_arith_apply(actx, op, bs, &pair[0], 2, 0)
+		if cmps[i] == abi.ID_NONE then
+			fail = true
+			break
+		end
+		i = i + 1
+	end
+	if fail then
+		seg.seg_free(a, eq_ptr)
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local res = ast.mk_and(actx, cmps, pairs)
+	seg.seg_free(a, eq_ptr)
+	if res == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+	end
+	return res
 end
 
 function _parse_term(p: *PState, top_assert: bool): u32
@@ -1116,8 +1281,14 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							return abi.ID_NONE
 						end
 						if not _all_same_sort(actx, vals, start, n) then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
+							local vals_w = vals_ptr as *u32
+							local s_eq, ok_eq = _promote_arith_args(p, vals_w, start, n)
+							if not ok_eq then
+								if p.*.err_code == ERR_NONE then
+									_err(p, ERR_SORT_MISMATCH)
+								end
+								return abi.ID_NONE
+							end
 						end
 						if n == 2 then
 							res = ast.mk_eq(actx, vals[start], vals[start + 1])
@@ -1153,8 +1324,14 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							return abi.ID_NONE
 						end
 						if not _all_same_sort(actx, vals, start, n) then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
+							local vals_w = vals_ptr as *u32
+							local s_dist, ok_dist = _promote_arith_args(p, vals_w, start, n)
+							if not ok_dist then
+								if p.*.err_code == ERR_NONE then
+									_err(p, ERR_SORT_MISMATCH)
+								end
+								return abi.ID_NONE
+							end
 						end
 						res = ast.mk_distinct(actx, args_ptr, n)
 					elseif op == OP_ITE then
@@ -1169,9 +1346,25 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							_err(p, ERR_SORT_MISMATCH)
 							return abi.ID_NONE
 						end
-						if ast.sort_of(actx, t_br) ~= ast.sort_of(actx, e_br) then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
+						local ts = ast.sort_of(actx, t_br)
+						local es = ast.sort_of(actx, e_br)
+						if ts ~= es then
+							local tk_i = _sort_kind_of(actx, ts)
+							local ek_i = _sort_kind_of(actx, es)
+							if (tk_i == abi.SORT_INT) and (ek_i == abi.SORT_REAL) then
+								t_br = _int_to_real(p, t_br)
+								if t_br == abi.ID_NONE then
+									return abi.ID_NONE
+								end
+							elseif (tk_i == abi.SORT_REAL) and (ek_i == abi.SORT_INT) then
+								e_br = _int_to_real(p, e_br)
+								if e_br == abi.ID_NONE then
+									return abi.ID_NONE
+								end
+							else
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
 						end
 						res = ast.mk_ite(actx, cond, t_br, e_br)
 					elseif op == OP_USER then
@@ -1179,12 +1372,23 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							_err(p, ERR_ARITY)
 							return abi.ID_NONE
 						end
+						local vals_w = vals_ptr as *u32
 						local ps = session.*.fun_param_sorts as *const u32
 						local i: u32 = 0
 						while i < n do
-							if ast.sort_of(actx, vals[start + i]) ~= ps[f4 + i] then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
+							local actual = ast.sort_of(actx, vals_w[start + i])
+							local want = ps[f4 + i]
+							if actual ~= want then
+								if (_sort_kind_of(actx, want) == abi.SORT_REAL) and (_sort_kind_of(actx, actual) == abi.SORT_INT) then
+									local tr = _int_to_real(p, vals_w[start + i])
+									if tr == abi.ID_NONE then
+										return abi.ID_NONE
+									end
+									vals_w[start + i] = tr
+								else
+									_err(p, ERR_SORT_MISMATCH)
+									return abi.ID_NONE
+								end
 							end
 							i = i + 1
 						end
@@ -1215,7 +1419,21 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							res = ast.mk_theory_apply(actx, f0, f1, args_ptr, n)
 						end
 					elseif op == OP_INDEXED then
-						if f1 == QIDX_EXTRACT then
+						if f1 == QIDX_DIVISIBLE then
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local s0 = ast.sort_of(actx, vals[start])
+							if _sort_kind_of(actx, s0) ~= abi.SORT_INT then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							local pair: [2]u32
+							pair[0] = vals[start]
+							pair[1] = f2
+							res = ast.mk_arith_apply(actx, abi.ARITH_OP_DIVISIBLE, bs, &pair[0], 2, 0)
+						elseif f1 == QIDX_EXTRACT then
 							if n ~= 1 then
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
@@ -1319,13 +1537,15 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
 							end
-							local s0 = ast.sort_of(actx, vals[start])
-							local k0 = _sort_kind_of(actx, s0)
-							if ((k0 ~= abi.SORT_INT) and (k0 ~= abi.SORT_REAL)) or (not _all_same_sort(actx, vals, start, n)) then
-								_err(p, ERR_SORT_MISMATCH)
+							local vals_w = vals_ptr as *u32
+							local s_cmp, ok_cmp = _promote_arith_args(p, vals_w, start, n)
+							if not ok_cmp then
+								if p.*.err_code == ERR_NONE then
+									_err(p, ERR_SORT_MISMATCH)
+								end
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, bs, args_ptr, n)
+							res = _build_arith_cmp(p, f2, vals, start, n)
 						elseif f1 == THY_SELECT then
 							if n ~= 2 then
 								_err(p, ERR_ARITY)
@@ -1452,35 +1672,143 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							end
 							res = acc
 						elseif f1 == THY_ARITH_OP then
-							local s0 = ast.sort_of(actx, vals[start])
-							local k0 = _sort_kind_of(actx, s0)
-							if ((k0 ~= abi.SORT_INT) and (k0 ~= abi.SORT_REAL)) or (not _all_same_sort(actx, vals, start, n)) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
-						elseif f1 == THY_INT_OP then
-							if n ~= 2 then
+							if n < 1 then
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
 							end
-							local s0 = ast.sort_of(actx, vals[start])
-							if (_sort_kind_of(actx, s0) ~= abi.SORT_INT) or (ast.sort_of(actx, vals[start + 1]) ~= s0) then
-								_err(p, ERR_SORT_MISMATCH)
+							local vals_w = vals_ptr as *u32
+							local s0, ok_op = _promote_arith_args(p, vals_w, start, n)
+							if not ok_op then
+								if p.*.err_code == ERR_NONE then
+									_err(p, ERR_SORT_MISMATCH)
+								end
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
+							if f2 == abi.ARITH_OP_ADD then
+								if n == 1 then
+									res = vals[start]
+								else
+									res = _fold_bin_arith(p, abi.ARITH_OP_ADD, s0, vals, start, n)
+								end
+							elseif f2 == abi.ARITH_OP_SUB then
+								if n == 1 then
+									local one: [1]u32
+									one[0] = vals[start]
+									res = ast.mk_arith_apply(actx, abi.ARITH_OP_NEG, s0, &one[0], 1, 0)
+								else
+									res = _fold_bin_arith(p, abi.ARITH_OP_SUB, s0, vals, start, n)
+								end
+							elseif f2 == abi.ARITH_OP_MUL then
+								if n == 1 then
+									res = vals[start]
+								else
+									res = _fold_bin_arith(p, abi.ARITH_OP_MUL, s0, vals, start, n)
+								end
+							else
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+						elseif f1 == THY_INT_OP then
+							if f2 == abi.ARITH_OP_ABS then
+								if n ~= 1 then
+									_err(p, ERR_ARITY)
+									return abi.ID_NONE
+								end
+								local s0 = ast.sort_of(actx, vals[start])
+								if _sort_kind_of(actx, s0) ~= abi.SORT_INT then
+									_err(p, ERR_SORT_MISMATCH)
+									return abi.ID_NONE
+								end
+								res = ast.mk_arith_apply(actx, abi.ARITH_OP_ABS, s0, args_ptr, 1, 0)
+							elseif f2 == abi.ARITH_OP_MOD then
+								if n ~= 2 then
+									_err(p, ERR_ARITY)
+									return abi.ID_NONE
+								end
+								local s0 = ast.sort_of(actx, vals[start])
+								if (_sort_kind_of(actx, s0) ~= abi.SORT_INT) or (ast.sort_of(actx, vals[start + 1]) ~= s0) then
+									_err(p, ERR_SORT_MISMATCH)
+									return abi.ID_NONE
+								end
+								res = ast.mk_arith_apply(actx, abi.ARITH_OP_MOD, s0, args_ptr, 2, 0)
+							elseif f2 == abi.ARITH_OP_IDIV then
+								if n < 2 then
+									_err(p, ERR_ARITY)
+									return abi.ID_NONE
+								end
+								local s0 = ast.sort_of(actx, vals[start])
+								if (_sort_kind_of(actx, s0) ~= abi.SORT_INT) or (not _all_same_sort(actx, vals, start, n)) then
+									_err(p, ERR_SORT_MISMATCH)
+									return abi.ID_NONE
+								end
+								res = _fold_bin_arith(p, abi.ARITH_OP_IDIV, s0, vals, start, n)
+							else
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
 						elseif f1 == THY_REAL_DIV then
 							if n < 2 then
 								_err(p, ERR_ARITY)
 								return abi.ID_NONE
 							end
-							local s0 = ast.sort_of(actx, vals[start])
-							if (_sort_kind_of(actx, s0) ~= abi.SORT_REAL) or (not _all_same_sort(actx, vals, start, n)) then
-								_err(p, ERR_SORT_MISMATCH)
+							local vals_w = vals_ptr as *u32
+							if not _coerce_arith_to_real(p, vals_w, start, n) then
+								if p.*.err_code == ERR_NONE then
+									_err(p, ERR_SORT_MISMATCH)
+								end
 								return abi.ID_NONE
 							end
-							res = ast.mk_theory_apply(actx, f0, s0, args_ptr, n)
+							local rs = ast.sort_of(actx, vals[start])
+							res = _fold_bin_arith(p, abi.ARITH_OP_RDIV, rs, vals, start, n)
+						elseif f1 == THY_ARITH_FUN then
+							if n ~= 1 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local s0 = ast.sort_of(actx, vals[start])
+							local k0 = _sort_kind_of(actx, s0)
+							if f2 == abi.ARITH_OP_TO_REAL then
+								if k0 ~= abi.SORT_INT then
+									_err(p, ERR_SORT_MISMATCH)
+									return abi.ID_NONE
+								end
+								local rs = _mk_prim_sort(p, abi.SORT_REAL, 0, 0)
+								if rs == abi.ID_NONE then
+									return abi.ID_NONE
+								end
+								res = ast.mk_arith_apply(actx, abi.ARITH_OP_TO_REAL, rs, args_ptr, 1, 0)
+							elseif f2 == abi.ARITH_OP_TO_INT then
+								if k0 == abi.SORT_INT then
+									res = vals[start]
+								elseif k0 == abi.SORT_REAL then
+									local ints = _mk_prim_sort(p, abi.SORT_INT, 0, 0)
+									if ints == abi.ID_NONE then
+										return abi.ID_NONE
+									end
+									res = ast.mk_arith_apply(actx, abi.ARITH_OP_TO_INT, ints, args_ptr, 1, 0)
+								else
+									_err(p, ERR_SORT_MISMATCH)
+									return abi.ID_NONE
+								end
+							elseif f2 == abi.ARITH_OP_IS_INT then
+								local one: [1]u32
+								if k0 == abi.SORT_INT then
+									local tr = _int_to_real(p, vals[start])
+									if tr == abi.ID_NONE then
+										return abi.ID_NONE
+									end
+									one[0] = tr
+								elseif k0 == abi.SORT_REAL then
+									one[0] = vals[start]
+								else
+									_err(p, ERR_SORT_MISMATCH)
+									return abi.ID_NONE
+								end
+								res = ast.mk_arith_apply(actx, abi.ARITH_OP_IS_INT, bs, &one[0], 1, 0)
+							else
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
 						else
 							_err(p, ERR_INTERNAL)
 							return abi.ID_NONE
@@ -2039,49 +2367,80 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					local idx0: u64 = 0
 					local idx1: u64 = 0
 					local idx_count: u32 = 0
-					while true do
-						if not _ensure_tok(p) then
+					local div_num: u32 = abi.ID_NONE
+					if qidx == QIDX_DIVISIBLE then
+						local nt: abi.Token
+						if not _expect_kind(p, abi.TOK_NUMERAL, &nt) then
 							return abi.ID_NONE
 						end
-						local ik = p.*.tok.kind
-						if ik == abi.TOK_RPAREN then
-							_consume_tok(p)
-							break
-						elseif ik == abi.TOK_NUMERAL then
-							local ioff = p.*.tok.offset as usize
-							local ilen = p.*.tok.length as usize
-							_consume_tok(p)
-							if idx_count >= 2 then
-								_err(p, ERR_SYNTAX)
-								return abi.ID_NONE
-							end
-							local v, ok = sfmt.parse_u64(&src[ioff], ilen)
-							if not ok then
-								_err(p, ERR_SYNTAX)
-								return abi.ID_NONE
-							end
-							if idx_count == 0 then
-								idx0 = v
-							else
-								idx1 = v
-							end
-							idx_count = idx_count + 1
-						else
+						local noff = nt.offset as usize
+						local nlen = nt.length as usize
+						if _numeral_is_zero(p, noff, nlen) then
 							_err(p, ERR_SYNTAX)
 							return abi.ID_NONE
 						end
-					end
-					if (qidx == QIDX_EXTRACT) and (idx_count ~= 2) then
-						_err(p, ERR_ARITY)
-						return abi.ID_NONE
-					end
-					if (qidx ~= QIDX_EXTRACT) and (idx_count ~= 1) then
-						_err(p, ERR_ARITY)
-						return abi.ID_NONE
-					end
-					if (qidx ~= QIDX_ROT) and ((idx0 > MAX_WIDTH) or (idx1 > MAX_WIDTH)) then
-						_err(p, ERR_SYNTAX)
-						return abi.ID_NONE
+						if not _expect_rparen(p) then
+							return abi.ID_NONE
+						end
+						local nsym = ast.intern_sym(actx, &src[noff], nlen)
+						if nsym == abi.ID_NONE then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						local ints = _mk_prim_sort(p, abi.SORT_INT, 0, 0)
+						if ints == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+						div_num = ast.mk_term(actx, abi.EXPR_NUMERAL, ints, nsym, 0 as *const u32, 0)
+						if div_num == abi.ID_NONE then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+					else
+						while true do
+							if not _ensure_tok(p) then
+								return abi.ID_NONE
+							end
+							local ik = p.*.tok.kind
+							if ik == abi.TOK_RPAREN then
+								_consume_tok(p)
+								break
+							elseif ik == abi.TOK_NUMERAL then
+								local ioff = p.*.tok.offset as usize
+								local ilen = p.*.tok.length as usize
+								_consume_tok(p)
+								if idx_count >= 2 then
+									_err(p, ERR_SYNTAX)
+									return abi.ID_NONE
+								end
+								local v, ok = sfmt.parse_u64(&src[ioff], ilen)
+								if not ok then
+									_err(p, ERR_SYNTAX)
+									return abi.ID_NONE
+								end
+								if idx_count == 0 then
+									idx0 = v
+								else
+									idx1 = v
+								end
+								idx_count = idx_count + 1
+							else
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+						end
+						if (qidx == QIDX_EXTRACT) and (idx_count ~= 2) then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if (qidx ~= QIDX_EXTRACT) and (idx_count ~= 1) then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if (qidx ~= QIDX_ROT) and ((idx0 > MAX_WIDTH) or (idx1 > MAX_WIDTH)) then
+							_err(p, ERR_SYNTAX)
+							return abi.ID_NONE
+						end
 					end
 					local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
 					if (fp as u64) == 0 then
@@ -2096,7 +2455,10 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					frames[idx].op = OP_INDEXED
 					frames[idx].f0 = qsym
 					frames[idx].f1 = qidx
-					if qidx == QIDX_ROT then
+					if qidx == QIDX_DIVISIBLE then
+						frames[idx].f2 = div_num
+						frames[idx].f3 = 0
+					elseif qidx == QIDX_ROT then
 						frames[idx].f2 = (idx0 & 0xffffffff) as u32
 						frames[idx].f3 = (idx0 >> 32) as u32
 					else
@@ -2338,6 +2700,7 @@ function _cmd_set_logic(p: *PState): bool
 	local s_qfl4 = "QF_UFLRA"
 	local s_qfl5 = "QF_UFNIA"
 	local s_qfl6 = "QF_UFNRA"
+	local s_qflira = "QF_LIRA"
 	local s_lia = "LIA"
 	local s_lra = "LRA"
 	local s_nia = "NIA"
@@ -2387,7 +2750,7 @@ function _cmd_set_logic(p: *PState): bool
 		lg = 19
 	elseif _tok_eq_cstr(p, lo, ll, &s_bv[0]) then
 		lg = 20
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfl[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl2[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl3[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl4[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl5[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl6[0]) or _tok_eq_cstr(p, lo, ll, &s_lia[0]) or _tok_eq_cstr(p, lo, ll, &s_lra[0]) or _tok_eq_cstr(p, lo, ll, &s_nia[0]) or _tok_eq_cstr(p, lo, ll, &s_nra[0]) or _tok_eq_cstr(p, lo, ll, &s_uf[0]) then
+	elseif _tok_eq_cstr(p, lo, ll, &s_qfl[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl2[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl3[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl4[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl5[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl6[0]) or _tok_eq_cstr(p, lo, ll, &s_qflira[0]) or _tok_eq_cstr(p, lo, ll, &s_lia[0]) or _tok_eq_cstr(p, lo, ll, &s_lra[0]) or _tok_eq_cstr(p, lo, ll, &s_nia[0]) or _tok_eq_cstr(p, lo, ll, &s_nra[0]) or _tok_eq_cstr(p, lo, ll, &s_uf[0]) then
 		lg = 0
 	else
 		valid = false
@@ -2806,8 +3169,16 @@ function _cmd_define_fun(p: *PState): bool
 	if body == abi.ID_NONE then
 		return false
 	end
-	if ast.sort_of(actx, body) ~= ret_sort then
-		return _fail(p, ERR_SORT_MISMATCH)
+	local bsort = ast.sort_of(actx, body)
+	if bsort ~= ret_sort then
+		if (_sort_kind_of(actx, ret_sort) == abi.SORT_REAL) and (_sort_kind_of(actx, bsort) == abi.SORT_INT) then
+			body = _int_to_real(p, body)
+			if body == abi.ID_NONE then
+				return false
+			end
+		else
+			return _fail(p, ERR_SORT_MISMATCH)
+		end
 	end
 	if not _expect_rparen(p) then
 		return false

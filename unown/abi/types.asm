@@ -347,10 +347,11 @@ assert SatSolver.SIZE == 464
 // ============================================================================
 
 ID_NONE        = 0xffffffff
-TERM_PURE_BOOL = 1
-TERM_PURE_UF   = 2
-TERM_PURE_BV   = 4
-TERM_PURE_ABV  = 8
+TERM_PURE_BOOL  = 1
+TERM_PURE_UF    = 2
+TERM_PURE_BV    = 4
+TERM_PURE_ABV   = 8
+TERM_PURE_ARITH = 16
 
 // Interned symbol span in AstContext.str_bytes (16 bytes)
 struct SymSpan, layout=c
@@ -472,7 +473,7 @@ struct NamedAssert, layout=c
 end
 assert NamedAssert.SIZE == 16
 
-// Incremental push/pop scope watermark (40 bytes)
+// Incremental push/pop scope watermark (48 bytes)
 struct ScopeFrame, layout=c
 	sort_decls_len:      u32
 	fun_decls_len:       u32
@@ -484,10 +485,12 @@ struct ScopeFrame, layout=c
 	non_uf_cnt:          u32
 	non_bv_cnt:          u32
 	non_abv_cnt:         u32
+	non_arith_cnt:       u32
+	_pad_sf2:            u32
 end
-assert ScopeFrame.SIZE == 40
+assert ScopeFrame.SIZE == 48
 
-// Freestanding incremental SMT-LIB 2.6 session (272 bytes)
+// Freestanding incremental SMT-LIB 2.6 session (288 bytes)
 struct SmtSession, layout=c
 	alloc:               u64
 	ast:                 u64
@@ -537,8 +540,11 @@ struct SmtSession, layout=c
 	bus:                 u64
 	bv:                  u64
 	arr:                 u64
+	arith:               u64
+	non_arith_cnt:       u32
+	_pad_ar:             u32
 end
-assert SmtSession.SIZE == 272
+assert SmtSession.SIZE == 288
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
@@ -970,3 +976,143 @@ struct ArrState, layout=c
 	model_lmb_cap:     u32
 end
 assert ArrState.SIZE == 272
+
+// ============================================================================
+// M6: Arbitrary-Precision BigInt/BigRat & Linear Arithmetic (QF_LRA/QF_LIA/QF_LIRA)
+// ============================================================================
+
+ARITH_OP_MIN       = 300
+ARITH_OP_ADD       = 300 // advise:ignore enum-opportunity
+ARITH_OP_SUB       = 301
+ARITH_OP_NEG       = 302
+ARITH_OP_MUL       = 303
+ARITH_OP_RDIV      = 304
+ARITH_OP_IDIV      = 305
+ARITH_OP_MOD       = 306
+ARITH_OP_ABS       = 307
+ARITH_OP_TO_REAL   = 308
+ARITH_OP_TO_INT    = 309
+ARITH_OP_IS_INT    = 310
+ARITH_OP_DIVISIBLE = 311
+ARITH_OP_LT        = 312
+ARITH_OP_LE        = 313
+ARITH_OP_GT        = 314
+ARITH_OP_GE        = 315
+ARITH_OP_MAX       = 315
+
+ARITH_SAT     = 0 // advise:ignore enum-opportunity
+ARITH_REFINED = 1
+ARITH_UNSAT   = 2
+ARITH_UNKNOWN = 3
+ARITH_ERR     = 4
+
+// Arbitrary-precision signed integer with zero-alloc 64-bit inline fast path (32 bytes)
+// Invariant:
+//   - If sign == 0: val == 0, len == 0 (limbs may remain cached if cap > 0, or 0).
+//   - If sign in {-1, +1} and len == 0: magnitude is inline `val` (val > 0).
+//   - If sign in {-1, +1} and len > 0: magnitude is base-2^32 little-endian limbs[0..len-1], limbs[len-1] != 0.
+struct BigInt, layout=c
+	limbs: u64
+	val:   u64
+	len:   u32
+	cap:   u32
+	sign:  i32
+	_pad:  u32
+end
+assert BigInt.SIZE == 32
+
+// Exact reduced rational num / den (64 bytes = two contiguous BigInt layouts)
+// Invariant: den > 0, gcd(|num|, den) == 1, and if num == 0 then den == 1.
+struct BigRat, layout=c
+	n_limbs: u64
+	n_val:   u64
+	n_len:   u32
+	n_cap:   u32
+	n_sign:  i32
+	_npad:   u32
+	d_limbs: u64
+	d_val:   u64
+	d_len:   u32
+	d_cap:   u32
+	d_sign:  i32
+	_dpad:   u32
+end
+assert BigRat.SIZE == 64
+
+// Infinitesimal Delta-Rational v + delta * d for exact strict Simplex bounds (128 bytes)
+struct DeltaRat, layout=c
+	v_raw: u8[64]
+	d_raw: u8[64]
+end
+assert DeltaRat.SIZE == 128
+
+// Concrete exact rational assignment for one Int/Real EXPR_CONST term (72 bytes)
+struct ArithModelEntry, layout=c
+	term_id: u32
+	is_int:  u32
+	val_raw: u8[64]
+end
+assert ArithModelEntry.SIZE == 72
+
+// Read-only candidate QF_LRA/QF_LIA/QF_LIRA model view for independent AST model_check (40 bytes)
+struct ArithModelView, layout=c
+	term_to_lit:  u64
+	sat_vals:     u64
+	entries:      u64
+	entries_len:  u32
+	lit_map_len:  u32
+	num_sat_vars: u32
+	valid:        u32
+end
+assert ArithModelView.SIZE == 40
+
+// Opaque freestanding Linear Arithmetic solver state header (264 bytes)
+struct ArithState, layout=c
+	alloc:           u64
+	ast:             u64
+	sat:             u64
+	drat_log:        u64
+	term_to_lit:     u64
+	term_to_lit_c:   u32
+	oom:             u32
+	vars:            u64
+	vars_len:        u32
+	vars_cap:        u32
+	term_to_var:     u64
+	term_to_var_c:   u32
+	rows_len:        u32
+	rows:            u64
+	rows_cap:        u32
+	atoms_len:       u32
+	atoms:           u64
+	atoms_cap:       u32
+	eq_atoms_len:    u32
+	eq_atoms:        u64
+	eq_atoms_cap:    u32
+	trail_len:       u32
+	trail:           u64
+	trail_cap:       u32
+	scopes_len:      u32
+	scopes:          u64
+	scopes_cap:      u32
+	split_count:     u32
+	splits:          u64
+	splits_len:      u32
+	splits_cap:      u32
+	model_entries:   u64
+	model_ent_len:   u32
+	model_ent_cap:   u32
+	term_lowered:    u64
+	term_lowered_c:  u32
+	non_linear_seen: u32
+	lowered_trail:   u64
+	lowered_tr_len:  u32
+	lowered_tr_cap:  u32
+	split_budget:    u32
+	model_valid:     u32
+	lemmas_added:    u64
+	checks_run:      u64
+	pivots_run:      u64
+	gomory_cuts:     u64
+end
+assert ArithState.SIZE == 264

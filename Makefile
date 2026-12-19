@@ -32,6 +32,7 @@ L2_ASM := \
 HYDRO_SRCS := \
 	unown/core/arena.hydro \
 	unown/core/hash.hydro \
+	unown/core/bignum.hydro \
 	unown/core/ast.hydro \
 	unown/smt2/lexer.hydro \
 	unown/proof/drat.hydro \
@@ -51,6 +52,10 @@ HYDRO_ASM := $(patsubst %.hydro,$(BUILD_DIR)/asm/%.asm,$(HYDRO_SRCS))
 .PHONY: all build check test vapor vapor-sat vapor-bool vapor-uf vapor-bv vapor-abv clean
 
 all: build
+
+$(BUILD_DIR)/asm/unown/core/bignum.asm: unown/core/bignum.hydro $(BUILD_DIR)/asm/unown/core/hash.asm $(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
 
 $(BUILD_DIR)/asm/unown/core/ast.asm: unown/core/ast.hydro $(BUILD_DIR)/asm/unown/core/hash.asm $(HYDRO)
 	@mkdir -p $(dir $@)

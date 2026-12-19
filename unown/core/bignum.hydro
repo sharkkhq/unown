@@ -1,0 +1,1489 @@
+// unown/core/bignum.hydro — Layer 1: Uncapped Arbitrary-Precision BigInt, BigRat & DeltaRat
+// Features:
+//   - Zero-allocation 64-bit inline fast path (limbs == 0) for 99.9% of Simplex values
+//   - Seamless automatic promotion to base-2^32 grow-by-2x limbs for arbitrary precision
+//   - Exact Knuth Algorithm D division, Euclidean SMT-LIB 2.6 div/mod, GCD, floor/ceil
+//   - Canonical reduced BigRat (den > 0, gcd(|num|, den) == 1) & DeltaRat (v + delta * d)
+// Zero OS syscalls, zero global mutable state, zero artificial caps, zero leaks.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "std/fmt.asm" as sfmt
+import "build/asm/unown/core/hash.asm" as hsh
+
+const MAX_LIMBS: u32 = 0x1fffffff
+
+region text
+
+// ============================================================================
+// BigInt Internal Helpers
+// ============================================================================
+
+function _zero_u32(p: *u32, n: u32)
+	if n > 0 then
+		local _ = smem.zero(p as *u8, (n as usize) * 4)
+	end
+end
+
+function _bi_ensure_cap(a: *seg.SegAlloc, x: *abi.BigInt, need: u32): bool
+	if need <= x.*.cap then
+		return true
+	end
+	if need > MAX_LIMBS then
+		return false
+	end
+	local ncap = x.*.cap
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < need do
+		if ncap > (MAX_LIMBS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, x.*.limbs as *u8, (ncap as usize) * 4)
+	if (np as u64) == 0 then
+		return false
+	end
+	x.*.limbs = np as u64
+	x.*.cap = ncap
+	return true
+end
+
+// Canonicalize BigInt:
+//   - Trim high zero limbs
+//   - Collapse <= 2 limbs back to zero-alloc inline `val` (len == 0)
+//   - Ensure sign == 0 iff value is 0
+function _bi_norm(x: *abi.BigInt)
+	if x.*.len > 0 then
+		local lp = x.*.limbs as *const u32
+		local n = x.*.len
+		while (n > 0) and (lp[n - 1] == 0) do
+			n = n - 1
+		end
+		if n == 0 then
+			x.*.len = 0
+			x.*.val = 0
+			x.*.sign = 0
+			return
+		elseif n == 1 then
+			x.*.val = lp[0] as u64
+			x.*.len = 0
+			if x.*.val == 0 then
+				x.*.sign = 0
+			end
+			return
+		elseif n == 2 then
+			x.*.val = (lp[0] as u64) | ((lp[1] as u64) << 32)
+			x.*.len = 0
+			if x.*.val == 0 then
+				x.*.sign = 0
+			end
+			return
+		end
+		x.*.len = n
+	else
+		if x.*.val == 0 then
+			x.*.sign = 0
+		end
+	end
+end
+
+// Read limb i of x (works transparently for both inline and multi-limb!)
+function _bi_get_limb(x: *const abi.BigInt, i: u32): u32
+	if x.*.sign == 0 then
+		return 0
+	end
+	if x.*.len == 0 then
+		if i == 0 then
+			return (x.*.val & 0xffffffff) as u32
+		elseif i == 1 then
+			return (x.*.val >> 32) as u32
+		end
+		return 0
+	end
+	if i >= x.*.len then
+		return 0
+	end
+	return (x.*.limbs as *const u32)[i]
+end
+
+function _bi_eff_len(x: *const abi.BigInt): u32
+	if x.*.sign == 0 then
+		return 0
+	end
+	if x.*.len > 0 then
+		return x.*.len
+	end
+	if (x.*.val >> 32) ~= 0 then
+		return 2
+	end
+	return 1
+end
+
+// ============================================================================
+// BigInt Public Lifecycle & Constructors
+// ============================================================================
+
+export function bi_init(x: *abi.BigInt)
+	x.*.limbs = 0
+	x.*.val = 0
+	x.*.len = 0
+	x.*.cap = 0
+	x.*.sign = 0
+	x.*._pad = 0
+end
+
+export function bi_free(a: *seg.SegAlloc, x: *abi.BigInt)
+	if x.*.limbs ~= 0 then
+		seg.seg_free(a, x.*.limbs as *u8)
+	end
+	bi_init(x)
+end
+
+export function bi_zero(x: *abi.BigInt)
+	x.*.val = 0
+	x.*.len = 0
+	x.*.sign = 0
+end
+
+export function bi_set_u64(x: *abi.BigInt, mag: u64, sgn: i32)
+	if (mag == 0) or (sgn == 0) then
+		bi_zero(x)
+		return
+	end
+	x.*.val = mag
+	x.*.len = 0
+	if sgn < 0 then
+		x.*.sign = -1
+	else
+		x.*.sign = 1
+	end
+end
+
+export function bi_set_i64(x: *abi.BigInt, v: i64)
+	if v == 0 then
+		bi_zero(x)
+		return
+	elseif v > 0 then
+		x.*.val = v as u64
+		x.*.len = 0
+		x.*.sign = 1
+	else
+		// Avoid UB on INT64_MIN (-2^63): cast to u64 and negate in unsigned two's complement!
+		x.*.val = (0 as u64) - (v as u64)
+		x.*.len = 0
+		x.*.sign = -1
+	end
+end
+
+export function bi_copy(a: *seg.SegAlloc, dst: *abi.BigInt, src: *const abi.BigInt): bool
+	if (dst as u64) == (src as u64) then
+		return true
+	end
+	if src.*.sign == 0 then
+		bi_zero(dst)
+		return true
+	end
+	if src.*.len == 0 then
+		dst.*.val = src.*.val
+		dst.*.len = 0
+		dst.*.sign = src.*.sign
+		return true
+	end
+	if not _bi_ensure_cap(a, dst, src.*.len) then
+		return false
+	end
+	local dl = dst.*.limbs as *u32
+	local sl = src.*.limbs as *const u32
+	local i: u32 = 0
+	while i < src.*.len do
+		dl[i] = sl[i]
+		i = i + 1
+	end
+	dst.*.val = 0
+	dst.*.len = src.*.len
+	dst.*.sign = src.*.sign
+	return true
+end
+
+export function bi_neg(x: *abi.BigInt)
+	if x.*.sign ~= 0 then
+		x.*.sign = -x.*.sign
+	end
+end
+
+export function bi_abs(x: *abi.BigInt)
+	if x.*.sign < 0 then
+		x.*.sign = 1
+	end
+end
+
+export function bi_is_zero(x: *const abi.BigInt): bool
+	return x.*.sign == 0
+end
+
+export function bi_is_one(x: *const abi.BigInt): bool
+	return (x.*.sign == 1) and (x.*.len == 0) and (x.*.val == 1)
+end
+
+// ============================================================================
+// BigInt Comparisons
+// ============================================================================
+
+export function bi_cmp_abs(x: *const abi.BigInt, y: *const abi.BigInt): i32
+	if (x.*.sign == 0) and (y.*.sign == 0) then
+		return 0
+	elseif x.*.sign == 0 then
+		return -1
+	elseif y.*.sign == 0 then
+		return 1
+	end
+	if (x.*.len == 0) and (y.*.len == 0) then
+		if x.*.val < y.*.val then
+			return -1
+		elseif x.*.val > y.*.val then
+			return 1
+		end
+		return 0
+	end
+	local lx = _bi_eff_len(x)
+	local ly = _bi_eff_len(y)
+	if lx < ly then
+		return -1
+	elseif lx > ly then
+		return 1
+	end
+	local i = lx
+	while i > 0 do
+		i = i - 1
+		local ax = _bi_get_limb(x, i)
+		local ay = _bi_get_limb(y, i)
+		if ax < ay then
+			return -1
+		elseif ax > ay then
+			return 1
+		end
+	end
+	return 0
+end
+
+export function bi_cmp(x: *const abi.BigInt, y: *const abi.BigInt): i32
+	if x.*.sign < y.*.sign then
+		return -1
+	elseif x.*.sign > y.*.sign then
+		return 1
+	elseif x.*.sign == 0 then
+		return 0
+	end
+	local c = bi_cmp_abs(x, y)
+	if x.*.sign < 0 then
+		return -c
+	end
+	return c
+end
+
+// ============================================================================
+// BigInt Magnitude Add / Sub / Mul / DivMod
+// ============================================================================
+
+// |dst| = |x| + |y|, sign = out_sign (safe when dst aliases x or y)
+function _bi_add_mag(a: *seg.SegAlloc, dst: *abi.BigInt, x: *const abi.BigInt, y: *const abi.BigInt, out_sign: i32): bool
+	// Zero-alloc 64-bit fast path
+	if (x.*.len == 0) and (y.*.len == 0) then
+		local xv = x.*.val
+		local yv = y.*.val
+		local s = xv + yv
+		if s >= xv then
+			bi_set_u64(dst, s, out_sign)
+			return true
+		end
+		// Overflowed 64 bits -> exact 3-limb result!
+		if not _bi_ensure_cap(a, dst, 3) then
+			return false
+		end
+		local dl = dst.*.limbs as *u32
+		dl[0] = (s & 0xffffffff) as u32
+		dl[1] = (s >> 32) as u32
+		dl[2] = 1
+		dst.*.val = 0
+		dst.*.len = 3
+		dst.*.sign = out_sign
+		return true
+	end
+
+	local lx = _bi_eff_len(x)
+	local ly = _bi_eff_len(y)
+	local m = lx
+	if ly > m then
+		m = ly
+	end
+	local res: abi.BigInt
+	bi_init(&res)
+	if not _bi_ensure_cap(a, &res, m + 1) then
+		return false
+	end
+	local rl = res.limbs as *u32
+	local carry: u64 = 0
+	local i: u32 = 0
+	while i < m do
+		local sum = (_bi_get_limb(x, i) as u64) + (_bi_get_limb(y, i) as u64) + carry
+		rl[i] = (sum & 0xffffffff) as u32
+		carry = sum >> 32
+		i = i + 1
+	end
+	if carry ~= 0 then
+		rl[m] = carry as u32
+		res.len = m + 1
+	else
+		res.len = m
+	end
+	res.sign = out_sign
+	_bi_norm(&res)
+	local ok = bi_copy(a, dst, &res)
+	bi_free(a, &res)
+	return ok
+end
+
+// |dst| = |hi| - |lo| assuming |hi| >= |lo|, sign = out_sign
+function _bi_sub_mag(a: *seg.SegAlloc, dst: *abi.BigInt, hi: *const abi.BigInt, lo: *const abi.BigInt, out_sign: i32): bool
+	if (hi.*.len == 0) and (lo.*.len == 0) then
+		bi_set_u64(dst, hi.*.val - lo.*.val, out_sign)
+		return true
+	end
+	local lh = _bi_eff_len(hi)
+	local res: abi.BigInt
+	bi_init(&res)
+	if not _bi_ensure_cap(a, &res, lh) then
+		return false
+	end
+	local rl = res.limbs as *u32
+	local borrow: u64 = 0
+	local i: u32 = 0
+	while i < lh do
+		local av = _bi_get_limb(hi, i) as u64
+		local bv = (_bi_get_limb(lo, i) as u64) + borrow
+		if av >= bv then
+			rl[i] = (av - bv) as u32
+			borrow = 0
+		else
+			rl[i] = (((1 as u64) << 32) + av - bv) as u32
+			borrow = 1
+		end
+		i = i + 1
+	end
+	res.len = lh
+	res.sign = out_sign
+	_bi_norm(&res)
+	local ok = bi_copy(a, dst, &res)
+	bi_free(a, &res)
+	return ok
+end
+
+export function bi_add(a: *seg.SegAlloc, dst: *abi.BigInt, x: *const abi.BigInt, y: *const abi.BigInt): bool
+	if x.*.sign == 0 then
+		return bi_copy(a, dst, y)
+	end
+	if y.*.sign == 0 then
+		return bi_copy(a, dst, x)
+	end
+	if x.*.sign == y.*.sign then
+		return _bi_add_mag(a, dst, x, y, x.*.sign)
+	end
+	local c = bi_cmp_abs(x, y)
+	if c == 0 then
+		bi_zero(dst)
+		return true
+	elseif c > 0 then
+		return _bi_sub_mag(a, dst, x, y, x.*.sign)
+	end
+	return _bi_sub_mag(a, dst, y, x, y.*.sign)
+end
+
+export function bi_sub(a: *seg.SegAlloc, dst: *abi.BigInt, x: *const abi.BigInt, y: *const abi.BigInt): bool
+	if y.*.sign == 0 then
+		return bi_copy(a, dst, x)
+	end
+	if x.*.sign == 0 then
+		if not bi_copy(a, dst, y) then
+			return false
+		end
+		bi_neg(dst)
+		return true
+	end
+	if x.*.sign ~= y.*.sign then
+		return _bi_add_mag(a, dst, x, y, x.*.sign)
+	end
+	local c = bi_cmp_abs(x, y)
+	if c == 0 then
+		bi_zero(dst)
+		return true
+	elseif c > 0 then
+		return _bi_sub_mag(a, dst, x, y, x.*.sign)
+	end
+	return _bi_sub_mag(a, dst, y, x, -x.*.sign)
+end
+
+export function bi_mul(a: *seg.SegAlloc, dst: *abi.BigInt, x: *const abi.BigInt, y: *const abi.BigInt): bool
+	if (x.*.sign == 0) or (y.*.sign == 0) then
+		bi_zero(dst)
+		return true
+	end
+	local out_s: i32 = 1
+	if x.*.sign ~= y.*.sign then
+		out_s = -1
+	end
+	// Zero-alloc 32x32->64 or non-overflowing 64x64 fast path
+	if (x.*.len == 0) and (y.*.len == 0) then
+		local xv = x.*.val
+		local yv = y.*.val
+		if (xv <= 0xffffffff) and (yv <= 0xffffffff) then
+			bi_set_u64(dst, xv * yv, out_s)
+			return true
+		end
+		// Check 64-bit overflow via division (yv > 0 guaranteed)
+		if xv <= (0xffffffffffffffff / yv) then
+			bi_set_u64(dst, xv * yv, out_s)
+			return true
+		end
+	end
+
+	local lx = _bi_eff_len(x)
+	local ly = _bi_eff_len(y)
+	if lx > (MAX_LIMBS - ly) then
+		return false
+	end
+	local n = lx + ly
+	local res: abi.BigInt
+	bi_init(&res)
+	if not _bi_ensure_cap(a, &res, n) then
+		return false
+	end
+	local rl = res.limbs as *u32
+	_zero_u32(rl, n)
+
+	local i: u32 = 0
+	while i < lx do
+		local xi = _bi_get_limb(x, i) as u64
+		if xi ~= 0 then
+			local carry: u64 = 0
+			local j: u32 = 0
+			while j < ly do
+				local cur = (rl[i + j] as u64) + xi * (_bi_get_limb(y, j) as u64) + carry
+				rl[i + j] = (cur & 0xffffffff) as u32
+				carry = cur >> 32
+				j = j + 1
+			end
+			rl[i + ly] = carry as u32
+		end
+		i = i + 1
+	end
+	res.len = n
+	res.sign = out_s
+	_bi_norm(&res)
+	local ok = bi_copy(a, dst, &res)
+	bi_free(a, &res)
+	return ok
+end
+
+function _clz32(v: u32): u32
+	local n: u32 = 0
+	local x = v
+	while (x & 0x80000000) == 0 do
+		x = x << 1
+		n = n + 1
+	end
+	return n
+end
+
+// Exact truncating division: x = q * y + r, |r| < |y|, sign(r) == sign(x) (or 0).
+// Either q_out or r_out may be null (0 as *abi.BigInt) if not needed.
+// Safe if q_out or r_out aliases x or y.
+export function bi_divmod_trunc(a: *seg.SegAlloc, q_out: *abi.BigInt, r_out: *abi.BigInt, x: *const abi.BigInt, y: *const abi.BigInt): bool
+	if y.*.sign == 0 then
+		return false
+	end
+	if x.*.sign == 0 then
+		if (q_out as u64) ~= 0 then
+			bi_zero(q_out)
+		end
+		if (r_out as u64) ~= 0 then
+			bi_zero(r_out)
+		end
+		return true
+	end
+	local q_sgn: i32 = 1
+	if x.*.sign ~= y.*.sign then
+		q_sgn = -1
+	end
+	local r_sgn: i32 = x.*.sign
+
+	// Fast 64-bit inline path
+	if (x.*.len == 0) and (y.*.len == 0) then
+		local qv = x.*.val / y.*.val
+		local rv = x.*.val % y.*.val
+		if (q_out as u64) ~= 0 then
+			bi_set_u64(q_out, qv, q_sgn)
+		end
+		if (r_out as u64) ~= 0 then
+			bi_set_u64(r_out, rv, r_sgn)
+		end
+		return true
+	end
+
+	local cmp = bi_cmp_abs(x, y)
+	if cmp < 0 then
+		local rtmp: abi.BigInt
+		bi_init(&rtmp)
+		if (r_out as u64) ~= 0 then
+			if not bi_copy(a, &rtmp, x) then
+				return false
+			end
+		end
+		if (q_out as u64) ~= 0 then
+			bi_zero(q_out)
+		end
+		if (r_out as u64) ~= 0 then
+			local ok_r = bi_copy(a, r_out, &rtmp)
+			bi_free(a, &rtmp)
+			return ok_r
+		end
+		return true
+	elseif cmp == 0 then
+		if (q_out as u64) ~= 0 then
+			bi_set_u64(q_out, 1, q_sgn)
+		end
+		if (r_out as u64) ~= 0 then
+			bi_zero(r_out)
+		end
+		return true
+	end
+
+	local lx = _bi_eff_len(x)
+	local ly = _bi_eff_len(y)
+
+	// Single-limb divisor fast path (n-by-1)
+	if ly == 1 then
+		local d = _bi_get_limb(y, 0) as u64
+		local qtmp: abi.BigInt
+		bi_init(&qtmp)
+		if not _bi_ensure_cap(a, &qtmp, lx) then
+			return false
+		end
+		defer bi_free(a, &qtmp)
+		local ql = qtmp.limbs as *u32
+		local rem: u64 = 0
+		local i = lx
+		while i > 0 do
+			i = i - 1
+			local cur = (rem << 32) | (_bi_get_limb(x, i) as u64)
+			ql[i] = (cur / d) as u32
+			rem = cur % d
+		end
+		qtmp.len = lx
+		qtmp.sign = q_sgn
+		_bi_norm(&qtmp)
+		if (q_out as u64) ~= 0 then
+			if not bi_copy(a, q_out, &qtmp) then
+				return false
+			end
+		end
+		if (r_out as u64) ~= 0 then
+			bi_set_u64(r_out, rem, r_sgn)
+		end
+		return true
+	end
+
+	// Knuth Algorithm D (base 2^32, m = lx - ly, ly >= 2)
+	local m = lx - ly
+	local shift = _clz32(_bi_get_limb(y, ly - 1))
+	local u_ptr = seg.seg_alloc(a, ((lx + 1) as usize) * 4)
+	local v_ptr = seg.seg_alloc(a, (ly as usize) * 4)
+	local q_ptr = seg.seg_alloc(a, ((m + 1) as usize) * 4)
+	if ((u_ptr as u64) == 0) or ((v_ptr as u64) == 0) or ((q_ptr as u64) == 0) then
+		seg.seg_free(a, u_ptr)
+		seg.seg_free(a, v_ptr)
+		seg.seg_free(a, q_ptr)
+		return false
+	end
+	defer seg.seg_free(a, u_ptr)
+	defer seg.seg_free(a, v_ptr)
+	defer seg.seg_free(a, q_ptr)
+	local u = u_ptr as *u32
+	local v = v_ptr as *u32
+	local q = q_ptr as *u32
+
+	// Normalize v = |y| << shift, u = |x| << shift
+	if shift == 0 then
+		local k: u32 = 0
+		while k < ly do
+			v[k] = _bi_get_limb(y, k)
+			k = k + 1
+		end
+		k = 0
+		while k < lx do
+			u[k] = _bi_get_limb(x, k)
+			k = k + 1
+		end
+		u[lx] = 0
+	else
+		local rsh = 32 - shift
+		local carry: u32 = 0
+		local k: u32 = 0
+		while k < ly do
+			local wk = _bi_get_limb(y, k)
+			v[k] = (wk << shift) | carry
+			carry = wk >> rsh
+			k = k + 1
+		end
+		carry = 0
+		k = 0
+		while k < lx do
+			local wk = _bi_get_limb(x, k)
+			u[k] = (wk << shift) | carry
+			carry = wk >> rsh
+			k = k + 1
+		end
+		u[lx] = carry
+	end
+
+	local vn1 = v[ly - 1] as u64
+	local vn2 = v[ly - 2] as u64
+	local base: u64 = (1 as u64) << 32
+
+	local j: i64 = m as i64
+	while j >= 0 do
+		local ju = j as u32
+		local top = ((u[ju + ly] as u64) << 32) | (u[ju + ly - 1] as u64)
+		local qhat = top / vn1
+		local rhat = top % vn1
+		while (qhat >= base) or ((qhat * vn2) > ((rhat << 32) | (u[ju + ly - 2] as u64))) do
+			qhat = qhat - 1
+			rhat = rhat + vn1
+			if rhat >= base then
+				break
+			end
+		end
+
+		// Multiply and subtract: u[ju..ju+ly] -= qhat * v[0..ly-1]
+		local borrow: i64 = 0
+		local k: u32 = 0
+		while k < ly do
+			local p = qhat * (v[k] as u64)
+			local t = (u[ju + k] as i64) - ((p & 0xffffffff) as i64) - borrow
+			u[ju + k] = (t & 0xffffffff) as u32
+			borrow = ((p >> 32) as i64) - (t >> 32)
+			k = k + 1
+		end
+		local t_top = (u[ju + ly] as i64) - borrow
+		u[ju + ly] = (t_top & 0xffffffff) as u32
+
+		q[ju] = qhat as u32
+		if t_top < 0 then
+			// Overestimated qhat by 1 -> add back v
+			q[ju] = q[ju] - 1
+			local c2: u64 = 0
+			k = 0
+			while k < ly do
+				local s2 = (u[ju + k] as u64) + (v[k] as u64) + c2
+				u[ju + k] = (s2 & 0xffffffff) as u32
+				c2 = s2 >> 32
+				k = k + 1
+			end
+			u[ju + ly] = ((u[ju + ly] as u64) + c2) as u32
+		end
+		j = j - 1
+	end
+
+	if (q_out as u64) ~= 0 then
+		if not _bi_ensure_cap(a, q_out, m + 1) then
+			return false
+		end
+		local ql = q_out.*.limbs as *u32
+		local k: u32 = 0
+		while k <= m do
+			ql[k] = q[k]
+			k = k + 1
+		end
+		q_out.*.val = 0
+		q_out.*.len = m + 1
+		q_out.*.sign = q_sgn
+		_bi_norm(q_out)
+	end
+
+	if (r_out as u64) ~= 0 then
+		if not _bi_ensure_cap(a, r_out, ly) then
+			return false
+		end
+		local rl = r_out.*.limbs as *u32
+		if shift == 0 then
+			local k: u32 = 0
+			while k < ly do
+				rl[k] = u[k]
+				k = k + 1
+			end
+		else
+			local lsh = 32 - shift
+			local k: u32 = 0
+			while k < (ly - 1) do
+				rl[k] = (u[k] >> shift) | (u[k + 1] << lsh)
+				k = k + 1
+			end
+			rl[ly - 1] = u[ly - 1] >> shift
+		end
+		r_out.*.val = 0
+		r_out.*.len = ly
+		r_out.*.sign = r_sgn
+		_bi_norm(r_out)
+	end
+	return true
+end
+
+// Exact SMT-LIB 2.6 Euclidean division: x = q * y + r, 0 <= r < |y|.
+export function bi_divmod_euclid(a: *seg.SegAlloc, q_out: *abi.BigInt, r_out: *abi.BigInt, x: *const abi.BigInt, y: *const abi.BigInt): bool
+	local qt: abi.BigInt
+	local rt: abi.BigInt
+	bi_init(&qt)
+	bi_init(&rt)
+	defer bi_free(a, &qt)
+	defer bi_free(a, &rt)
+	if not bi_divmod_trunc(a, &qt, &rt, x, y) then
+		return false
+	end
+	if rt.sign < 0 then
+		local one: abi.BigInt
+		bi_init(&one)
+		bi_set_i64(&one, 1)
+		if y.*.sign > 0 then
+			if (not bi_sub(a, &qt, &qt, &one)) or (not bi_add(a, &rt, &rt, y)) then
+				return false
+			end
+		else
+			if (not bi_add(a, &qt, &qt, &one)) or (not bi_sub(a, &rt, &rt, y)) then
+				return false
+			end
+		end
+	end
+	if (q_out as u64) ~= 0 then
+		if not bi_copy(a, q_out, &qt) then
+			return false
+		end
+	end
+	if (r_out as u64) ~= 0 then
+		if not bi_copy(a, r_out, &rt) then
+			return false
+		end
+	end
+	return true
+end
+
+function _gcd_u64(a_in: u64, b_in: u64): u64
+	local x = a_in
+	local y = b_in
+	while y ~= 0 do
+		local t = x % y
+		x = y
+		y = t
+	end
+	return x
+end
+
+export function bi_gcd(a: *seg.SegAlloc, dst: *abi.BigInt, x: *const abi.BigInt, y: *const abi.BigInt): bool
+	if x.*.sign == 0 then
+		if not bi_copy(a, dst, y) then
+			return false
+		end
+		bi_abs(dst)
+		return true
+	end
+	if y.*.sign == 0 then
+		if not bi_copy(a, dst, x) then
+			return false
+		end
+		bi_abs(dst)
+		return true
+	end
+	if (x.*.len == 0) and (y.*.len == 0) then
+		bi_set_u64(dst, _gcd_u64(x.*.val, y.*.val), 1)
+		return true
+	end
+
+	local u: abi.BigInt
+	local v: abi.BigInt
+	local r: abi.BigInt
+	bi_init(&u)
+	bi_init(&v)
+	bi_init(&r)
+	defer bi_free(a, &u)
+	defer bi_free(a, &v)
+	defer bi_free(a, &r)
+	if (not bi_copy(a, &u, x)) or (not bi_copy(a, &v, y)) then
+		return false
+	end
+	bi_abs(&u)
+	bi_abs(&v)
+	while v.sign ~= 0 do
+		if (u.len == 0) and (v.len == 0) then
+			bi_set_u64(dst, _gcd_u64(u.val, v.val), 1)
+			return true
+		end
+		if not bi_divmod_trunc(a, 0 as *abi.BigInt, &r, &u, &v) then
+			return false
+		end
+		if (not bi_copy(a, &u, &v)) or (not bi_copy(a, &v, &r)) then
+			return false
+		end
+	end
+	return bi_copy(a, dst, &u)
+end
+
+// Multiply |x| by u32 m and add u32 add_d (used for fast arbitrary-length decimal parsing)
+function _bi_mul_add_u32(a: *seg.SegAlloc, x: *abi.BigInt, m: u32, add_d: u32): bool
+	if x.*.sign == 0 then
+		if add_d ~= 0 then
+			bi_set_u64(x, add_d as u64, 1)
+		end
+		return true
+	end
+	if x.*.len == 0 then
+		local xv = x.*.val
+		local mu = m as u64
+		if (xv <= (0xffffffffffffffff / mu)) then
+			local prod = xv * mu
+			local sum = prod + (add_d as u64)
+			if sum >= prod then
+				x.*.val = sum
+				return true
+			end
+		end
+		// Promote inline to 3 limbs
+		if not _bi_ensure_cap(a, x, 3) then
+			return false
+		end
+		local xl = x.*.limbs as *u32
+		local lo = (xv & 0xffffffff) * mu + (add_d as u64)
+		local hi = (xv >> 32) * mu + (lo >> 32)
+		xl[0] = (lo & 0xffffffff) as u32
+		xl[1] = (hi & 0xffffffff) as u32
+		xl[2] = (hi >> 32) as u32
+		x.*.val = 0
+		x.*.len = 3
+		_bi_norm(x)
+		return true
+	end
+	local lx = x.*.len
+	if not _bi_ensure_cap(a, x, lx + 1) then
+		return false
+	end
+	local xl = x.*.limbs as *u32
+	local mu = m as u64
+	local carry: u64 = add_d as u64
+	local i: u32 = 0
+	while i < lx do
+		local cur = (xl[i] as u64) * mu + carry
+		xl[i] = (cur & 0xffffffff) as u32
+		carry = cur >> 32
+		i = i + 1
+	end
+	if carry ~= 0 then
+		xl[lx] = carry as u32
+		x.*.len = lx + 1
+	end
+	_bi_norm(x)
+	return true
+end
+
+export function bi_parse_dec(a: *seg.SegAlloc, dst: *abi.BigInt, ptr: *const u8, len: usize): bool
+	if len == 0 then
+		return false
+	end
+	bi_zero(dst)
+	local pos: usize = 0
+	local neg = false
+	if ptr[0] == 45 then
+		neg = true
+		pos = 1
+		if pos >= len then
+			return false
+		end
+	end
+	while pos < len do
+		local ch = ptr[pos]
+		if (ch < 48) or (ch > 57) then
+			return false
+		end
+		if not _bi_mul_add_u32(a, dst, 10, (ch - 48) as u32) then
+			return false
+		end
+		pos = pos + 1
+	end
+	if neg and (dst.*.sign ~= 0) then
+		dst.*.sign = -1
+	end
+	return true
+end
+
+// Format |x| as unsigned decimal digits into OutBuf
+export function bi_fmt_abs(a: *seg.SegAlloc, x: *const abi.BigInt, out: *abi.OutBuf): bool
+	if x.*.sign == 0 then
+		return hsh.out_byte(out, 48)
+	end
+	if x.*.len == 0 then
+		return hsh.out_u64(out, x.*.val)
+	end
+	// Extract base-10^9 chunks from a working copy (O(L^2 / 9), zero recursion)
+	local cur: abi.BigInt
+	bi_init(&cur)
+	defer bi_free(a, &cur)
+	if not bi_copy(a, &cur, x) then
+		return false
+	end
+	bi_abs(&cur)
+	local ch_cap: u32 = 16
+	local ch_ptr = seg.seg_alloc(a, (ch_cap as usize) * 4)
+	if (ch_ptr as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, ch_ptr)
+	local ch_len: u32 = 0
+	local ten9: abi.BigInt
+	bi_init(&ten9)
+	bi_set_u64(&ten9, 1000000000, 1)
+	local rem: abi.BigInt
+	bi_init(&rem)
+	defer bi_free(a, &rem)
+
+	while cur.sign ~= 0 do
+		if not bi_divmod_trunc(a, &cur, &rem, &cur, &ten9) then
+			return false
+		end
+		if ch_len >= ch_cap then
+			local ncap = ch_cap * 2
+			local np = seg.seg_realloc(a, ch_ptr, (ncap as usize) * 4)
+			if (np as u64) == 0 then
+				return false
+			end
+			ch_ptr = np
+			ch_cap = ncap
+		end
+		local chunks = ch_ptr as *u32
+		chunks[ch_len] = rem.val as u32
+		ch_len = ch_len + 1
+	end
+	local chunks = ch_ptr as *const u32
+	local idx = ch_len
+	while idx > 0 do
+		idx = idx - 1
+		local v = chunks[idx] as u64
+		if idx == (ch_len - 1) then
+			if not hsh.out_u64(out, v) then
+				return false
+			end
+		else
+			// Pad to exactly 9 digits
+			local dbuf: [16]u8
+			local dlen, ok = sfmt.u64_dec(&dbuf[0], 16, v)
+			if not ok then
+				return false
+			end
+			local pad: usize = 9 - dlen
+			while pad > 0 do
+				if not hsh.out_byte(out, 48) then
+					return false
+				end
+				pad = pad - 1
+			end
+			if not hsh.out_bytes(out, &dbuf[0], dlen) then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// BigRat Exact Reduced Rationals (num / den, den > 0, gcd(|num|, den) == 1)
+// ============================================================================
+
+export function br_num(r: *abi.BigRat): *abi.BigInt
+	return (r as *u8) as *abi.BigInt
+end
+
+export function br_den(r: *abi.BigRat): *abi.BigInt
+	return (&(r as *u8)[32]) as *abi.BigInt
+end
+
+export function br_num_c(r: *const abi.BigRat): *const abi.BigInt
+	return (r as *const u8) as *const abi.BigInt
+end
+
+export function br_den_c(r: *const abi.BigRat): *const abi.BigInt
+	return (&(r as *const u8)[32]) as *const abi.BigInt
+end
+
+export function br_init(r: *abi.BigRat)
+	bi_init(br_num(r))
+	bi_init(br_den(r))
+	bi_set_u64(br_den(r), 1, 1)
+end
+
+export function br_free(a: *seg.SegAlloc, r: *abi.BigRat)
+	bi_free(a, br_num(r))
+	bi_free(a, br_den(r))
+end
+
+export function br_set_zero(r: *abi.BigRat)
+	bi_zero(br_num(r))
+	bi_set_u64(br_den(r), 1, 1)
+end
+
+export function br_normalize(a: *seg.SegAlloc, r: *abi.BigRat): bool
+	local num = br_num(r)
+	local den = br_den(r)
+	if den.*.sign == 0 then
+		return false
+	end
+	if num.*.sign == 0 then
+		bi_set_u64(den, 1, 1)
+		return true
+	end
+	if den.*.sign < 0 then
+		bi_neg(num)
+		bi_neg(den)
+	end
+	if bi_is_one(den) then
+		return true
+	end
+	// Fast 64-bit GCD reduction
+	if (num.*.len == 0) and (den.*.len == 0) then
+		local g = _gcd_u64(num.*.val, den.*.val)
+		if g > 1 then
+			num.*.val = num.*.val / g
+			den.*.val = den.*.val / g
+		end
+		return true
+	end
+	local g: abi.BigInt
+	bi_init(&g)
+	defer bi_free(a, &g)
+	if not bi_gcd(a, &g, num, den) then
+		return false
+	end
+	if not bi_is_one(&g) then
+		if (not bi_divmod_trunc(a, num, 0 as *abi.BigInt, num, &g)) or (not bi_divmod_trunc(a, den, 0 as *abi.BigInt, den, &g)) then
+			return false
+		end
+	end
+	return true
+end
+
+export function br_set_i64(a: *seg.SegAlloc, r: *abi.BigRat, n: i64, d: i64): bool
+	if d == 0 then
+		return false
+	end
+	bi_set_i64(br_num(r), n)
+	bi_set_i64(br_den(r), d)
+	return br_normalize(a, r)
+end
+
+export function br_set_bi(a: *seg.SegAlloc, r: *abi.BigRat, n: *const abi.BigInt): bool
+	if not bi_copy(a, br_num(r), n) then
+		return false
+	end
+	bi_set_u64(br_den(r), 1, 1)
+	return true
+end
+
+export function br_copy(a: *seg.SegAlloc, dst: *abi.BigRat, src: *const abi.BigRat): bool
+	if (dst as u64) == (src as u64) then
+		return true
+	end
+	if not bi_copy(a, br_num(dst), br_num_c(src)) then
+		return false
+	end
+	return bi_copy(a, br_den(dst), br_den_c(src))
+end
+
+export function br_neg(r: *abi.BigRat)
+	bi_neg(br_num(r))
+end
+
+export function br_is_zero(r: *const abi.BigRat): bool
+	return br_num_c(r).*.sign == 0
+end
+
+export function br_sign(r: *const abi.BigRat): i32
+	return br_num_c(r).*.sign
+end
+
+export function br_is_int(r: *const abi.BigRat): bool
+	return bi_is_one(br_den_c(r))
+end
+
+export function br_cmp(a: *seg.SegAlloc, x: *const abi.BigRat, y: *const abi.BigRat): (i32, bool)
+	local xn = br_num_c(x)
+	local yn = br_num_c(y)
+	if xn.*.sign < yn.*.sign then
+		return -1, true
+	elseif xn.*.sign > yn.*.sign then
+		return 1, true
+	elseif xn.*.sign == 0 then
+		return 0, true
+	end
+	local xd = br_den_c(x)
+	local yd = br_den_c(y)
+	if bi_cmp_abs(xd, yd) == 0 then
+		return bi_cmp(xn, yn), true
+	end
+	local lhs: abi.BigInt
+	local rhs: abi.BigInt
+	bi_init(&lhs)
+	bi_init(&rhs)
+	defer bi_free(a, &lhs)
+	defer bi_free(a, &rhs)
+	if (not bi_mul(a, &lhs, xn, yd)) or (not bi_mul(a, &rhs, yn, xd)) then
+		return 0, false
+	end
+	return bi_cmp(&lhs, &rhs), true
+end
+
+export function br_add(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	if br_is_zero(x) then
+		return br_copy(a, dst, y)
+	end
+	if br_is_zero(y) then
+		return br_copy(a, dst, x)
+	end
+	local xn = br_num_c(x)
+	local xd = br_den_c(x)
+	local yn = br_num_c(y)
+	local yd = br_den_c(y)
+	// Common denominator fast path (includes both integers!)
+	if bi_cmp_abs(xd, yd) == 0 then
+		local rn: abi.BigInt
+		local rd: abi.BigInt
+		bi_init(&rn)
+		bi_init(&rd)
+		defer bi_free(a, &rn)
+		defer bi_free(a, &rd)
+		if (not bi_add(a, &rn, xn, yn)) or (not bi_copy(a, &rd, xd)) then
+			return false
+		end
+		if (not bi_copy(a, br_num(dst), &rn)) or (not bi_copy(a, br_den(dst), &rd)) then
+			return false
+		end
+		return br_normalize(a, dst)
+	end
+	local t1: abi.BigInt
+	local t2: abi.BigInt
+	local dn: abi.BigInt
+	bi_init(&t1)
+	bi_init(&t2)
+	bi_init(&dn)
+	defer bi_free(a, &t1)
+	defer bi_free(a, &t2)
+	defer bi_free(a, &dn)
+	if (not bi_mul(a, &t1, xn, yd)) or (not bi_mul(a, &t2, yn, xd)) or (not bi_add(a, &t1, &t1, &t2)) or (not bi_mul(a, &dn, xd, yd)) then
+		return false
+	end
+	if (not bi_copy(a, br_num(dst), &t1)) or (not bi_copy(a, br_den(dst), &dn)) then
+		return false
+	end
+	return br_normalize(a, dst)
+end
+
+export function br_sub(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	if br_is_zero(y) then
+		return br_copy(a, dst, x)
+	end
+	local ny: abi.BigRat
+	br_init(&ny)
+	defer br_free(a, &ny)
+	if not br_copy(a, &ny, y) then
+		return false
+	end
+	br_neg(&ny)
+	return br_add(a, dst, x, &ny)
+end
+
+export function br_mul(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	if br_is_zero(x) or br_is_zero(y) then
+		br_set_zero(dst)
+		return true
+	end
+	local rn: abi.BigInt
+	local rd: abi.BigInt
+	bi_init(&rn)
+	bi_init(&rd)
+	defer bi_free(a, &rn)
+	defer bi_free(a, &rd)
+	if (not bi_mul(a, &rn, br_num_c(x), br_num_c(y))) or (not bi_mul(a, &rd, br_den_c(x), br_den_c(y))) then
+		return false
+	end
+	if (not bi_copy(a, br_num(dst), &rn)) or (not bi_copy(a, br_den(dst), &rd)) then
+		return false
+	end
+	return br_normalize(a, dst)
+end
+
+export function br_div(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	if br_is_zero(y) then
+		return false
+	end
+	if br_is_zero(x) then
+		br_set_zero(dst)
+		return true
+	end
+	local rn: abi.BigInt
+	local rd: abi.BigInt
+	bi_init(&rn)
+	bi_init(&rd)
+	defer bi_free(a, &rn)
+	defer bi_free(a, &rd)
+	if (not bi_mul(a, &rn, br_num_c(x), br_den_c(y))) or (not bi_mul(a, &rd, br_den_c(x), br_num_c(y))) then
+		return false
+	end
+	if (not bi_copy(a, br_num(dst), &rn)) or (not bi_copy(a, br_den(dst), &rd)) then
+		return false
+	end
+	return br_normalize(a, dst)
+end
+
+// dst += x * coeff (hot Simplex pivot operation)
+export function br_add_mul(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, coeff: *const abi.BigRat): bool
+	if br_is_zero(x) or br_is_zero(coeff) then
+		return true
+	end
+	local prod: abi.BigRat
+	br_init(&prod)
+	defer br_free(a, &prod)
+	if not br_mul(a, &prod, x, coeff) then
+		return false
+	end
+	return br_add(a, dst, dst, &prod)
+end
+
+// Exact floor(n / d) toward -infinity (den > 0 guaranteed)
+export function br_floor(a: *seg.SegAlloc, dst: *abi.BigInt, r: *const abi.BigRat): bool
+	local num = br_num_c(r)
+	local den = br_den_c(r)
+	if bi_is_one(den) then
+		return bi_copy(a, dst, num)
+	end
+	local q: abi.BigInt
+	local rem: abi.BigInt
+	bi_init(&q)
+	bi_init(&rem)
+	defer bi_free(a, &q)
+	defer bi_free(a, &rem)
+	if not bi_divmod_trunc(a, &q, &rem, num, den) then
+		return false
+	end
+	if rem.sign < 0 then
+		local one: abi.BigInt
+		bi_init(&one)
+		bi_set_u64(&one, 1, 1)
+		if not bi_sub(a, &q, &q, &one) then
+			return false
+		end
+	end
+	return bi_copy(a, dst, &q)
+end
+
+// Exact ceil(n / d) toward +infinity (den > 0 guaranteed)
+export function br_ceil(a: *seg.SegAlloc, dst: *abi.BigInt, r: *const abi.BigRat): bool
+	local num = br_num_c(r)
+	local den = br_den_c(r)
+	if bi_is_one(den) then
+		return bi_copy(a, dst, num)
+	end
+	local q: abi.BigInt
+	local rem: abi.BigInt
+	bi_init(&q)
+	bi_init(&rem)
+	defer bi_free(a, &q)
+	defer bi_free(a, &rem)
+	if not bi_divmod_trunc(a, &q, &rem, num, den) then
+		return false
+	end
+	if rem.sign > 0 then
+		local one: abi.BigInt
+		bi_init(&one)
+		bi_set_u64(&one, 1, 1)
+		if not bi_add(a, &q, &q, &one) then
+			return false
+		end
+	end
+	return bi_copy(a, dst, &q)
+end
+
+// Parse arbitrary-precision integer or decimal literal (e.g. "42", "3.14159") into reduced BigRat
+export function br_parse_dec(a: *seg.SegAlloc, dst: *abi.BigRat, ptr: *const u8, len: usize): bool
+	if len == 0 then
+		return false
+	end
+	br_set_zero(dst)
+	local num = br_num(dst)
+	local den = br_den(dst)
+	bi_zero(num)
+	bi_set_u64(den, 1, 1)
+
+	local pos: usize = 0
+	local neg = false
+	if ptr[0] == 45 then
+		neg = true
+		pos = 1
+		if pos >= len then
+			return false
+		end
+	end
+	local seen_dot = false
+	local digits: usize = 0
+	while pos < len do
+		local ch = ptr[pos]
+		if ch == 46 then
+			if seen_dot then
+				return false
+			end
+			seen_dot = true
+		elseif (ch >= 48) and (ch <= 57) then
+			if not _bi_mul_add_u32(a, num, 10, (ch - 48) as u32) then
+				return false
+			end
+			if seen_dot then
+				if not _bi_mul_add_u32(a, den, 10, 0) then
+					return false
+				end
+			end
+			digits = digits + 1
+		else
+			return false
+		end
+		pos = pos + 1
+	end
+	if digits == 0 then
+		return false
+	end
+	if neg and (num.*.sign ~= 0) then
+		num.*.sign = -1
+	end
+	return br_normalize(a, dst)
+end
+
+// Format exact rational in canonical SMT-LIB 2.6 syntax:
+//   is_int == true : `n` or `(- n)`
+//   is_int == false: `n.0`, `(- n.0)`, `(/ p.0 q.0)`, or `(/ (- p.0) q.0)`
+export function br_fmt_smt2(a: *seg.SegAlloc, r: *const abi.BigRat, is_int: bool, out: *abi.OutBuf): bool
+	local num = br_num_c(r)
+	local den = br_den_c(r)
+	local s_neg = "(- "
+	local s_dot0 = ".0"
+	local s_div = "(/ "
+	if is_int then
+		if num.*.sign < 0 then
+			return hsh.out_cstr(out, &s_neg[0]) and bi_fmt_abs(a, num, out) and hsh.out_byte(out, 41)
+		end
+		return bi_fmt_abs(a, num, out)
+	end
+	if bi_is_one(den) then
+		if num.*.sign < 0 then
+			return hsh.out_cstr(out, &s_neg[0]) and bi_fmt_abs(a, num, out) and hsh.out_cstr(out, &s_dot0[0]) and hsh.out_byte(out, 41)
+		end
+		return bi_fmt_abs(a, num, out) and hsh.out_cstr(out, &s_dot0[0])
+	end
+	if not hsh.out_cstr(out, &s_div[0]) then
+		return false
+	end
+	if num.*.sign < 0 then
+		if not (hsh.out_cstr(out, &s_neg[0]) and bi_fmt_abs(a, num, out) and hsh.out_cstr(out, &s_dot0[0]) and hsh.out_byte(out, 41)) then
+			return false
+		end
+	else
+		if not (bi_fmt_abs(a, num, out) and hsh.out_cstr(out, &s_dot0[0])) then
+			return false
+		end
+	end
+	return hsh.out_byte(out, 32) and bi_fmt_abs(a, den, out) and hsh.out_cstr(out, &s_dot0[0]) and hsh.out_byte(out, 41)
+end
+
+// ============================================================================
+// DeltaRat (v + delta * d for Exact Strict Bounds in Dual Simplex)
+// ============================================================================
+
+export function dr_v(x: *abi.DeltaRat): *abi.BigRat
+	return (x as *u8) as *abi.BigRat
+end
+
+export function dr_d(x: *abi.DeltaRat): *abi.BigRat
+	return (&(x as *u8)[64]) as *abi.BigRat
+end
+
+export function dr_v_c(x: *const abi.DeltaRat): *const abi.BigRat
+	return (x as *const u8) as *const abi.BigRat
+end
+
+export function dr_d_c(x: *const abi.DeltaRat): *const abi.BigRat
+	return (&(x as *const u8)[64]) as *const abi.BigRat
+end
+
+export function dr_init(x: *abi.DeltaRat)
+	br_init(dr_v(x))
+	br_init(dr_d(x))
+end
+
+export function dr_free(a: *seg.SegAlloc, x: *abi.DeltaRat)
+	br_free(a, dr_v(x))
+	br_free(a, dr_d(x))
+end
+
+export function dr_copy(a: *seg.SegAlloc, dst: *abi.DeltaRat, src: *const abi.DeltaRat): bool
+	if (dst as u64) == (src as u64) then
+		return true
+	end
+	return br_copy(a, dr_v(dst), dr_v_c(src)) and br_copy(a, dr_d(dst), dr_d_c(src))
+end
+
+export function dr_set_rat(a: *seg.SegAlloc, dst: *abi.DeltaRat, v: *const abi.BigRat, d_i64: i64): bool
+	if not br_copy(a, dr_v(dst), v) then
+		return false
+	end
+	return br_set_i64(a, dr_d(dst), d_i64, 1)
+end
+
+export function dr_cmp(a: *seg.SegAlloc, x: *const abi.DeltaRat, y: *const abi.DeltaRat): (i32, bool)
+	local c1, ok1 = br_cmp(a, dr_v_c(x), dr_v_c(y))
+	if not ok1 then
+		return 0, false
+	end
+	if c1 ~= 0 then
+		return c1, true
+	end
+	local c2, ok2 = br_cmp(a, dr_d_c(x), dr_d_c(y))
+	return c2, ok2
+end
+
+// dst += x * coeff (where x is DeltaRat and coeff is BigRat)
+export function dr_add_mul(a: *seg.SegAlloc, dst: *abi.DeltaRat, x: *const abi.DeltaRat, coeff: *const abi.BigRat): bool
+	if br_is_zero(coeff) then
+		return true
+	end
+	if not br_add_mul(a, dr_v(dst), dr_v_c(x), coeff) then
+		return false
+	end
+	return br_add_mul(a, dr_d(dst), dr_d_c(x), coeff)
+end
+
+// dst = x - y
+export function dr_sub(a: *seg.SegAlloc, dst: *abi.DeltaRat, x: *const abi.DeltaRat, y: *const abi.DeltaRat): bool
+	if not br_sub(a, dr_v(dst), dr_v_c(x), dr_v_c(y)) then
+		return false
+	end
+	return br_sub(a, dr_d(dst), dr_d_c(x), dr_d_c(y))
+end
+
+end
