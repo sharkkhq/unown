@@ -143,7 +143,12 @@ export function bi_free(a: *seg.SegAlloc, x: *abi.BigInt)
 	if x.*.limbs ~= 0 then
 		seg.seg_free(a, x.*.limbs as *u8)
 	end
-	bi_init(x)
+	x.*.limbs = 0
+	x.*.val = 0
+	x.*.len = 0
+	x.*.cap = 0
+	x.*.sign = 0
+	x.*._pad = 0
 end
 
 export function bi_zero(x: *abi.BigInt)
@@ -186,14 +191,17 @@ export function bi_copy(a: *seg.SegAlloc, dst: *abi.BigInt, src: *const abi.BigI
 	if (dst as u64) == (src as u64) then
 		return true
 	end
-	if src.*.sign == 0 then
-		bi_zero(dst)
+	local slen = src.*.len
+	if slen == 0 then
+		local sv = src.*.val
+		local ss = src.*.sign
+		dst.*.val = sv
+		dst.*.len = 0
+		dst.*.sign = ss
 		return true
 	end
-	if src.*.len == 0 then
-		dst.*.val = src.*.val
-		dst.*.len = 0
-		dst.*.sign = src.*.sign
+	if src.*.sign == 0 then
+		bi_zero(dst)
 		return true
 	end
 	if not _bi_ensure_cap(a, dst, src.*.len) then
@@ -1037,14 +1045,39 @@ export function br_den_c(r: *const abi.BigRat): *const abi.BigInt
 end
 
 export function br_init(r: *abi.BigRat)
-	bi_init(br_num(r))
-	bi_init(br_den(r))
-	bi_set_u64(br_den(r), 1, 1)
+	r.*.n_limbs = 0
+	r.*.n_val = 0
+	r.*.n_len = 0
+	r.*.n_cap = 0
+	r.*.n_sign = 0
+	r.*._npad = 0
+	r.*.d_limbs = 0
+	r.*.d_val = 1
+	r.*.d_len = 0
+	r.*.d_cap = 0
+	r.*.d_sign = 1
+	r.*._dpad = 0
 end
 
 export function br_free(a: *seg.SegAlloc, r: *abi.BigRat)
-	bi_free(a, br_num(r))
-	bi_free(a, br_den(r))
+	if r.*.n_limbs ~= 0 then
+		seg.seg_free(a, r.*.n_limbs as *u8)
+	end
+	r.*.n_limbs = 0
+	r.*.n_val = 0
+	r.*.n_len = 0
+	r.*.n_cap = 0
+	r.*.n_sign = 0
+	r.*._npad = 0
+	if r.*.d_limbs ~= 0 then
+		seg.seg_free(a, r.*.d_limbs as *u8)
+	end
+	r.*.d_limbs = 0
+	r.*.d_val = 0
+	r.*.d_len = 0
+	r.*.d_cap = 0
+	r.*.d_sign = 0
+	r.*._dpad = 0
 end
 
 export function br_set_zero(r: *abi.BigRat)
@@ -1113,6 +1146,21 @@ export function br_copy(a: *seg.SegAlloc, dst: *abi.BigRat, src: *const abi.BigR
 	if (dst as u64) == (src as u64) then
 		return true
 	end
+	local snl = src.*.n_len
+	local sdl = src.*.d_len
+	if (snl == 0) and (sdl == 0) then
+		local snv = src.*.n_val
+		local sns = src.*.n_sign
+		local sdv = src.*.d_val
+		local sds = src.*.d_sign
+		dst.*.n_val = snv
+		dst.*.n_len = 0
+		dst.*.n_sign = sns
+		dst.*.d_val = sdv
+		dst.*.d_len = 0
+		dst.*.d_sign = sds
+		return true
+	end
 	if not bi_copy(a, br_num(dst), br_num_c(src)) then
 		return false
 	end
@@ -1136,15 +1184,63 @@ export function br_is_int(r: *const abi.BigRat): bool
 end
 
 export function br_cmp(a: *seg.SegAlloc, x: *const abi.BigRat, y: *const abi.BigRat): (i32, bool)
-	local xn = br_num_c(x)
-	local yn = br_num_c(y)
-	if xn.*.sign < yn.*.sign then
+	local xs = x.*.n_sign
+	local ys = y.*.n_sign
+	if xs < ys then
 		return -1, true
-	elseif xn.*.sign > yn.*.sign then
+	elseif xs > ys then
 		return 1, true
-	elseif xn.*.sign == 0 then
+	elseif xs == 0 then
 		return 0, true
 	end
+	local xnl = x.*.n_len
+	local ynl = y.*.n_len
+	local xdl = x.*.d_len
+	local ydl = y.*.d_len
+	if (xnl == 0) and (ynl == 0) and (xdl == 0) and (ydl == 0) then
+		local xv = x.*.n_val
+		local yv = y.*.n_val
+		local xdv = x.*.d_val
+		local ydv = y.*.d_val
+		if xdv == ydv then
+			if xs > 0 then
+				if xv < yv then
+					return -1, true
+				elseif xv > yv then
+					return 1, true
+				end
+				return 0, true
+			else
+				if xv > yv then
+					return -1, true
+				elseif xv < yv then
+					return 1, true
+				end
+				return 0, true
+			end
+		end
+		if (xv <= 0xffffffff) and (yv <= 0xffffffff) and (xdv <= 0xffffffff) and (ydv <= 0xffffffff) then
+			local l = xv * ydv
+			local r = yv * xdv
+			if xs > 0 then
+				if l < r then
+					return -1, true
+				elseif l > r then
+					return 1, true
+				end
+				return 0, true
+			else
+				if l > r then
+					return -1, true
+				elseif l < r then
+					return 1, true
+				end
+				return 0, true
+			end
+		end
+	end
+	local xn = br_num_c(x)
+	local yn = br_num_c(y)
 	local xd = br_den_c(x)
 	local yd = br_den_c(y)
 	if bi_cmp_abs(xd, yd) == 0 then
@@ -1163,6 +1259,73 @@ export function br_cmp(a: *seg.SegAlloc, x: *const abi.BigRat, y: *const abi.Big
 end
 
 export function br_add(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	local xnl = x.*.n_len
+	local ynl = y.*.n_len
+	local xdl = x.*.d_len
+	local ydl = y.*.d_len
+	local xdv = x.*.d_val
+	local ydv = y.*.d_val
+	if (xnl == 0) and (ynl == 0) and (xdl == 0) and (ydl == 0) and (xdv == 1) and (ydv == 1) then
+		local xv = x.*.n_val
+		local yv = y.*.n_val
+		local xs = x.*.n_sign
+		local ys = y.*.n_sign
+		if xs == 0 then
+			dst.*.n_val = yv
+			dst.*.n_len = 0
+			dst.*.n_sign = ys
+			dst.*.d_val = 1
+			dst.*.d_len = 0
+			dst.*.d_sign = 1
+			return true
+		end
+		if ys == 0 then
+			dst.*.n_val = xv
+			dst.*.n_len = 0
+			dst.*.n_sign = xs
+			dst.*.d_val = 1
+			dst.*.d_len = 0
+			dst.*.d_sign = 1
+			return true
+		end
+		if xs == ys then
+			if xv <= (0xffffffffffffffff - yv) then
+				dst.*.n_val = xv + yv
+				dst.*.n_len = 0
+				dst.*.n_sign = xs
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			end
+		else
+			if xv == yv then
+				dst.*.n_val = 0
+				dst.*.n_len = 0
+				dst.*.n_sign = 0
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			elseif xv > yv then
+				dst.*.n_val = xv - yv
+				dst.*.n_len = 0
+				dst.*.n_sign = xs
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			else
+				dst.*.n_val = yv - xv
+				dst.*.n_len = 0
+				dst.*.n_sign = ys
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			end
+		end
+	end
 	if br_is_zero(x) then
 		return br_copy(a, dst, y)
 	end
@@ -1208,6 +1371,76 @@ export function br_add(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat,
 end
 
 export function br_sub(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	local xnl = x.*.n_len
+	local ynl = y.*.n_len
+	local xdl = x.*.d_len
+	local ydl = y.*.d_len
+	local xdv = x.*.d_val
+	local ydv = y.*.d_val
+	if (xnl == 0) and (ynl == 0) and (xdl == 0) and (ydl == 0) and (xdv == 1) and (ydv == 1) then
+		local xv = x.*.n_val
+		local yv = y.*.n_val
+		local xs = x.*.n_sign
+		local ys = y.*.n_sign
+		if ys ~= 0 then
+			ys = -ys
+		end
+		if xs == 0 then
+			dst.*.n_val = yv
+			dst.*.n_len = 0
+			dst.*.n_sign = ys
+			dst.*.d_val = 1
+			dst.*.d_len = 0
+			dst.*.d_sign = 1
+			return true
+		end
+		if ys == 0 then
+			dst.*.n_val = xv
+			dst.*.n_len = 0
+			dst.*.n_sign = xs
+			dst.*.d_val = 1
+			dst.*.d_len = 0
+			dst.*.d_sign = 1
+			return true
+		end
+		if xs == ys then
+			if xv <= (0xffffffffffffffff - yv) then
+				dst.*.n_val = xv + yv
+				dst.*.n_len = 0
+				dst.*.n_sign = xs
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			end
+		else
+			if xv == yv then
+				dst.*.n_val = 0
+				dst.*.n_len = 0
+				dst.*.n_sign = 0
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			elseif xv > yv then
+				dst.*.n_val = xv - yv
+				dst.*.n_len = 0
+				dst.*.n_sign = xs
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			else
+				dst.*.n_val = yv - xv
+				dst.*.n_len = 0
+				dst.*.n_sign = ys
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			end
+		end
+	end
 	if br_is_zero(y) then
 		return br_copy(a, dst, x)
 	end
@@ -1222,6 +1455,30 @@ export function br_sub(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat,
 end
 
 export function br_mul(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, y: *const abi.BigRat): bool
+	local xnl = x.*.n_len
+	local ynl = y.*.n_len
+	local xdl = x.*.d_len
+	local ydl = y.*.d_len
+	local xdv = x.*.d_val
+	local ydv = y.*.d_val
+	local xv = x.*.n_val
+	local yv = y.*.n_val
+	if (xnl == 0) and (ynl == 0) and (xdl == 0) and (ydl == 0) and (xdv == 1) and (ydv == 1) and (xv <= 0xffffffff) and (yv <= 0xffffffff) then
+		local xs = x.*.n_sign
+		local ys = y.*.n_sign
+		local p = xv * yv
+		local s: i32 = 0
+		if p ~= 0 then
+			s = xs * ys
+		end
+		dst.*.n_val = p
+		dst.*.n_len = 0
+		dst.*.n_sign = s
+		dst.*.d_val = 1
+		dst.*.d_len = 0
+		dst.*.d_sign = 1
+		return true
+	end
 	if br_is_zero(x) or br_is_zero(y) then
 		br_set_zero(dst)
 		return true
@@ -1266,6 +1523,77 @@ end
 
 // dst += x * coeff (hot Simplex pivot operation)
 export function br_add_mul(a: *seg.SegAlloc, dst: *abi.BigRat, x: *const abi.BigRat, coeff: *const abi.BigRat): bool
+	local dnl = dst.*.n_len
+	local ddl = dst.*.d_len
+	local ddv = dst.*.d_val
+	local xnl = x.*.n_len
+	local xdl = x.*.d_len
+	local xdv = x.*.d_val
+	local cnl = coeff.*.n_len
+	local cdl = coeff.*.d_len
+	local cdv = coeff.*.d_val
+	local xv = x.*.n_val
+	local cv = coeff.*.n_val
+	if (dnl == 0) and (xnl == 0) and (cnl == 0) and (ddl == 0) and (xdl == 0) and (cdl == 0) and (ddv == 1) and (xdv == 1) and (cdv == 1) and (xv <= 0xffffffff) and (cv <= 0xffffffff) then
+		local dv = dst.*.n_val
+		local dns = dst.*.n_sign
+		local xs = x.*.n_sign
+		local cs = coeff.*.n_sign
+		local p = xv * cv
+		local ps: i32 = 0
+		if p ~= 0 then
+			ps = xs * cs
+		end
+		if ps == 0 then
+			return true
+		end
+		if dns == 0 then
+			dst.*.n_val = p
+			dst.*.n_len = 0
+			dst.*.n_sign = ps
+			dst.*.d_val = 1
+			dst.*.d_len = 0
+			dst.*.d_sign = 1
+			return true
+		end
+		if dns == ps then
+			if dv <= (0xffffffffffffffff - p) then
+				dst.*.n_val = dv + p
+				dst.*.n_len = 0
+				dst.*.n_sign = dns
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			end
+		else
+			if dv == p then
+				dst.*.n_val = 0
+				dst.*.n_len = 0
+				dst.*.n_sign = 0
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			elseif dv > p then
+				dst.*.n_val = dv - p
+				dst.*.n_len = 0
+				dst.*.n_sign = dns
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			else
+				dst.*.n_val = p - dv
+				dst.*.n_len = 0
+				dst.*.n_sign = ps
+				dst.*.d_val = 1
+				dst.*.d_len = 0
+				dst.*.d_sign = 1
+				return true
+			end
+		end
+	end
 	if br_is_zero(x) or br_is_zero(coeff) then
 		return true
 	end
@@ -1466,26 +1794,40 @@ export function dr_set_rat(a: *seg.SegAlloc, dst: *abi.DeltaRat, v: *const abi.B
 end
 
 export function dr_cmp(a: *seg.SegAlloc, x: *const abi.DeltaRat, y: *const abi.DeltaRat): (i32, bool)
-	local c1, ok1 = br_cmp(a, dr_v_c(x), dr_v_c(y))
+	local xv = (x as *const u8) as *const abi.BigRat
+	local yv = (y as *const u8) as *const abi.BigRat
+	local c1, ok1 = br_cmp(a, xv, yv)
 	if not ok1 then
 		return 0, false
 	end
 	if c1 ~= 0 then
 		return c1, true
 	end
-	local c2, ok2 = br_cmp(a, dr_d_c(x), dr_d_c(y))
+	local xd = (&(x as *const u8)[64]) as *const abi.BigRat
+	local yd = (&(y as *const u8)[64]) as *const abi.BigRat
+	if (xd.*.n_sign == 0) and (yd.*.n_sign == 0) then
+		return 0, true
+	end
+	local c2, ok2 = br_cmp(a, xd, yd)
 	return c2, ok2
 end
 
 // dst += x * coeff (where x is DeltaRat and coeff is BigRat)
 export function dr_add_mul(a: *seg.SegAlloc, dst: *abi.DeltaRat, x: *const abi.DeltaRat, coeff: *const abi.BigRat): bool
-	if br_is_zero(coeff) then
+	if coeff.*.n_sign == 0 then
 		return true
 	end
-	if not br_add_mul(a, dr_v(dst), dr_v_c(x), coeff) then
+	local dst_v = (dst as *u8) as *abi.BigRat
+	local x_v = (x as *const u8) as *const abi.BigRat
+	local x_d = (&(x as *const u8)[64]) as *const abi.BigRat
+	if x_d.*.n_sign == 0 then
+		return br_add_mul(a, dst_v, x_v, coeff)
+	end
+	if not br_add_mul(a, dst_v, x_v, coeff) then
 		return false
 	end
-	return br_add_mul(a, dr_d(dst), dr_d_c(x), coeff)
+	local dst_d = (&(dst as *u8)[64]) as *abi.BigRat
+	return br_add_mul(a, dst_d, x_d, coeff)
 end
 
 // dst = x - y

@@ -1882,6 +1882,10 @@ end
 // ============================================================================
 
 function _pick_branch_lit(s: *abi.SatSolver): u32
+	// Fast-path: if every variable is already assigned on the trail, return immediately without popping the VSIDS heap!
+	if s.*.trail_len >= s.*.num_vars then
+		return abi.LIT_NONE
+	end
 	local vals = s.*.val as *const u8
 	local ph = s.*.saved_phase as *const u8
 	local sd = s.*.seed
