@@ -36,12 +36,14 @@ HYDRO_SRCS := \
 	unown/core/ast.hydro \
 	unown/smt2/lexer.hydro \
 	unown/proof/drat.hydro \
+	unown/proof/fp_eval.hydro \
 	unown/proof/model_check.hydro \
 	unown/sat/cdcl.hydro \
 	unown/sat/dimacs.hydro \
 	unown/theory/euf.hydro \
 	unown/theory/bus.hydro \
 	unown/theory/bv_blast.hydro \
+	unown/theory/fp_blast.hydro \
 	unown/theory/array.hydro \
 	unown/theory/simplex.hydro \
 	unown/theory/nla/poly.hydro \
@@ -51,7 +53,9 @@ HYDRO_SRCS := \
 
 HYDRO_ASM := $(patsubst %.hydro,$(BUILD_DIR)/asm/%.asm,$(HYDRO_SRCS))
 
-.PHONY: all build check test vapor vapor-sat vapor-bool vapor-uf vapor-bv vapor-abv vapor-lra vapor-lia vapor-nra vapor-nia clean
+$(HYDRO_ASM): $(L0_ASM)
+
+.PHONY: all build check test vapor vapor-sat vapor-bool vapor-uf vapor-bv vapor-abv vapor-lra vapor-lia vapor-nra vapor-nia vapor-fp clean
 
 all: build
 
@@ -86,6 +90,12 @@ $(BUILD_DIR)/asm/unown/theory/bv_blast.asm: unown/theory/bv_blast.hydro \
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
+$(BUILD_DIR)/asm/unown/theory/fp_blast.asm: unown/theory/fp_blast.hydro \
+		$(BUILD_DIR)/asm/unown/theory/bv_blast.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
 $(BUILD_DIR)/asm/unown/theory/array.asm: unown/theory/array.hydro \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/core/ast.asm \
@@ -96,7 +106,11 @@ $(BUILD_DIR)/asm/unown/theory/array.asm: unown/theory/array.hydro \
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
-$(BUILD_DIR)/asm/unown/proof/model_check.asm: unown/proof/model_check.hydro $(BUILD_DIR)/asm/unown/core/bignum.asm $(HYDRO)
+$(BUILD_DIR)/asm/unown/proof/fp_eval.asm: unown/proof/fp_eval.hydro $(BUILD_DIR)/asm/unown/core/bignum.asm $(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
+$(BUILD_DIR)/asm/unown/proof/model_check.asm: unown/proof/model_check.hydro $(BUILD_DIR)/asm/unown/core/bignum.asm $(BUILD_DIR)/asm/unown/proof/fp_eval.asm $(HYDRO)
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
 
@@ -126,6 +140,7 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/proof/model_check.asm \
 		$(BUILD_DIR)/asm/unown/theory/bus.asm \
 		$(BUILD_DIR)/asm/unown/theory/bv_blast.asm \
+		$(BUILD_DIR)/asm/unown/theory/fp_blast.asm \
 		$(BUILD_DIR)/asm/unown/theory/array.asm \
 		$(BUILD_DIR)/asm/unown/theory/simplex.asm \
 		$(BUILD_DIR)/asm/unown/theory/nla/poly.asm \
@@ -185,6 +200,7 @@ test: build check
 	bash tests/test_m5.sh
 	bash tests/test_m6.sh
 	bash tests/test_m7.sh
+	bash tests/test_m8a.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown
@@ -197,6 +213,7 @@ vapor: build
 	python3 tools/vapor_diff.py --mode lia --unown $(BUILD_DIR)/unown --count 500
 	python3 tools/vapor_diff.py --mode nra --unown $(BUILD_DIR)/unown --count 500
 	python3 tools/vapor_diff.py --mode nia --unown $(BUILD_DIR)/unown --count 500
+	python3 tools/vapor_diff.py --mode fp --unown $(BUILD_DIR)/unown --count 500 --strict
 
 vapor-sat: build
 	python3 tools/vapor_diff.py --mode sat --unown $(BUILD_DIR)/unown --count 10000

@@ -1,0 +1,2679 @@
+// unown/proof/fp_eval.hydro — Layer 1: Independent Exact BigInt IEEE-754 Reference Evaluator
+// Direct AST evaluation of QF_FP / QF_FPBV / QF_ABVFP terms for model_check.hydro.
+// Completely independent of fp_blast.hydro SAT circuits. Zero OS syscalls, zero globals.
+// Fail-closed: unsupported ops (fp.rem), eb > 60, or malformed views return false (unknown).
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/bignum.asm" as bn
+
+const MAX_LIMBS: u32 = 0x1fffffff
+
+struct FpClass
+	is_nan:  u32
+	is_inf:  u32
+	is_zero: u32
+	is_sub:  u32
+	sign:    u32
+	eb:      u32
+	sb:      u32
+	_pad:    u32
+	exp_raw: u64
+	exp2:    i64
+end
+
+struct DyAddArgs
+	m1:    u64
+	m2:    u64
+	exp1:  i64
+	exp2:  i64
+	cap:   u64
+	rm:    u32
+	sign1: u32
+	sign2: u32
+	eb:    u32
+	sb:    u32
+	_pad:  u32
+end
+
+struct PackArgs
+	mant:   u64
+	exp2:   i64
+	rm:     u32
+	sign:   u32
+	sticky: i32
+	eb:     u32
+	sb:     u32
+	_pad:   u32
+end
+
+region text
+
+// ============================================================================
+// Limb Bit Helpers (Little-Endian u64 words, matching model_check.hydro)
+// ============================================================================
+
+function _fe_nlimbs(w: u32): u32
+	local n = ((w as u64) + 63) >> 6
+	return n as u32
+end
+
+function _fe_top_mask(w: u32): u64
+	local r = w & 63
+	if r == 0 then
+		return 0xffffffffffffffff
+	end
+	return ((1 as u64) << (r as u64)) - 1
+end
+
+function _fe_zero_limbs(p: *u64, n: u32)
+	local i: u32 = 0
+	while i < n do
+		p[i as usize] = 0
+		i = i + 1
+	end
+end
+
+function _fe_get_bit(p: *const u64, bit: u64): u32
+	local idx = (bit >> 6) as usize
+	local sh = bit & 63
+	return ((p[idx] >> sh) & 1) as u32
+end
+
+function _fe_set_bit_raw(p: *u64, bit: u64, val: u32)
+	local idx = (bit >> 6) as usize
+	local sh = bit & 63
+	local mask = (1 as u64) << sh
+	if val ~= 0 then
+		p[idx] = p[idx] | mask
+	else
+		p[idx] = p[idx] & (~mask)
+	end
+end
+
+function _fe_copy_limbs(dst: *u64, src: *const u64, n: u32)
+	local i: u32 = 0
+	while i < n do
+		dst[i as usize] = src[i as usize]
+		i = i + 1
+	end
+end
+
+function _fe_copy_fp_bits(dst: *u64, src: *const u64, w: u32)
+	local n = _fe_nlimbs(w)
+	_fe_zero_limbs(dst, n)
+	_fe_copy_limbs(dst, src, n)
+	local m = _fe_top_mask(w)
+	local lp = dst
+	lp[(n - 1) as usize] = lp[(n - 1) as usize] & m
+end
+
+function _fe_get_bits_u64(p: *const u64, off: u64, nbits: u32): u64
+	if nbits == 0 then
+		return 0
+	end
+	local idx = (off >> 6) as usize
+	local sh = off & 63
+	local v = p[idx] >> sh
+	if ((sh + (nbits as u64)) > 64) then
+		local hi = p[idx + 1] << (64 - sh)
+		v = v | hi
+	end
+	if nbits < 64 then
+		local mask = ((1 as u64) << (nbits as u64)) - 1
+		v = v & mask
+	end
+	return v
+end
+
+function _fe_bits_range_nonzero(p: *const u64, off: u64, nbits: u32): bool
+	if nbits == 0 then
+		return false
+	end
+	local first = (off >> 6) as usize
+	local last_bit = off + (nbits as u64) - 1
+	local last = (last_bit >> 6) as usize
+	local i = first
+	while i <= last do
+		local lo: u32 = 0
+		if i == first then
+			lo = (off & 63) as u32
+		end
+		local hi: u32 = 64
+		if i == last then
+			hi = ((last_bit & 63) as u32) + 1
+		end
+		local mhi: u64 = 0xffffffffffffffff
+		if hi < 64 then
+			mhi = ((1 as u64) << (hi as u64)) - 1
+		end
+		local mlo: u64 = 0
+		if lo > 0 then
+			mlo = ((1 as u64) << (lo as u64)) - 1
+		end
+		local mask = mhi & (~mlo)
+		if (p[i] & mask) ~= 0 then
+			return true
+		end
+		i = i + 1
+	end
+	return false
+end
+
+function _fe_write_bits_u64(dst: *u64, off: u64, val: u64, nbits: u32)
+	local k: u32 = 0
+	while k < nbits do
+		if ((val >> (k as u64)) & 1) ~= 0 then
+			_fe_set_bit_raw(dst, off + (k as u64), 1)
+		end
+		k = k + 1
+	end
+end
+
+function _fe_write_ones(dst: *u64, off: u64, nbits: u32)
+	local done: u32 = 0
+	while done < nbits do
+		local rem = nbits - done
+		local take = rem
+		if take > 64 then
+			take = 64
+		end
+		_fe_write_bits_u64(dst, off + (done as u64), 0xffffffffffffffff, take)
+		done = done + take
+	end
+end
+
+function _fe_copy_bits_between(dst: *u64, dst_off: u64, src: *const u64, src_off: u64, nbits: u32)
+	local k: u32 = 0
+	while k < nbits do
+		if _fe_get_bit(src, src_off + (k as u64)) ~= 0 then
+			_fe_set_bit_raw(dst, dst_off + (k as u64), 1)
+		end
+		k = k + 1
+	end
+end
+
+// ============================================================================
+// BigInt Magnitude Helpers (Direct over abi.BigInt Layout)
+// ============================================================================
+
+function _fe_bi_reserve(a: *seg.SegAlloc, x: *abi.BigInt, need: u32): bool
+	if need <= x.*.cap then
+		return true
+	end
+	if need > MAX_LIMBS then
+		return false
+	end
+	local ncap = x.*.cap
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < need do
+		if ncap > (MAX_LIMBS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, x.*.limbs as *u8, (ncap as usize) * 4)
+	if (np as u64) == 0 then
+		return false
+	end
+	x.*.limbs = np as u64
+	x.*.cap = ncap
+	return true
+end
+
+function _fe_bi_norm(x: *abi.BigInt)
+	if x.*.len > 0 then
+		local lp = x.*.limbs as *const u32
+		local n = x.*.len
+		while (n > 0) and (lp[n - 1] == 0) do
+			n = n - 1
+		end
+		if n == 0 then
+			x.*.len = 0
+			x.*.val = 0
+			x.*.sign = 0
+			return
+		elseif n == 1 then
+			x.*.val = lp[0] as u64
+			x.*.len = 0
+			return
+		elseif n == 2 then
+			x.*.val = (lp[0] as u64) | ((lp[1] as u64) << 32)
+			x.*.len = 0
+			return
+		end
+		x.*.len = n
+	else
+		if x.*.val == 0 then
+			x.*.sign = 0
+		end
+	end
+end
+
+function _fe_bi_eff_len(x: *const abi.BigInt): u32
+	if x.*.sign == 0 then
+		return 0
+	end
+	if x.*.len > 0 then
+		return x.*.len
+	end
+	if (x.*.val >> 32) ~= 0 then
+		return 2
+	end
+	return 1
+end
+
+function _fe_bi_limb(x: *const abi.BigInt, i: u32): u32
+	if x.*.sign == 0 then
+		return 0
+	end
+	if x.*.len == 0 then
+		if i == 0 then
+			return (x.*.val & 0xffffffff) as u32
+		elseif i == 1 then
+			return (x.*.val >> 32) as u32
+		end
+		return 0
+	end
+	if i >= x.*.len then
+		return 0
+	end
+	local lp = x.*.limbs as *const u32
+	return lp[i]
+end
+
+function _fe_bi_bitlen(x: *const abi.BigInt): u64
+	if x.*.sign == 0 then
+		return 0
+	end
+	if x.*.len == 0 then
+		local v = x.*.val
+		local b: u64 = 0
+		while v ~= 0 do
+			v = v >> 1
+			b = b + 1
+		end
+		return b
+	end
+	local lp = x.*.limbs as *const u32
+	local top = lp[x.*.len - 1]
+	local b: u64 = 0
+	while top ~= 0 do
+		top = top >> 1
+		b = b + 1
+	end
+	return b + ((x.*.len - 1) as u64) * 32
+end
+
+function _fe_bi_get_bit(x: *const abi.BigInt, idx: u64): u32
+	if x.*.sign == 0 then
+		return 0
+	end
+	if x.*.len == 0 then
+		if idx >= 64 then
+			return 0
+		end
+		return ((x.*.val >> idx) & 1) as u32
+	end
+	local word = idx >> 5
+	if word >= (x.*.len as u64) then
+		return 0
+	end
+	local lp = x.*.limbs as *const u32
+	local v = lp[word as u32]
+	local sh = (idx & 31) as u32
+	return ((v >> sh) & 1) as u32
+end
+
+function _fe_bi_any_below(x: *const abi.BigInt, limit: u64): bool
+	if (x.*.sign == 0) or (limit == 0) then
+		return false
+	end
+	local lx = _fe_bi_eff_len(x) as u64
+	local total = lx * 32
+	if limit >= total then
+		return true
+	end
+	local full = limit >> 5
+	local rem = (limit & 31) as u32
+	local i: u64 = 0
+	while i < full do
+		if _fe_bi_limb(x, i as u32) ~= 0 then
+			return true
+		end
+		i = i + 1
+	end
+	if rem > 0 then
+		local mask = ((1 as u32) << rem) - 1
+		if (_fe_bi_limb(x, full as u32) & mask) ~= 0 then
+			return true
+		end
+	end
+	return false
+end
+
+function _fe_bi_from_bits(a: *seg.SegAlloc, dst: *abi.BigInt, p: *const u64, off: u64, nbits: u32): bool
+	if nbits == 0 then
+		bn.bi_zero(dst)
+		return true
+	end
+	if nbits <= 64 then
+		local v = _fe_get_bits_u64(p, off, nbits)
+		bn.bi_set_u64(dst, v, 1)
+		return true
+	end
+	local nwords = (((nbits as u64) + 31) >> 5) as u32
+	if not _fe_bi_reserve(a, dst, nwords) then
+		return false
+	end
+	local dl = dst.*.limbs as *u32
+	local j: u32 = 0
+	while j < nwords do
+		local remain = nbits - j * 32
+		local take: u32 = 32
+		if remain < 32 then
+			take = remain
+		end
+		local chunk = _fe_get_bits_u64(p, off + ((j as u64) * 32), take)
+		dl[j] = chunk as u32
+		j = j + 1
+	end
+	dst.*.val = 0
+	dst.*.len = nwords
+	dst.*.sign = 1
+	_fe_bi_norm(dst)
+	return true
+end
+
+function _fe_bi_set_bit_mag(a: *seg.SegAlloc, x: *abi.BigInt, idx: u64): bool
+	local word = (idx >> 5) as u32
+	local bit = (idx & 31) as u32
+	local mask = (1 as u32) << bit
+	if (x.*.sign == 0) or ((x.*.len == 0) and (x.*.val == 0)) then
+		if idx < 64 then
+			local v = (1 as u64) << idx
+			bn.bi_set_u64(x, v, 1)
+			return true
+		end
+		if not _fe_bi_reserve(a, x, word + 1) then
+			return false
+		end
+		local lp = x.*.limbs as *u32
+		local i: u32 = 0
+		while i <= word do
+			lp[i] = 0
+			i = i + 1
+		end
+		lp[word] = mask
+		x.*.val = 0
+		x.*.len = word + 1
+		x.*.sign = 1
+		return true
+	end
+	if x.*.len == 0 then
+		if idx < 64 then
+			x.*.val = x.*.val | ((1 as u64) << idx)
+			return true
+		end
+		local old = x.*.val
+		if not _fe_bi_reserve(a, x, word + 1) then
+			return false
+		end
+		local lp = x.*.limbs as *u32
+		local i: u32 = 0
+		while i <= word do
+			lp[i] = 0
+			i = i + 1
+		end
+		lp[0] = (old & 0xffffffff) as u32
+		lp[1] = (old >> 32) as u32
+		lp[word] = lp[word] | mask
+		x.*.val = 0
+		x.*.len = word + 1
+		return true
+	end
+	if word >= x.*.len then
+		if not _fe_bi_reserve(a, x, word + 1) then
+			return false
+		end
+		local lp = x.*.limbs as *u32
+		local i = x.*.len
+		while i <= word do
+			lp[i] = 0
+			i = i + 1
+		end
+		x.*.len = word + 1
+	end
+	local lp2 = x.*.limbs as *u32
+	lp2[word] = lp2[word] | mask
+	return true
+end
+
+function _fe_bi_shl(a: *seg.SegAlloc, dst: *abi.BigInt, x: *const abi.BigInt, k: u64): bool
+	if x.*.sign == 0 then
+		bn.bi_zero(dst)
+		return true
+	end
+	if k == 0 then
+		return bn.bi_copy(a, dst, x)
+	end
+	local lx = _fe_bi_eff_len(x) as u64
+	local ws = k >> 5
+	local bs = (k & 31) as u32
+	local extra: u64 = 0
+	if bs ~= 0 then
+		extra = 1
+	end
+	local n64 = lx + ws + extra
+	if n64 > (MAX_LIMBS as u64) then
+		return false
+	end
+	local n = n64 as u32
+	local res: abi.BigInt
+	bn.bi_init(&res)
+	defer bn.bi_free(a, &res)
+	if not _fe_bi_reserve(a, &res, n) then
+		return false
+	end
+	local rl = res.limbs as *u32
+	local z: u32 = 0
+	while z < n do
+		rl[z] = 0
+		z = z + 1
+	end
+	local i: u64 = 0
+	while i < lx do
+		local v = _fe_bi_limb(x, i as u32) as u64
+		local out_idx = i + ws
+		local shifted = v << (bs as u64)
+		local idx = out_idx as u32
+		rl[idx] = rl[idx] | ((shifted & 0xffffffff) as u32)
+		if bs ~= 0 then
+			local hi_idx = (out_idx + 1) as u32
+			rl[hi_idx] = rl[hi_idx] | ((shifted >> 32) as u32)
+		end
+		i = i + 1
+	end
+	res.val = 0
+	res.len = n
+	res.sign = 1
+	_fe_bi_norm(&res)
+	return bn.bi_copy(a, dst, &res)
+end
+
+function _fe_bi_shr_floor(a: *seg.SegAlloc, dst: *abi.BigInt, x: *const abi.BigInt, k: u64): bool
+	if x.*.sign == 0 then
+		bn.bi_zero(dst)
+		return true
+	end
+	if k == 0 then
+		return bn.bi_copy(a, dst, x)
+	end
+	local lx = _fe_bi_eff_len(x) as u64
+	local ws = k >> 5
+	local bs = (k & 31) as u32
+	if ws >= lx then
+		bn.bi_zero(dst)
+		return true
+	end
+	local n = (lx - ws) as u32
+	local res: abi.BigInt
+	bn.bi_init(&res)
+	defer bn.bi_free(a, &res)
+	if not _fe_bi_reserve(a, &res, n) then
+		return false
+	end
+	local rl = res.limbs as *u32
+	local j: u32 = 0
+	while j < n do
+		local si = (j as u64) + ws
+		local lo = _fe_bi_limb(x, si as u32)
+		local val: u32 = 0
+		if bs == 0 then
+			val = lo
+		else
+			local hi = _fe_bi_limb(x, (si + 1) as u32)
+			val = (lo >> bs) | (hi << (32 - bs))
+		end
+		rl[j] = val
+		j = j + 1
+	end
+	res.val = 0
+	res.len = n
+	res.sign = 1
+	_fe_bi_norm(&res)
+	return bn.bi_copy(a, dst, &res)
+end
+
+function _fe_bi_isqrt(a: *seg.SegAlloc, root: *abi.BigInt, rad: *const abi.BigInt): bool
+	if rad.*.sign == 0 then
+		bn.bi_zero(root)
+		return true
+	end
+	local bl = _fe_bi_bitlen(rad)
+	local s = (bl + 1) >> 1
+	local x: abi.BigInt
+	local q: abi.BigInt
+	local sum: abi.BigInt
+	local y: abi.BigInt
+	bn.bi_init(&x)
+	bn.bi_init(&q)
+	bn.bi_init(&sum)
+	bn.bi_init(&y)
+	defer bn.bi_free(a, &x)
+	defer bn.bi_free(a, &q)
+	defer bn.bi_free(a, &sum)
+	defer bn.bi_free(a, &y)
+	bn.bi_zero(&x)
+	if not _fe_bi_set_bit_mag(a, &x, s) then
+		return false
+	end
+	while true do
+		if not bn.bi_divmod_trunc(a, &q, 0 as *abi.BigInt, rad, &x) then
+			return false
+		end
+		if not bn.bi_add(a, &sum, &x, &q) then
+			return false
+		end
+		if not _fe_bi_shr_floor(a, &y, &sum, 1) then
+			return false
+		end
+		if bn.bi_cmp_abs(&y, &x) >= 0 then
+			return bn.bi_copy(a, root, &x)
+		end
+		if not bn.bi_copy(a, &x, &y) then
+			return false
+		end
+	end
+	return false
+end
+
+function _fe_bi_write_bits(dst: *u64, off: u64, src: *const abi.BigInt, nbits: u32)
+	if (src.*.sign == 0) or (nbits == 0) then
+		return
+	end
+	local nl = _fe_bi_eff_len(src)
+	local i: u32 = 0
+	while i < nl do
+		local pos = i * 32
+		if pos >= nbits then
+			break
+		end
+		local remain = nbits - pos
+		local take: u32 = 32
+		if remain < 32 then
+			take = remain
+		end
+		local chunk = _fe_bi_limb(src, i) as u64
+		_fe_write_bits_u64(dst, off + (pos as u64), chunk, take)
+		i = i + 1
+	end
+end
+
+// ============================================================================
+// Sort / Argument Helpers
+// ============================================================================
+
+function _fe_sort_fp(actx: *const abi.AstContext, sid: u32): (u32, u32)
+	if sid >= actx.*.sorts_len then
+		return 0, 0
+	end
+	local sorts = actx.*.sorts as *const abi.SortNode
+	if (sorts as u64) == 0 then
+		return 0, 0
+	end
+	local nd = sorts[sid]
+	if (nd.kind ~= abi.SORT_FP) or (nd.param0 < 2) or (nd.param1 < 2) then
+		return 0, 0
+	end
+	return nd.param0, nd.param1
+end
+
+function _fe_sort_bv_w(actx: *const abi.AstContext, sid: u32): u32
+	if sid >= actx.*.sorts_len then
+		return 0
+	end
+	local sorts = actx.*.sorts as *const abi.SortNode
+	if (sorts as u64) == 0 then
+		return 0
+	end
+	local nd = sorts[sid]
+	if (nd.kind ~= abi.SORT_BITVEC) or (nd.param0 < 1) then
+		return 0
+	end
+	return nd.param0
+end
+
+function _fe_sort_is_rm(actx: *const abi.AstContext, sid: u32): bool
+	if sid >= actx.*.sorts_len then
+		return false
+	end
+	local sorts = actx.*.sorts as *const abi.SortNode
+	if (sorts as u64) == 0 then
+		return false
+	end
+	return sorts[sid].kind == abi.SORT_RM
+end
+
+function _fe_arg_tid(actx: *const abi.AstContext, nd: *const abi.TermNode, idx: u32): u32
+	if idx >= nd.*.args_len then
+		return abi.ID_NONE
+	end
+	local pos = nd.*.args_off + idx
+	if pos >= actx.*.term_args_len then
+		return abi.ID_NONE
+	end
+	local targs = actx.*.term_args as *const u32
+	if (targs as u64) == 0 then
+		return abi.ID_NONE
+	end
+	local t = targs[pos]
+	if t >= actx.*.terms_len then
+		return abi.ID_NONE
+	end
+	return t
+end
+
+function _fe_arg_sort(actx: *const abi.AstContext, nd: *const abi.TermNode, idx: u32): u32
+	local t = _fe_arg_tid(actx, nd, idx)
+	if t == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	if (nodes as u64) == 0 then
+		return abi.ID_NONE
+	end
+	return nodes[t].sort
+end
+
+function _fe_arg_bits(arg_ptrs: *const u64, idx: u32): *const u64
+	if (arg_ptrs as u64) == 0 then
+		return 0 as *const u64
+	end
+	local p = arg_ptrs[idx as usize]
+	return p as *const u64
+end
+
+// ============================================================================
+// FP Classification, Comparison, Constants & Packing
+// ============================================================================
+
+function _fe_fp_decode_class(bits: *const u64, eb: u32, sb: u32, out: *FpClass): bool
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local sw = sb - 1
+	local w = eb + sb
+	local sign = _fe_get_bit(bits, (sw + eb) as u64)
+	local exp_raw = _fe_get_bits_u64(bits, sw as u64, eb)
+	local all1 = ((1 as u64) << (eb as u64)) - 1
+	local sig_zero = not _fe_bits_range_nonzero(bits, 0, sw)
+	local exp_zero = exp_raw == 0
+	local exp_ones = exp_raw == all1
+	local is_nan: u32 = 0
+	local is_inf: u32 = 0
+	local is_zero: u32 = 0
+	local is_sub: u32 = 0
+	if exp_ones then
+		if sig_zero then
+			is_inf = 1
+		else
+			is_nan = 1
+		end
+	elseif exp_zero then
+		if sig_zero then
+			is_zero = 1
+		else
+			is_sub = 1
+		end
+	end
+	local bias = (((1 as u64) << ((eb - 1) as u64)) - 1) as i64
+	local exp2: i64 = (exp_raw as i64) - bias - ((sb - 1) as i64)
+	if is_sub ~= 0 then
+		exp2 = (1 as i64) - bias - ((sb - 1) as i64)
+	end
+	out.*.is_nan = is_nan
+	out.*.is_inf = is_inf
+	out.*.is_zero = is_zero
+	out.*.is_sub = is_sub
+	out.*.sign = sign
+	out.*.eb = eb
+	out.*.sb = sb
+	out.*._pad = 0
+	out.*.exp_raw = exp_raw
+	out.*.exp2 = exp2
+	return true
+end
+
+function _fe_decode_mant(a: *seg.SegAlloc, bits: *const u64, cls: *const FpClass, dst: *abi.BigInt): bool
+	if (cls.*.is_zero ~= 0) or (cls.*.is_inf ~= 0) or (cls.*.is_nan ~= 0) then
+		return false
+	end
+	local sw = cls.*.sb - 1
+	if not _fe_bi_from_bits(a, dst, bits, 0, sw) then
+		return false
+	end
+	if cls.*.is_sub == 0 then
+		if not _fe_bi_set_bit_mag(a, dst, sw as u64) then
+			return false
+		end
+	end
+	if bn.bi_is_zero(dst) then
+		return false
+	end
+	return true
+end
+
+function _fe_fp_zero(out: *u64, eb: u32, sb: u32, sign: u32)
+	local w = eb + sb
+	_fe_zero_limbs(out, _fe_nlimbs(w))
+	if sign ~= 0 then
+		_fe_set_bit_raw(out, (w - 1) as u64, 1)
+	end
+end
+
+function _fe_fp_inf(out: *u64, eb: u32, sb: u32, sign: u32)
+	local w = eb + sb
+	local sw = sb - 1
+	_fe_zero_limbs(out, _fe_nlimbs(w))
+	_fe_write_ones(out, sw as u64, eb)
+	if sign ~= 0 then
+		_fe_set_bit_raw(out, (w - 1) as u64, 1)
+	end
+end
+
+function _fe_fp_nan(out: *u64, eb: u32, sb: u32)
+	local w = eb + sb
+	local sw = sb - 1
+	_fe_zero_limbs(out, _fe_nlimbs(w))
+	_fe_write_ones(out, sw as u64, eb)
+	_fe_set_bit_raw(out, (sw - 1) as u64, 1)
+end
+
+function _fe_fp_maxfinite(out: *u64, eb: u32, sb: u32, sign: u32)
+	local w = eb + sb
+	local sw = sb - 1
+	local all1 = ((1 as u64) << (eb as u64)) - 1
+	_fe_zero_limbs(out, _fe_nlimbs(w))
+	_fe_write_bits_u64(out, sw as u64, all1 - 1, eb)
+	_fe_write_ones(out, 0, sw)
+	if sign ~= 0 then
+		_fe_set_bit_raw(out, (w - 1) as u64, 1)
+	end
+end
+
+function _fe_cmp_mag(p0: *const u64, p1: *const u64, eb: u32, sb: u32): i32
+	local bits = eb + sb - 1
+	local nw = _fe_nlimbs(bits)
+	local topmask = _fe_top_mask(bits)
+	local i = nw
+	while i > 0 do
+		i = i - 1
+		local av = p0[i as usize]
+		local bv = p1[i as usize]
+		if i == (nw - 1) then
+			av = av & topmask
+			bv = bv & topmask
+		end
+		if av < bv then
+			return -1
+		elseif av > bv then
+			return 1
+		end
+	end
+	return 0
+end
+
+function _fe_cmp_nonnan(p0: *const u64, p1: *const u64, c0: *const FpClass, c1: *const FpClass): i32
+	if (c0.*.is_zero ~= 0) and (c1.*.is_zero ~= 0) then
+		return 0
+	end
+	if c0.*.sign ~= c1.*.sign then
+		if c0.*.sign ~= 0 then
+			return -1
+		end
+		return 1
+	end
+	local mc = _fe_cmp_mag(p0, p1, c0.*.eb, c0.*.sb)
+	if c0.*.sign ~= 0 then
+		return -mc
+	end
+	return mc
+end
+
+function _fe_round_inc(rm: u32, sign: u32, lsb: u32, g: u32, s: u32): u32
+	local gs = g | s
+	if rm == abi.RM_RNE then
+		return g & (lsb | s)
+	elseif rm == abi.RM_RNA then
+		return g
+	elseif rm == abi.RM_RTP then
+		return (sign ^ 1) & gs
+	elseif rm == abi.RM_RTN then
+		return sign & gs
+	elseif rm == abi.RM_RTZ then
+		return 0
+	end
+	return 0
+end
+
+// Exact IEEE-754 packer for value (-1)^sign * (mant + eps) * 2^exp2.
+// sticky: 0 = exact, 1 = 0 < eps < 1 (positive tail), -1 = 0 < eps < 1 (negative tail, mant > eps).
+function _fe_pack(a: *seg.SegAlloc, pa: *const PackArgs, out: *u64): bool
+	local rm = pa.*.rm
+	local sign = pa.*.sign
+	local mant = pa.*.mant as *const abi.BigInt
+	local exp2 = pa.*.exp2
+	local sticky = pa.*.sticky
+	local eb = pa.*.eb
+	local sb = pa.*.sb
+	if (rm > abi.RM_RTZ) or (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	if (sticky < -1) or (sticky > 1) then
+		return false
+	end
+	if mant.*.sign == 0 then
+		_fe_fp_zero(out, eb, sb, sign)
+		return true
+	end
+	local sw = sb - 1
+	local w = eb + sb
+	local bl = _fe_bi_bitlen(mant)
+	if bl == 0 then
+		_fe_fp_zero(out, eb, sb, sign)
+		return true
+	end
+	local bias = (((1 as u64) << ((eb - 1) as u64)) - 1) as i64
+	local e_min = (1 as i64) - bias
+	local e_val = exp2 + (bl as i64) - 1
+	if (sticky < 0) and (not _fe_bi_any_below(mant, bl - 1)) then
+		e_val = e_val - 1
+	end
+	local is_sub: u32 = 0
+	if e_val < e_min then
+		is_sub = 1
+	end
+	local target_exp: i64 = e_val - (sw as i64)
+	if is_sub ~= 0 then
+		target_exp = e_min - (sw as i64)
+	end
+	local shift = target_exp - exp2
+
+	local q: abi.BigInt
+	local aux: abi.BigInt
+	local one: abi.BigInt
+	bn.bi_init(&q)
+	bn.bi_init(&aux)
+	bn.bi_init(&one)
+	defer bn.bi_free(a, &q)
+	defer bn.bi_free(a, &aux)
+	defer bn.bi_free(a, &one)
+	bn.bi_set_u64(&one, 1, 1)
+
+	local g: u32 = 0
+	local s: u32 = 0
+	if shift > 0 then
+		local k = shift as u64
+		if sticky < 0 then
+			if not bn.bi_copy(a, &aux, mant) then
+				return false
+			end
+			if not bn.bi_sub(a, &aux, &aux, &one) then
+				return false
+			end
+			local blm = _fe_bi_bitlen(&aux)
+			if k > blm then
+				bn.bi_zero(&q)
+				g = 0
+				s = 1
+			elseif k == blm then
+				bn.bi_zero(&q)
+				g = 1
+				s = 1
+			else
+				if not _fe_bi_shr_floor(a, &q, &aux, k) then
+					return false
+				end
+				g = _fe_bi_get_bit(&aux, k - 1)
+				s = 1
+			end
+		elseif sticky > 0 then
+			if k > bl then
+				bn.bi_zero(&q)
+				g = 0
+				s = 1
+			elseif k == bl then
+				bn.bi_zero(&q)
+				g = 1
+				s = 1
+			else
+				if not _fe_bi_shr_floor(a, &q, mant, k) then
+					return false
+				end
+				g = _fe_bi_get_bit(mant, k - 1)
+				s = 1
+			end
+		else
+			if k > bl then
+				bn.bi_zero(&q)
+				g = 0
+				s = 1
+			elseif k == bl then
+				bn.bi_zero(&q)
+				g = 1
+				if _fe_bi_any_below(mant, k - 1) then
+					s = 1
+				else
+					s = 0
+				end
+			else
+				if not _fe_bi_shr_floor(a, &q, mant, k) then
+					return false
+				end
+				g = _fe_bi_get_bit(mant, k - 1)
+				if _fe_bi_any_below(mant, k - 1) then
+					s = 1
+				else
+					s = 0
+				end
+			end
+		end
+	elseif shift == 0 then
+		if sticky == 0 then
+			if not bn.bi_copy(a, &q, mant) then
+				return false
+			end
+			g = 0
+			s = 0
+		elseif sticky > 0 then
+			if not bn.bi_copy(a, &q, mant) then
+				return false
+			end
+			g = 0
+			s = 1
+		else
+			if not bn.bi_copy(a, &q, mant) then
+				return false
+			end
+			if not bn.bi_sub(a, &q, &q, &one) then
+				return false
+			end
+			g = 1
+			s = 1
+		end
+	else
+		local d = (-shift) as u64
+		if sticky == 0 then
+			if not _fe_bi_shl(a, &q, mant, d) then
+				return false
+			end
+			g = 0
+			s = 0
+		elseif sticky < 0 then
+			if d ~= 1 then
+				return false
+			end
+			if not _fe_bi_shl(a, &q, mant, d) then
+				return false
+			end
+			if not bn.bi_sub(a, &q, &q, &one) then
+				return false
+			end
+			g = 1
+			s = 1
+		else
+			return false
+		end
+	end
+
+	local blq = _fe_bi_bitlen(&q)
+	if is_sub == 0 then
+		if blq ~= (sb as u64) then
+			return false
+		end
+	else
+		if blq >= (sb as u64) then
+			return false
+		end
+	end
+
+	local lsb: u32 = 0
+	if q.sign ~= 0 then
+		lsb = _fe_bi_get_bit(&q, 0)
+	end
+	local inc = _fe_round_inc(rm, sign, lsb, g, s)
+	if inc ~= 0 then
+		if not bn.bi_add(a, &q, &q, &one) then
+			return false
+		end
+	end
+
+	local bl2 = _fe_bi_bitlen(&q)
+	_fe_zero_limbs(out, _fe_nlimbs(w))
+	if is_sub == 0 then
+		local carry: u32 = 0
+		if bl2 == ((sb as u64) + 1) then
+			carry = 1
+		elseif bl2 ~= (sb as u64) then
+			return false
+		end
+		if carry ~= 0 then
+			e_val = e_val + 1
+		end
+		if e_val > bias then
+			local to_inf: u32 = 0
+			if (rm == abi.RM_RNE) or (rm == abi.RM_RNA) then
+				to_inf = 1
+			elseif (rm == abi.RM_RTP) and (sign == 0) then
+				to_inf = 1
+			elseif (rm == abi.RM_RTN) and (sign ~= 0) then
+				to_inf = 1
+			end
+			if to_inf ~= 0 then
+				_fe_fp_inf(out, eb, sb, sign)
+			else
+				_fe_fp_maxfinite(out, eb, sb, sign)
+			end
+			return true
+		end
+		if sign ~= 0 then
+			_fe_set_bit_raw(out, (w - 1) as u64, 1)
+		end
+		_fe_write_bits_u64(out, sw as u64, (e_val + bias) as u64, eb)
+		if carry == 0 then
+			_fe_bi_write_bits(out, 0, &q, sw)
+		end
+		return true
+	end
+	if bl2 > (sb as u64) then
+		return false
+	end
+	if sign ~= 0 then
+		_fe_set_bit_raw(out, (w - 1) as u64, 1)
+	end
+	if bl2 == (sb as u64) then
+		_fe_write_bits_u64(out, sw as u64, 1, eb)
+	else
+		_fe_bi_write_bits(out, 0, &q, sw)
+	end
+	return true
+end
+
+function _fe_round_to_int_mag(a: *seg.SegAlloc, m: *const abi.BigInt, exp2: i64, sign: u32, rm: u32, q: *abi.BigInt): bool
+	if exp2 >= 0 then
+		return false
+	end
+	local k = (-exp2) as u64
+	local bl = _fe_bi_bitlen(m)
+	local g: u32 = 0
+	local s: u32 = 0
+	if k > bl then
+		bn.bi_zero(q)
+		g = 0
+		s = 1
+	elseif k == bl then
+		bn.bi_zero(q)
+		g = 1
+		if _fe_bi_any_below(m, k - 1) then
+			s = 1
+		else
+			s = 0
+		end
+	else
+		if not _fe_bi_shr_floor(a, q, m, k) then
+			return false
+		end
+		g = _fe_bi_get_bit(m, k - 1)
+		if _fe_bi_any_below(m, k - 1) then
+			s = 1
+		else
+			s = 0
+		end
+	end
+	local lsb: u32 = 0
+	if q.*.sign ~= 0 then
+		lsb = _fe_bi_get_bit(q, 0)
+	end
+	local inc = _fe_round_inc(rm, sign, lsb, g, s)
+	if inc ~= 0 then
+		local one: abi.BigInt
+		bn.bi_init(&one)
+		bn.bi_set_u64(&one, 1, 1)
+		if not bn.bi_add(a, q, q, &one) then
+			return false
+		end
+	end
+	return true
+end
+
+function _fe_dyadic_add_pack(a: *seg.SegAlloc, da: *const DyAddArgs, out: *u64): bool
+	local m1 = da.*.m1 as *const abi.BigInt
+	local m2 = da.*.m2 as *const abi.BigInt
+	local bigm = m1
+	local smallm = m2
+	local bige = da.*.exp1
+	local smalle = da.*.exp2
+	local bigsign = da.*.sign1
+	local smallsign = da.*.sign2
+	if da.*.exp1 < da.*.exp2 then
+		bigm = m2
+		smallm = m1
+		bige = da.*.exp2
+		smalle = da.*.exp1
+		bigsign = da.*.sign2
+		smallsign = da.*.sign1
+	end
+	local gap = (bige - smalle) as u64
+	local pa: PackArgs
+	pa.rm = da.*.rm
+	pa.eb = da.*.eb
+	pa.sb = da.*.sb
+	pa._pad = 0
+	if gap > da.*.cap then
+		local st: i32 = 1
+		if bigsign ~= smallsign then
+			st = -1
+		end
+		pa.mant = bigm as u64
+		pa.exp2 = bige
+		pa.sign = bigsign
+		pa.sticky = st
+		return _fe_pack(a, &pa, out)
+	end
+	local bigs: abi.BigInt
+	local res: abi.BigInt
+	bn.bi_init(&bigs)
+	bn.bi_init(&res)
+	defer bn.bi_free(a, &bigs)
+	defer bn.bi_free(a, &res)
+	local big_aligned = bigm
+	if gap ~= 0 then
+		if not _fe_bi_shl(a, &bigs, bigm, gap) then
+			return false
+		end
+		big_aligned = &bigs
+	end
+	if bigsign == smallsign then
+		if not bn.bi_add(a, &res, big_aligned, smallm) then
+			return false
+		end
+		pa.mant = &res as u64
+		pa.exp2 = smalle
+		pa.sign = bigsign
+		pa.sticky = 0
+		return _fe_pack(a, &pa, out)
+	end
+	local cmp = bn.bi_cmp_abs(big_aligned, smallm)
+	if cmp == 0 then
+		local zsign: u32 = 0
+		if da.*.rm == abi.RM_RTN then
+			zsign = 1
+		end
+		_fe_fp_zero(out, da.*.eb, da.*.sb, zsign)
+		return true
+	end
+	if cmp > 0 then
+		if not bn.bi_sub(a, &res, big_aligned, smallm) then
+			return false
+		end
+		pa.mant = &res as u64
+		pa.exp2 = smalle
+		pa.sign = bigsign
+		pa.sticky = 0
+		return _fe_pack(a, &pa, out)
+	end
+	if not bn.bi_sub(a, &res, smallm, big_aligned) then
+		return false
+	end
+	pa.mant = &res as u64
+	pa.exp2 = smalle
+	pa.sign = smallsign
+	pa.sticky = 0
+	return _fe_pack(a, &pa, out)
+end
+
+// ============================================================================
+// Model View Helpers
+// ============================================================================
+
+function _fe_lit_get(bmv: *const abi.BvModelView, lit: u32): (u32, bool)
+	if (bmv as u64) == 0 then
+		return 0, false
+	end
+	if lit == 0 then
+		return 1, true
+	end
+	if lit == 1 then
+		return 0, true
+	end
+	local v = lit >> 1
+	if v >= bmv.*.num_sat_vars then
+		return 0, false
+	end
+	local sv = bmv.*.sat_vals as *const u8
+	if (sv as u64) == 0 then
+		return 0, false
+	end
+	local b: u32 = 0
+	if sv[v] == 1 then
+		b = 1
+	end
+	return b ^ (lit & 1), true
+end
+
+function _fe_find_choice(fmv: *const abi.FpModelView, sid: u32): *const abi.FpSortChoice
+	if ((fmv as u64) == 0) or (fmv.*.choices == 0) then
+		return 0 as *const abi.FpSortChoice
+	end
+	local cs = fmv.*.choices as *const abi.FpSortChoice
+	local i: u32 = 0
+	while i < fmv.*.choices_len do
+		if cs[i as usize].sort_id == sid then
+			return &cs[i as usize]
+		end
+		i = i + 1
+	end
+	return 0 as *const abi.FpSortChoice
+end
+
+function _fe_find_fallback(fmv: *const abi.FpModelView, tid: u32): *const abi.FpConvFallback
+	if ((fmv as u64) == 0) or (fmv.*.fallbacks == 0) then
+		return 0 as *const abi.FpConvFallback
+	end
+	local fs = fmv.*.fallbacks as *const abi.FpConvFallback
+	local i: u32 = 0
+	while i < fmv.*.fallbacks_len do
+		if fs[i as usize].term_id == tid then
+			return &fs[i as usize]
+		end
+		i = i + 1
+	end
+	return 0 as *const abi.FpConvFallback
+end
+
+function _fe_read_pool_bits(fmv: *const abi.FpModelView, off: u32, w: u32, out: *u64): bool
+	if ((fmv as u64) == 0) or (fmv.*.bmv == 0) then
+		return false
+	end
+	local bmv = fmv.*.bmv as *const abi.BvModelView
+	if ((off as u64) + (w as u64)) > (bmv.*.bits_pool_len as u64) then
+		return false
+	end
+	local bits = bmv.*.bits_pool as *const u32
+	if (bits as u64) == 0 then
+		return false
+	end
+	_fe_zero_limbs(out, _fe_nlimbs(w))
+	local i: u32 = 0
+	while i < w do
+		local lit = bits[(off + i) as usize]
+		local val, ok = _fe_lit_get(bmv, lit)
+		if not ok then
+			return false
+		end
+		if val ~= 0 then
+			_fe_set_bit_raw(out, i as u64, 1)
+		end
+		i = i + 1
+	end
+	return true
+end
+
+// ============================================================================
+// Operator Implementations (each takes a fresh ast context + tid + arg pointers)
+// ============================================================================
+
+function _fe_op_const(actx: *const abi.AstContext, tid: u32, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 0 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local op = nd.aux
+	if op == abi.FP_OP_POS_INF then
+		_fe_fp_inf(out, eb, sb, 0)
+	elseif op == abi.FP_OP_NEG_INF then
+		_fe_fp_inf(out, eb, sb, 1)
+	elseif op == abi.FP_OP_POS_ZERO then
+		_fe_fp_zero(out, eb, sb, 0)
+	elseif op == abi.FP_OP_NEG_ZERO then
+		_fe_fp_zero(out, eb, sb, 1)
+	else
+		_fe_fp_nan(out, eb, sb)
+	end
+	return true
+end
+
+function _fe_op_fp_ctor(actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 3 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local sw = sb - 1
+	local w = eb + sb
+	local s0 = _fe_arg_sort(actx, &nd, 0)
+	local s1 = _fe_arg_sort(actx, &nd, 1)
+	local s2 = _fe_arg_sort(actx, &nd, 2)
+	if (_fe_sort_bv_w(actx, s0) ~= 1) or (_fe_sort_bv_w(actx, s1) ~= eb) or (_fe_sort_bv_w(actx, s2) ~= sw) then
+		return false
+	end
+	local p0 = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	local p2 = _fe_arg_bits(arg_ptrs, 2)
+	if ((p0 as u64) == 0) or ((p1 as u64) == 0) or ((p2 as u64) == 0) then
+		return false
+	end
+	local sign = _fe_get_bit(p0, 0) & 1
+	local exp_raw = _fe_get_bits_u64(p1, 0, eb)
+	local all1 = ((1 as u64) << (eb as u64)) - 1
+	local sig_nz = _fe_bits_range_nonzero(p2, 0, sw)
+	if (exp_raw == all1) and sig_nz then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	_fe_zero_limbs(out, _fe_nlimbs(w))
+	if sign ~= 0 then
+		_fe_set_bit_raw(out, (w - 1) as u64, 1)
+	end
+	_fe_write_bits_u64(out, sw as u64, exp_raw, eb)
+	_fe_copy_bits_between(out, 0, p2, 0, sw)
+	return true
+end
+
+function _fe_op_to_fp_bv(actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 1 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local w = eb + sb
+	local sw = sb - 1
+	local s0 = _fe_arg_sort(actx, &nd, 0)
+	if _fe_sort_bv_w(actx, s0) ~= w then
+		return false
+	end
+	local p0 = _fe_arg_bits(arg_ptrs, 0)
+	if (p0 as u64) == 0 then
+		return false
+	end
+	local exp_raw = _fe_get_bits_u64(p0, sw as u64, eb)
+	local all1 = ((1 as u64) << (eb as u64)) - 1
+	local sig_nz = _fe_bits_range_nonzero(p0, 0, sw)
+	if (exp_raw == all1) and sig_nz then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	_fe_copy_fp_bits(out, p0, w)
+	return true
+end
+
+function _fe_op_absneg(actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 1 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local w = eb + sb
+	local p0 = _fe_arg_bits(arg_ptrs, 0)
+	if (p0 as u64) == 0 then
+		return false
+	end
+	local cls: FpClass
+	if not _fe_fp_decode_class(p0, eb, sb, &cls) then
+		return false
+	end
+	if cls.is_nan ~= 0 then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	_fe_copy_fp_bits(out, p0, w)
+	if nd.aux == abi.FP_OP_NEG then
+		_fe_set_bit_raw(out, (w - 1) as u64, cls.sign ^ 1)
+	else
+		_fe_set_bit_raw(out, (w - 1) as u64, 0)
+	end
+	return true
+end
+
+function _fe_op_pred(actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 1 then
+		return false
+	end
+	local s0 = _fe_arg_sort(actx, &nd, 0)
+	local eb, sb = _fe_sort_fp(actx, s0)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local p0 = _fe_arg_bits(arg_ptrs, 0)
+	if (p0 as u64) == 0 then
+		return false
+	end
+	local cls: FpClass
+	if not _fe_fp_decode_class(p0, eb, sb, &cls) then
+		return false
+	end
+	local op = nd.aux
+	local res: u32 = 0
+	if op == abi.FP_OP_IS_NORMAL then
+		if (cls.is_nan == 0) and (cls.is_inf == 0) and (cls.is_zero == 0) and (cls.is_sub == 0) then
+			res = 1
+		end
+	elseif op == abi.FP_OP_IS_SUBNORMAL then
+		res = cls.is_sub
+	elseif op == abi.FP_OP_IS_ZERO then
+		res = cls.is_zero
+	elseif op == abi.FP_OP_IS_INF then
+		res = cls.is_inf
+	elseif op == abi.FP_OP_IS_NAN then
+		res = cls.is_nan
+	elseif op == abi.FP_OP_IS_NEG then
+		if (cls.is_nan == 0) and (cls.sign ~= 0) then
+			res = 1
+		end
+	elseif op == abi.FP_OP_IS_POS then
+		if (cls.is_nan == 0) and (cls.sign == 0) then
+			res = 1
+		end
+	else
+		return false
+	end
+	out[0] = res as u64
+	return true
+end
+
+function _fe_op_cmp(actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local s0 = _fe_arg_sort(actx, &nd, 0)
+	local s1 = _fe_arg_sort(actx, &nd, 1)
+	local eb, sb = _fe_sort_fp(actx, s0)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local eb1, sb1 = _fe_sort_fp(actx, s1)
+	if (eb1 ~= eb) or (sb1 ~= sb) then
+		return false
+	end
+	local p0 = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	if ((p0 as u64) == 0) or ((p1 as u64) == 0) then
+		return false
+	end
+	local c0: FpClass
+	local c1: FpClass
+	if not _fe_fp_decode_class(p0, eb, sb, &c0) then
+		return false
+	end
+	if not _fe_fp_decode_class(p1, eb, sb, &c1) then
+		return false
+	end
+	if (c0.is_nan ~= 0) or (c1.is_nan ~= 0) then
+		out[0] = 0
+		return true
+	end
+	local cmp = _fe_cmp_nonnan(p0, p1, &c0, &c1)
+	local op = nd.aux
+	local res: u32 = 0
+	if op == abi.FP_OP_EQ then
+		if cmp == 0 then
+			res = 1
+		end
+	elseif op == abi.FP_OP_LT then
+		if cmp < 0 then
+			res = 1
+		end
+	elseif op == abi.FP_OP_LEQ then
+		if cmp <= 0 then
+			res = 1
+		end
+	elseif op == abi.FP_OP_GT then
+		if cmp > 0 then
+			res = 1
+		end
+	elseif op == abi.FP_OP_GEQ then
+		if cmp >= 0 then
+			res = 1
+		end
+	else
+		return false
+	end
+	out[0] = res as u64
+	return true
+end
+
+function _fe_op_minmax(actx: *const abi.AstContext, fmv: *const abi.FpModelView, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local w = eb + sb
+	local p0 = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	if ((p0 as u64) == 0) or ((p1 as u64) == 0) then
+		return false
+	end
+	local c0: FpClass
+	local c1: FpClass
+	if not _fe_fp_decode_class(p0, eb, sb, &c0) then
+		return false
+	end
+	if not _fe_fp_decode_class(p1, eb, sb, &c1) then
+		return false
+	end
+	if (c0.is_nan ~= 0) and (c1.is_nan ~= 0) then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if c0.is_nan ~= 0 then
+		_fe_copy_fp_bits(out, p1, w)
+		return true
+	end
+	if c1.is_nan ~= 0 then
+		_fe_copy_fp_bits(out, p0, w)
+		return true
+	end
+	local is_max = nd.aux == abi.FP_OP_MAX_OP
+	if (c0.is_zero ~= 0) and (c1.is_zero ~= 0) and (c0.sign ~= c1.sign) then
+		local ch = _fe_find_choice(fmv, nd.sort)
+		if (ch as u64) == 0 then
+			if ((fmv as u64) ~= 0) and (fmv.*.allow_defaults ~= 0) then
+				_fe_fp_zero(out, eb, sb, 0)
+				return true
+			end
+			return false
+		end
+		if (fmv as u64) == 0 then
+			return false
+		end
+		local bmv = fmv.*.bmv as *const abi.BvModelView
+		if (bmv as u64) == 0 then
+			return false
+		end
+		local lit: u32 = 0
+		if c0.sign == 0 then
+			if is_max then
+				lit = ch.*.max_pn_lit
+			else
+				lit = ch.*.min_pn_lit
+			end
+		else
+			if is_max then
+				lit = ch.*.max_np_lit
+			else
+				lit = ch.*.min_np_lit
+			end
+		end
+		local val, ok = _fe_lit_get(bmv, lit)
+		if not ok then
+			return false
+		end
+		local chosen_sign: u32 = 1
+		if val ~= 0 then
+			chosen_sign = 0
+		end
+		_fe_fp_zero(out, eb, sb, chosen_sign)
+		return true
+	end
+	local cmp = _fe_cmp_nonnan(p0, p1, &c0, &c1)
+	local pick0 = true
+	if is_max then
+		if cmp < 0 then
+			pick0 = false
+		end
+	else
+		if cmp > 0 then
+			pick0 = false
+		end
+	end
+	if pick0 then
+		_fe_copy_fp_bits(out, p0, w)
+	else
+		_fe_copy_fp_bits(out, p1, w)
+	end
+	return true
+end
+
+function _fe_op_add_sub(a: *seg.SegAlloc, actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 3 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local w = eb + sb
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	local p2 = _fe_arg_bits(arg_ptrs, 2)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) or ((p2 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local c1: FpClass
+	local c2: FpClass
+	if not _fe_fp_decode_class(p1, eb, sb, &c1) then
+		return false
+	end
+	if not _fe_fp_decode_class(p2, eb, sb, &c2) then
+		return false
+	end
+	local s2 = c2.sign
+	if nd.aux == abi.FP_OP_SUB then
+		s2 = s2 ^ 1
+	end
+	if (c1.is_nan ~= 0) or (c2.is_nan ~= 0) then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if (c1.is_inf ~= 0) or (c2.is_inf ~= 0) then
+		if (c1.is_inf ~= 0) and (c2.is_inf ~= 0) then
+			if c1.sign ~= s2 then
+				_fe_fp_nan(out, eb, sb)
+				return true
+			end
+			_fe_fp_inf(out, eb, sb, c1.sign)
+			return true
+		end
+		if c1.is_inf ~= 0 then
+			_fe_fp_inf(out, eb, sb, c1.sign)
+			return true
+		end
+		_fe_fp_inf(out, eb, sb, s2)
+		return true
+	end
+	if (c1.is_zero ~= 0) and (c2.is_zero ~= 0) then
+		local zsign: u32 = c1.sign
+		if c1.sign ~= s2 then
+			zsign = 0
+			if rm == abi.RM_RTN then
+				zsign = 1
+			end
+		end
+		_fe_fp_zero(out, eb, sb, zsign)
+		return true
+	end
+	if c1.is_zero ~= 0 then
+		_fe_copy_fp_bits(out, p2, w)
+		_fe_set_bit_raw(out, (w - 1) as u64, s2)
+		return true
+	end
+	if c2.is_zero ~= 0 then
+		_fe_copy_fp_bits(out, p1, w)
+		return true
+	end
+	local m1: abi.BigInt
+	local m2: abi.BigInt
+	bn.bi_init(&m1)
+	bn.bi_init(&m2)
+	defer bn.bi_free(a, &m1)
+	defer bn.bi_free(a, &m2)
+	if not _fe_decode_mant(a, p1, &c1, &m1) then
+		return false
+	end
+	if not _fe_decode_mant(a, p2, &c2, &m2) then
+		return false
+	end
+	local da: DyAddArgs
+	da.m1 = &m1 as u64
+	da.m2 = &m2 as u64
+	da.exp1 = c1.exp2
+	da.exp2 = c2.exp2
+	da.cap = (sb as u64) + 4
+	da.rm = rm
+	da.sign1 = c1.sign
+	da.sign2 = s2
+	da.eb = eb
+	da.sb = sb
+	da._pad = 0
+	return _fe_dyadic_add_pack(a, &da, out)
+end
+
+function _fe_op_mul(a: *seg.SegAlloc, actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 3 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	local p2 = _fe_arg_bits(arg_ptrs, 2)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) or ((p2 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local c1: FpClass
+	local c2: FpClass
+	if not _fe_fp_decode_class(p1, eb, sb, &c1) then
+		return false
+	end
+	if not _fe_fp_decode_class(p2, eb, sb, &c2) then
+		return false
+	end
+	local sign = c1.sign ^ c2.sign
+	if (c1.is_nan ~= 0) or (c2.is_nan ~= 0) then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if ((c1.is_zero ~= 0) and (c2.is_inf ~= 0)) or ((c1.is_inf ~= 0) and (c2.is_zero ~= 0)) then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if (c1.is_inf ~= 0) or (c2.is_inf ~= 0) then
+		_fe_fp_inf(out, eb, sb, sign)
+		return true
+	end
+	if (c1.is_zero ~= 0) or (c2.is_zero ~= 0) then
+		_fe_fp_zero(out, eb, sb, sign)
+		return true
+	end
+	local m1: abi.BigInt
+	local m2: abi.BigInt
+	local prod: abi.BigInt
+	bn.bi_init(&m1)
+	bn.bi_init(&m2)
+	bn.bi_init(&prod)
+	defer bn.bi_free(a, &m1)
+	defer bn.bi_free(a, &m2)
+	defer bn.bi_free(a, &prod)
+	if not _fe_decode_mant(a, p1, &c1, &m1) then
+		return false
+	end
+	if not _fe_decode_mant(a, p2, &c2, &m2) then
+		return false
+	end
+	if not bn.bi_mul(a, &prod, &m1, &m2) then
+		return false
+	end
+	local pa: PackArgs
+	pa.mant = &prod as u64
+	pa.exp2 = c1.exp2 + c2.exp2
+	pa.rm = rm
+	pa.sign = sign
+	pa.sticky = 0
+	pa.eb = eb
+	pa.sb = sb
+	pa._pad = 0
+	return _fe_pack(a, &pa, out)
+end
+
+function _fe_op_fma(a: *seg.SegAlloc, actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 4 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local w = eb + sb
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	local p2 = _fe_arg_bits(arg_ptrs, 2)
+	local p3 = _fe_arg_bits(arg_ptrs, 3)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) or ((p2 as u64) == 0) or ((p3 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local c1: FpClass
+	local c2: FpClass
+	local c3: FpClass
+	if not _fe_fp_decode_class(p1, eb, sb, &c1) then
+		return false
+	end
+	if not _fe_fp_decode_class(p2, eb, sb, &c2) then
+		return false
+	end
+	if not _fe_fp_decode_class(p3, eb, sb, &c3) then
+		return false
+	end
+	if (c1.is_nan ~= 0) or (c2.is_nan ~= 0) or (c3.is_nan ~= 0) then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	local p_zero = (c1.is_zero ~= 0) or (c2.is_zero ~= 0)
+	local p_inf = (c1.is_inf ~= 0) or (c2.is_inf ~= 0)
+	local psign = c1.sign ^ c2.sign
+	if p_zero and p_inf then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if p_inf then
+		if (c3.is_inf ~= 0) and (c3.sign ~= psign) then
+			_fe_fp_nan(out, eb, sb)
+			return true
+		end
+		_fe_fp_inf(out, eb, sb, psign)
+		return true
+	end
+	if c3.is_inf ~= 0 then
+		_fe_fp_inf(out, eb, sb, c3.sign)
+		return true
+	end
+	if p_zero then
+		if c3.is_zero ~= 0 then
+			local zsign: u32 = psign
+			if psign ~= c3.sign then
+				zsign = 0
+				if rm == abi.RM_RTN then
+					zsign = 1
+				end
+			end
+			_fe_fp_zero(out, eb, sb, zsign)
+			return true
+		end
+		_fe_copy_fp_bits(out, p3, w)
+		return true
+	end
+	local m1: abi.BigInt
+	local m2: abi.BigInt
+	local prod: abi.BigInt
+	bn.bi_init(&m1)
+	bn.bi_init(&m2)
+	bn.bi_init(&prod)
+	defer bn.bi_free(a, &m1)
+	defer bn.bi_free(a, &m2)
+	defer bn.bi_free(a, &prod)
+	if not _fe_decode_mant(a, p1, &c1, &m1) then
+		return false
+	end
+	if not _fe_decode_mant(a, p2, &c2, &m2) then
+		return false
+	end
+	if not bn.bi_mul(a, &prod, &m1, &m2) then
+		return false
+	end
+	local exp_p = c1.exp2 + c2.exp2
+	if c3.is_zero ~= 0 then
+		local pa: PackArgs
+		pa.mant = &prod as u64
+		pa.exp2 = exp_p
+		pa.rm = rm
+		pa.sign = psign
+		pa.sticky = 0
+		pa.eb = eb
+		pa.sb = sb
+		pa._pad = 0
+		return _fe_pack(a, &pa, out)
+	end
+	local m3: abi.BigInt
+	bn.bi_init(&m3)
+	defer bn.bi_free(a, &m3)
+	if not _fe_decode_mant(a, p3, &c3, &m3) then
+		return false
+	end
+	local da: DyAddArgs
+	da.m1 = &prod as u64
+	da.m2 = &m3 as u64
+	da.exp1 = exp_p
+	da.exp2 = c3.exp2
+	da.cap = (2 as u64) * (sb as u64) + 8
+	da.rm = rm
+	da.sign1 = psign
+	da.sign2 = c3.sign
+	da.eb = eb
+	da.sb = sb
+	da._pad = 0
+	return _fe_dyadic_add_pack(a, &da, out)
+end
+
+function _fe_op_div(a: *seg.SegAlloc, actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 3 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	local p2 = _fe_arg_bits(arg_ptrs, 2)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) or ((p2 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local c1: FpClass
+	local c2: FpClass
+	if not _fe_fp_decode_class(p1, eb, sb, &c1) then
+		return false
+	end
+	if not _fe_fp_decode_class(p2, eb, sb, &c2) then
+		return false
+	end
+	local sign = c1.sign ^ c2.sign
+	if (c1.is_nan ~= 0) or (c2.is_nan ~= 0) then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if ((c1.is_zero ~= 0) and (c2.is_zero ~= 0)) or ((c1.is_inf ~= 0) and (c2.is_inf ~= 0)) then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if (c1.is_inf ~= 0) or (c2.is_zero ~= 0) then
+		_fe_fp_inf(out, eb, sb, sign)
+		return true
+	end
+	if (c1.is_zero ~= 0) or (c2.is_inf ~= 0) then
+		_fe_fp_zero(out, eb, sb, sign)
+		return true
+	end
+	local m1: abi.BigInt
+	local m2: abi.BigInt
+	local num: abi.BigInt
+	local den: abi.BigInt
+	local q: abi.BigInt
+	local r: abi.BigInt
+	bn.bi_init(&m1)
+	bn.bi_init(&m2)
+	bn.bi_init(&num)
+	bn.bi_init(&den)
+	bn.bi_init(&q)
+	bn.bi_init(&r)
+	defer bn.bi_free(a, &m1)
+	defer bn.bi_free(a, &m2)
+	defer bn.bi_free(a, &num)
+	defer bn.bi_free(a, &den)
+	defer bn.bi_free(a, &q)
+	defer bn.bi_free(a, &r)
+	if not _fe_decode_mant(a, p1, &c1, &m1) then
+		return false
+	end
+	if not _fe_decode_mant(a, p2, &c2, &m2) then
+		return false
+	end
+	local bl1 = _fe_bi_bitlen(&m1)
+	local bl2 = _fe_bi_bitlen(&m2)
+	local k = (bl2 as i64) - (bl1 as i64) + (sb as i64) + 3
+	if k >= 0 then
+		if not _fe_bi_shl(a, &num, &m1, k as u64) then
+			return false
+		end
+		if not bn.bi_divmod_trunc(a, &q, &r, &num, &m2) then
+			return false
+		end
+	else
+		if not _fe_bi_shl(a, &den, &m2, (-k) as u64) then
+			return false
+		end
+		if not bn.bi_divmod_trunc(a, &q, &r, &m1, &den) then
+			return false
+		end
+	end
+	local sticky: i32 = 1
+	if bn.bi_is_zero(&r) then
+		sticky = 0
+	end
+	local pa: PackArgs
+	pa.mant = &q as u64
+	pa.exp2 = c1.exp2 - c2.exp2 - k
+	pa.rm = rm
+	pa.sign = sign
+	pa.sticky = sticky
+	pa.eb = eb
+	pa.sb = sb
+	pa._pad = 0
+	return _fe_pack(a, &pa, out)
+end
+
+function _fe_op_sqrt(a: *seg.SegAlloc, actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local w = eb + sb
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local c1: FpClass
+	if not _fe_fp_decode_class(p1, eb, sb, &c1) then
+		return false
+	end
+	if c1.is_nan ~= 0 then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if c1.is_zero ~= 0 then
+		_fe_copy_fp_bits(out, p1, w)
+		return true
+	end
+	if c1.sign ~= 0 then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if c1.is_inf ~= 0 then
+		_fe_fp_inf(out, eb, sb, 0)
+		return true
+	end
+	local m1: abi.BigInt
+	local rad: abi.BigInt
+	local root: abi.BigInt
+	local sq: abi.BigInt
+	bn.bi_init(&m1)
+	bn.bi_init(&rad)
+	bn.bi_init(&root)
+	bn.bi_init(&sq)
+	defer bn.bi_free(a, &m1)
+	defer bn.bi_free(a, &rad)
+	defer bn.bi_free(a, &root)
+	defer bn.bi_free(a, &sq)
+	if not _fe_decode_mant(a, p1, &c1, &m1) then
+		return false
+	end
+	local bl1 = _fe_bi_bitlen(&m1)
+	local need_bits = (2 as u64) * ((sb as u64) + 3)
+	local k: u64 = 0
+	if need_bits > bl1 then
+		k = need_bits - bl1
+	end
+	local exp_new = c1.exp2 - (k as i64)
+	if (exp_new % 2) ~= 0 then
+		k = k + 1
+		exp_new = c1.exp2 - (k as i64)
+	end
+	if not _fe_bi_shl(a, &rad, &m1, k) then
+		return false
+	end
+	if not _fe_bi_isqrt(a, &root, &rad) then
+		return false
+	end
+	if not bn.bi_mul(a, &sq, &root, &root) then
+		return false
+	end
+	local sticky: i32 = 1
+	if bn.bi_cmp_abs(&sq, &rad) == 0 then
+		sticky = 0
+	end
+	local pa: PackArgs
+	pa.mant = &root as u64
+	pa.exp2 = exp_new / 2
+	pa.rm = rm
+	pa.sign = 0
+	pa.sticky = sticky
+	pa.eb = eb
+	pa.sb = sb
+	pa._pad = 0
+	return _fe_pack(a, &pa, out)
+end
+
+function _fe_op_rti(a: *seg.SegAlloc, actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local eb, sb = _fe_sort_fp(actx, nd.sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local w = eb + sb
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local c1: FpClass
+	if not _fe_fp_decode_class(p1, eb, sb, &c1) then
+		return false
+	end
+	if c1.is_nan ~= 0 then
+		_fe_fp_nan(out, eb, sb)
+		return true
+	end
+	if (c1.is_inf ~= 0) or (c1.is_zero ~= 0) then
+		_fe_copy_fp_bits(out, p1, w)
+		return true
+	end
+	if c1.exp2 >= 0 then
+		_fe_copy_fp_bits(out, p1, w)
+		return true
+	end
+	local m1: abi.BigInt
+	local q: abi.BigInt
+	bn.bi_init(&m1)
+	bn.bi_init(&q)
+	defer bn.bi_free(a, &m1)
+	defer bn.bi_free(a, &q)
+	if not _fe_decode_mant(a, p1, &c1, &m1) then
+		return false
+	end
+	if not _fe_round_to_int_mag(a, &m1, c1.exp2, c1.sign, rm, &q) then
+		return false
+	end
+	if bn.bi_is_zero(&q) then
+		_fe_fp_zero(out, eb, sb, c1.sign)
+		return true
+	end
+	local pa: PackArgs
+	pa.mant = &q as u64
+	pa.exp2 = 0
+	pa.rm = rm
+	pa.sign = c1.sign
+	pa.sticky = 0
+	pa.eb = eb
+	pa.sb = sb
+	pa._pad = 0
+	return _fe_pack(a, &pa, out)
+end
+
+function _fe_op_to_fp_fp(a: *seg.SegAlloc, actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local deb, dsb = _fe_sort_fp(actx, nd.sort)
+	if (deb < 2) or (dsb < 2) or (deb > 60) then
+		return false
+	end
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local src_sort = _fe_arg_sort(actx, &nd, 1)
+	local seb, ssb = _fe_sort_fp(actx, src_sort)
+	if (seb < 2) or (ssb < 2) or (seb > 60) then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local c1: FpClass
+	if not _fe_fp_decode_class(p1, seb, ssb, &c1) then
+		return false
+	end
+	if c1.is_nan ~= 0 then
+		_fe_fp_nan(out, deb, dsb)
+		return true
+	end
+	if c1.is_inf ~= 0 then
+		_fe_fp_inf(out, deb, dsb, c1.sign)
+		return true
+	end
+	if c1.is_zero ~= 0 then
+		_fe_fp_zero(out, deb, dsb, c1.sign)
+		return true
+	end
+	local m1: abi.BigInt
+	bn.bi_init(&m1)
+	defer bn.bi_free(a, &m1)
+	if not _fe_decode_mant(a, p1, &c1, &m1) then
+		return false
+	end
+	local pa: PackArgs
+	pa.mant = &m1 as u64
+	pa.exp2 = c1.exp2
+	pa.rm = rm
+	pa.sign = c1.sign
+	pa.sticky = 0
+	pa.eb = deb
+	pa.sb = dsb
+	pa._pad = 0
+	return _fe_pack(a, &pa, out)
+end
+
+function _fe_op_to_fp_bv_int(a: *seg.SegAlloc, actx: *const abi.AstContext, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local deb, dsb = _fe_sort_fp(actx, nd.sort)
+	if (deb < 2) or (dsb < 2) or (deb > 60) then
+		return false
+	end
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local sbv_sort = _fe_arg_sort(actx, &nd, 1)
+	local bw = _fe_sort_bv_w(actx, sbv_sort)
+	if bw < 1 then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local mag: abi.BigInt
+	local u: abi.BigInt
+	local p2: abi.BigInt
+	bn.bi_init(&mag)
+	bn.bi_init(&u)
+	bn.bi_init(&p2)
+	defer bn.bi_free(a, &mag)
+	defer bn.bi_free(a, &u)
+	defer bn.bi_free(a, &p2)
+	local sign: u32 = 0
+	if nd.aux == abi.FP_OP_TO_FP_SBV then
+		sign = _fe_get_bit(p1, (bw - 1) as u64) & 1
+		if not _fe_bi_from_bits(a, &u, p1, 0, bw) then
+			return false
+		end
+		if sign == 0 then
+			if not bn.bi_copy(a, &mag, &u) then
+				return false
+			end
+		else
+			bn.bi_zero(&p2)
+			if not _fe_bi_set_bit_mag(a, &p2, bw as u64) then
+				return false
+			end
+			if not bn.bi_sub(a, &mag, &p2, &u) then
+				return false
+			end
+		end
+	else
+		sign = 0
+		if not _fe_bi_from_bits(a, &mag, p1, 0, bw) then
+			return false
+		end
+	end
+	if bn.bi_is_zero(&mag) then
+		_fe_fp_zero(out, deb, dsb, 0)
+		return true
+	end
+	local pa: PackArgs
+	pa.mant = &mag as u64
+	pa.exp2 = 0
+	pa.rm = rm
+	pa.sign = sign
+	pa.sticky = 0
+	pa.eb = deb
+	pa.sb = dsb
+	pa._pad = 0
+	return _fe_pack(a, &pa, out)
+end
+
+function _fe_neg_limbs_inplace(p: *u64, n: u32, w: u32)
+	local i: u32 = 0
+	while i < n do
+		p[i as usize] = ~p[i as usize]
+		i = i + 1
+	end
+	local carry: u64 = 1
+	i = 0
+	while (i < n) and (carry ~= 0) do
+		local sum = p[i as usize] + carry
+		if sum == 0 then
+			p[i as usize] = 0
+			carry = 1
+		else
+			p[i as usize] = sum
+			carry = 0
+		end
+		i = i + 1
+	end
+	local m = _fe_top_mask(w)
+	p[(n - 1) as usize] = p[(n - 1) as usize] & m
+end
+
+function _fe_op_fp_to_bv(a: *seg.SegAlloc, actx: *const abi.AstContext, fmv: *const abi.FpModelView, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local m = _fe_sort_bv_w(actx, nd.sort)
+	if m < 1 then
+		return false
+	end
+	local srm = _fe_arg_sort(actx, &nd, 0)
+	if not _fe_sort_is_rm(actx, srm) then
+		return false
+	end
+	local src_sort = _fe_arg_sort(actx, &nd, 1)
+	local eb, sb = _fe_sort_fp(actx, src_sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	local prm = _fe_arg_bits(arg_ptrs, 0)
+	local p1 = _fe_arg_bits(arg_ptrs, 1)
+	if ((prm as u64) == 0) or ((p1 as u64) == 0) then
+		return false
+	end
+	local rm = (prm[0] & 7) as u32
+	if rm > abi.RM_RTZ then
+		return false
+	end
+	local cls: FpClass
+	if not _fe_fp_decode_class(p1, eb, sb, &cls) then
+		return false
+	end
+	local m1: abi.BigInt
+	local mag: abi.BigInt
+	bn.bi_init(&m1)
+	bn.bi_init(&mag)
+	defer bn.bi_free(a, &m1)
+	defer bn.bi_free(a, &mag)
+	local invalid = false
+	local sign = cls.sign
+	if (cls.is_nan ~= 0) or (cls.is_inf ~= 0) then
+		invalid = true
+	elseif cls.is_zero ~= 0 then
+		bn.bi_zero(&mag)
+	else
+		if not _fe_decode_mant(a, p1, &cls, &m1) then
+			return false
+		end
+		if cls.exp2 >= 0 then
+			local bl_m = _fe_bi_bitlen(&m1)
+			local tb = bl_m + (cls.exp2 as u64)
+			local lim: u64 = m as u64
+			if nd.aux == abi.FP_OP_TO_UBV then
+				if sign ~= 0 then
+					invalid = true
+				elseif tb > lim then
+					invalid = true
+				end
+			else
+				if sign == 0 then
+					local pos_lim = (m - 1) as u64
+					if tb > pos_lim then
+						invalid = true
+					end
+				else
+					if tb > lim then
+						invalid = true
+					elseif tb == lim then
+						if _fe_bi_any_below(&m1, bl_m - 1) then
+							invalid = true
+						end
+					end
+				end
+			end
+			if not invalid then
+				if not _fe_bi_shl(a, &mag, &m1, cls.exp2 as u64) then
+					return false
+				end
+			end
+		else
+			if not _fe_round_to_int_mag(a, &m1, cls.exp2, sign, rm, &mag) then
+				return false
+			end
+			local blq = _fe_bi_bitlen(&mag)
+			if nd.aux == abi.FP_OP_TO_UBV then
+				if sign ~= 0 then
+					if blq ~= 0 then
+						invalid = true
+					end
+				else
+					if blq > (m as u64) then
+						invalid = true
+					end
+				end
+			else
+				if sign == 0 then
+					if blq > ((m - 1) as u64) then
+						invalid = true
+					end
+				else
+					if blq > (m as u64) then
+						invalid = true
+					elseif blq == (m as u64) then
+						if _fe_bi_any_below(&mag, blq - 1) then
+							invalid = true
+						end
+					end
+				end
+			end
+		end
+	end
+	if invalid then
+		local fb = _fe_find_fallback(fmv, tid)
+		if (fb as u64) == 0 then
+			if ((fmv as u64) ~= 0) and (fmv.*.allow_defaults ~= 0) then
+				_fe_zero_limbs(out, _fe_nlimbs(m))
+				return true
+			end
+			return false
+		end
+		if fb.*.width ~= m then
+			return false
+		end
+		if fb.*.bits_off == abi.ID_NONE then
+			return false
+		end
+		return _fe_read_pool_bits(fmv, fb.*.bits_off, m, out)
+	end
+	local n = _fe_nlimbs(m)
+	_fe_zero_limbs(out, n)
+	local is_neg = (sign ~= 0) and (not bn.bi_is_zero(&mag))
+	if is_neg then
+		_fe_bi_write_bits(out, 0, &mag, m)
+		_fe_neg_limbs_inplace(out, n, m)
+	else
+		_fe_bi_write_bits(out, 0, &mag, m)
+	end
+	return true
+end
+
+function _fe_op_to_ieee_bv(actx: *const abi.AstContext, fmv: *const abi.FpModelView, tid: u32, arg_ptrs: *const u64, out: *u64): bool
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	if nd.args_len ~= 1 then
+		return false
+	end
+	local m = _fe_sort_bv_w(actx, nd.sort)
+	if m < 1 then
+		return false
+	end
+	local src_sort = _fe_arg_sort(actx, &nd, 0)
+	local eb, sb = _fe_sort_fp(actx, src_sort)
+	if (eb < 2) or (sb < 2) or (eb > 60) then
+		return false
+	end
+	if m ~= (eb + sb) then
+		return false
+	end
+	local p0 = _fe_arg_bits(arg_ptrs, 0)
+	if (p0 as u64) == 0 then
+		return false
+	end
+	local cls: FpClass
+	if not _fe_fp_decode_class(p0, eb, sb, &cls) then
+		return false
+	end
+	if cls.is_nan == 0 then
+		_fe_copy_fp_bits(out, p0, m)
+		return true
+	end
+	local ch = _fe_find_choice(fmv, src_sort)
+	if (ch as u64) == 0 then
+		if ((fmv as u64) ~= 0) and (fmv.*.allow_defaults ~= 0) then
+			_fe_fp_nan(out, eb, sb)
+			return true
+		end
+		return false
+	end
+	if ch.*.nan_bv_off == abi.ID_NONE then
+		return false
+	end
+	if not _fe_read_pool_bits(fmv, ch.*.nan_bv_off, m, out) then
+		return false
+	end
+	local ncls: FpClass
+	if not _fe_fp_decode_class(out, eb, sb, &ncls) then
+		return false
+	end
+	return ncls.is_nan ~= 0
+end
+
+// ============================================================================
+// Main Entry Point
+// ============================================================================
+
+export function eval_fp_apply(actx: *const abi.AstContext, fmv: *const abi.FpModelView, tid: u32, arg_ptrs: *const u64, out_limbs: *u64, alloc: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((fmv as u64) == 0) or ((out_limbs as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	if tid >= actx.*.terms_len then
+		return false
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	if (nodes as u64) == 0 then
+		return false
+	end
+	local nd = nodes[tid]
+	if nd.kind ~= abi.EXPR_APPLY then
+		return false
+	end
+	local op = nd.aux
+	if (op < abi.FP_OP_MIN) or (op > abi.FP_OP_MAX) then
+		return false
+	end
+	if op == abi.FP_OP_RM_LIT then
+		if nd.args_len ~= 0 then
+			return false
+		end
+		local srm = nd.sort
+		if (srm >= actx.*.sorts_len) or (not _fe_sort_is_rm(actx, srm)) then
+			return false
+		end
+		out_limbs[0] = (nd.aux2 & 7) as u64
+		return true
+	end
+	if (op >= abi.FP_OP_POS_INF) and (op <= abi.FP_OP_NAN) then
+		return _fe_op_const(actx, tid, out_limbs)
+	end
+	if op == abi.FP_OP_FP then
+		return _fe_op_fp_ctor(actx, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_TO_FP_BV then
+		return _fe_op_to_fp_bv(actx, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_TO_IEEE_BV then
+		return _fe_op_to_ieee_bv(actx, fmv, tid, arg_ptrs, out_limbs)
+	end
+	if (op == abi.FP_OP_ABS) or (op == abi.FP_OP_NEG) then
+		return _fe_op_absneg(actx, tid, arg_ptrs, out_limbs)
+	end
+	if (op >= abi.FP_OP_IS_NORMAL) and (op <= abi.FP_OP_IS_POS) then
+		return _fe_op_pred(actx, tid, arg_ptrs, out_limbs)
+	end
+	if (op >= abi.FP_OP_LEQ) and (op <= abi.FP_OP_EQ) then
+		return _fe_op_cmp(actx, tid, arg_ptrs, out_limbs)
+	end
+	if (op == abi.FP_OP_MIN_OP) or (op == abi.FP_OP_MAX_OP) then
+		return _fe_op_minmax(actx, fmv, tid, arg_ptrs, out_limbs)
+	end
+	if (op == abi.FP_OP_ADD) or (op == abi.FP_OP_SUB) then
+		return _fe_op_add_sub(alloc, actx, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_MUL then
+		return _fe_op_mul(alloc, actx, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_FMA then
+		return _fe_op_fma(alloc, actx, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_DIV then
+		return _fe_op_div(alloc, actx, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_SQRT then
+		return _fe_op_sqrt(alloc, actx, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_RTI then
+		return _fe_op_rti(alloc, actx, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_TO_FP_FP then
+		return _fe_op_to_fp_fp(alloc, actx, tid, arg_ptrs, out_limbs)
+	end
+	if (op == abi.FP_OP_TO_FP_SBV) or (op == abi.FP_OP_TO_FP_UBV) then
+		return _fe_op_to_fp_bv_int(alloc, actx, tid, arg_ptrs, out_limbs)
+	end
+	if (op == abi.FP_OP_TO_UBV) or (op == abi.FP_OP_TO_SBV) then
+		return _fe_op_fp_to_bv(alloc, actx, fmv, tid, arg_ptrs, out_limbs)
+	end
+	if op == abi.FP_OP_REM then
+		return false
+	end
+	return false
+end
+
+end

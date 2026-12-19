@@ -86,8 +86,9 @@ enum SortKind
 	DATATYPE
 	UNINTERP
 	PARAM
+	RM
 end
-assert SortKind.COUNT == 11
+assert SortKind.COUNT == 12
 
 SORT_BOOL     = 0 // advise:ignore enum-opportunity
 SORT_BITVEC   = 1
@@ -100,7 +101,8 @@ SORT_REGLAN   = 7
 SORT_DATATYPE = 8
 SORT_UNINTERP = 9
 SORT_PARAM    = 10
-assert SORT_PARAM == SortKind.PARAM
+SORT_RM       = 11
+assert SORT_RM == SortKind.RM
 
 // Term DAG node kinds (M2+)
 enum ExprKind
@@ -352,6 +354,7 @@ TERM_PURE_UF    = 2
 TERM_PURE_BV    = 4
 TERM_PURE_ABV   = 8
 TERM_PURE_ARITH = 16
+TERM_PURE_FP    = 32
 
 // Interned symbol span in AstContext.str_bytes (16 bytes)
 struct SymSpan, layout=c
@@ -486,7 +489,7 @@ struct ScopeFrame, layout=c
 	non_bv_cnt:          u32
 	non_abv_cnt:         u32
 	non_arith_cnt:       u32
-	_pad_sf2:            u32
+	non_fp_cnt:          u32
 end
 assert ScopeFrame.SIZE == 48
 
@@ -542,9 +545,10 @@ struct SmtSession, layout=c
 	arr:                 u64
 	arith:               u64
 	non_arith_cnt:       u32
-	_pad_ar:             u32
+	non_fp_cnt:          u32
+	fp:                  u64
 end
-assert SmtSession.SIZE == 288
+assert SmtSession.SIZE == 296
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
@@ -1168,3 +1172,125 @@ struct MulMonomial, layout=c
 	_pad:   u32
 end
 assert MulMonomial.SIZE == 24
+
+// ============================================================================
+// M8A: IEEE-754 Floating-Point (QF_FP / QF_FPBV / QF_ABVFP)
+// ============================================================================
+
+RM_RNE = 0 // advise:ignore enum-opportunity
+RM_RNA = 1
+RM_RTP = 2
+RM_RTN = 3
+RM_RTZ = 4
+
+FP_OP_MIN          = 400
+FP_OP_RM_LIT       = 400 // advise:ignore enum-opportunity
+FP_OP_POS_INF      = 401
+FP_OP_NEG_INF      = 402
+FP_OP_POS_ZERO     = 403
+FP_OP_NEG_ZERO     = 404
+FP_OP_NAN          = 405
+FP_OP_FP           = 406
+FP_OP_ABS          = 407
+FP_OP_NEG          = 408
+FP_OP_ADD          = 409
+FP_OP_SUB          = 410
+FP_OP_MUL          = 411
+FP_OP_DIV          = 412
+FP_OP_FMA          = 413
+FP_OP_SQRT         = 414
+FP_OP_RTI          = 415
+FP_OP_REM          = 416
+FP_OP_MIN_OP       = 417
+FP_OP_MAX_OP       = 418
+FP_OP_LEQ          = 419
+FP_OP_LT           = 420
+FP_OP_GEQ          = 421
+FP_OP_GT           = 422
+FP_OP_EQ           = 423
+FP_OP_IS_NORMAL    = 424
+FP_OP_IS_SUBNORMAL = 425
+FP_OP_IS_ZERO      = 426
+FP_OP_IS_INF       = 427
+FP_OP_IS_NAN       = 428
+FP_OP_IS_NEG       = 429
+FP_OP_IS_POS       = 430
+FP_OP_TO_FP_BV     = 431
+FP_OP_TO_FP_FP     = 432
+FP_OP_TO_FP_SBV    = 433
+FP_OP_TO_FP_UBV    = 434
+FP_OP_TO_UBV       = 435
+FP_OP_TO_SBV       = 436
+FP_OP_TO_IEEE_BV   = 437
+FP_OP_MAX          = 437
+
+// Per-FP-sort unspecified SMT-LIB choice literals (32 bytes):
+//   - min_pn_lit: choice of +0 (1) vs -0 (0) for fp.min(+0, -0)
+//   - min_np_lit: choice of +0 (1) vs -0 (0) for fp.min(-0, +0)
+//   - max_pn_lit: choice of +0 (1) vs -0 (0) for fp.max(+0, -0)
+//   - max_np_lit: choice of +0 (1) vs -0 (0) for fp.max(-0, +0)
+//   - nan_bv_off: offset in BvState.bits_pool for fp.to_ieee_bv(NaN) unconstrained bits (or ID_NONE)
+struct FpSortChoice, layout=c
+	sort_id:    u32
+	eb:         u32
+	sb:         u32
+	min_pn_lit: u32
+	min_np_lit: u32
+	max_pn_lit: u32
+	max_np_lit: u32
+	nan_bv_off: u32
+end
+assert FpSortChoice.SIZE == 32
+
+// Per-term unspecified fallback bits for out-of-range fp.to_ubv / fp.to_sbv (32 bytes)
+struct FpConvFallback, layout=c
+	term_id:  u32
+	bits_off: u32
+	width:    u32
+	op:       u32
+	src_sort: u32
+	rm_tid:   u32
+	src_tid:  u32
+	_pad:     u32
+end
+assert FpConvFallback.SIZE == 32
+
+// Incremental push/pop scope watermark for FpState (12 bytes)
+struct FpScope, layout=c
+	choices_len:   u32
+	fallbacks_len: u32
+	unsupported:   u32
+end
+assert FpScope.SIZE == 12
+
+// Freestanding IEEE-754 FP bit-blaster auxiliary state (88 bytes)
+struct FpState, layout=c
+	alloc:         u64
+	ast:           u64
+	sat:           u64
+	bv:            u64
+	choices:       u64
+	choices_len:   u32
+	choices_cap:   u32
+	fallbacks:     u64
+	fallbacks_len: u32
+	fallbacks_cap: u32
+	scopes:        u64
+	scopes_len:    u32
+	scopes_cap:    u32
+	oom:           u32
+	unsupported:   u32
+end
+assert FpState.SIZE == 88
+
+// Read-only FP model view for independent BigInt/BigRat FP model_check (40 bytes)
+struct FpModelView, layout=c
+	bmv:            u64
+	choices:        u64
+	fallbacks:      u64
+	choices_len:    u32
+	fallbacks_len:  u32
+	allow_defaults: u32
+	_pad1:          u32
+end
+assert FpModelView.SIZE == 40

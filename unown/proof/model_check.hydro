@@ -7,6 +7,7 @@ import "unown/abi/types.asm" as abi
 import "std/alloc/seg.asm" as seg
 import "std/mem.asm" as smem
 import "build/asm/unown/core/bignum.asm" as bn
+import "build/asm/unown/proof/fp_eval.asm" as fpe
 
 const MAX_FRAMES: u32 = 0x0fffffff
 const MEMO_VISITING: u8 = 3
@@ -1332,6 +1333,7 @@ struct BvState
 	abv_work_len:  u32
 	abv_work_cap:  u32
 	abv_mode:      u32
+	fmv:           u64
 end
 
 function _bv_state_init(st: *BvState, ast: *const abi.AstContext, model: *const abi.BvModelView, alloc: *seg.SegAlloc)
@@ -1531,20 +1533,61 @@ function _bv_sort_bv_width(st: *const BvState, sort: u32): u32
 	return nd.param0
 end
 
+function _bv_val_width(st: *const BvState, sort: u32): u32
+	if sort >= st.*.sorts_len then
+		return 0
+	end
+	if st.*.sorts == 0 then
+		return 0
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	local nd = sorts[sort]
+	if (nd.kind == abi.SORT_BITVEC) and (nd.param0 >= 1) then
+		return nd.param0
+	end
+	if st.*.fmv ~= 0 then
+		if (nd.kind == abi.SORT_FP) and (nd.param0 >= 2) and (nd.param1 >= 2) then
+			return nd.param0 + nd.param1
+		end
+		if nd.kind == abi.SORT_RM then
+			return 3
+		end
+	end
+	return 0
+end
+
 function _bv_sort_allowed(st: *const BvState, sort: u32): bool
 	if sort == st.*.bool_sort then
 		return true
 	end
-	return _bv_sort_bv_width(st, sort) > 0
+	return _bv_val_width(st, sort) > 0
 end
 
 function _bv_same_value_sort(st: *const BvState, s1: u32, s2: u32): bool
 	if s1 == s2 then
 		return _bv_sort_allowed(st, s1)
 	end
-	local w1 = _bv_sort_bv_width(st, s1)
-	local w2 = _bv_sort_bv_width(st, s2)
-	return (w1 > 0) and (w1 == w2)
+	if (s1 >= st.*.sorts_len) or (s2 >= st.*.sorts_len) or (st.*.sorts == 0) then
+		return false
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	local n1 = sorts[s1]
+	local n2 = sorts[s2]
+	if n1.kind ~= n2.kind then
+		return false
+	end
+	if n1.kind == abi.SORT_BITVEC then
+		return (n1.param0 >= 1) and (n1.param0 == n2.param0)
+	end
+	if st.*.fmv ~= 0 then
+		if n1.kind == abi.SORT_FP then
+			return (n1.param0 >= 2) and (n1.param1 >= 2) and (n1.param0 == n2.param0) and (n1.param1 == n2.param1)
+		end
+		if n1.kind == abi.SORT_RM then
+			return true
+		end
+	end
+	return false
 end
 
 // ============================================================================
@@ -2189,7 +2232,9 @@ function _bv_validate_compound(st: *const BvState, tid: u32): bool
 			return false
 		end
 	elseif kind == abi.EXPR_APPLY then
-		if (node.aux < abi.BV_OP_MIN) or (node.aux > abi.BV_OP_MAX) then
+		local is_bv_op = (node.aux >= abi.BV_OP_MIN) and (node.aux <= abi.BV_OP_MAX)
+		local is_fp_op = (st.*.fmv ~= 0) and (node.aux >= abi.FP_OP_MIN) and (node.aux <= abi.FP_OP_MAX) and (args_len <= 4)
+		if (not is_bv_op) and (not is_fp_op) then
 			return false
 		end
 	else
@@ -2214,6 +2259,9 @@ function _bv_validate_compound(st: *const BvState, tid: u32): bool
 		j = j + 1
 	end
 	if kind == abi.EXPR_APPLY then
+		if (st.*.fmv ~= 0) and (node.aux >= abi.FP_OP_MIN) and (node.aux <= abi.FP_OP_MAX) then
+			return _bv_sort_allowed(st, node.sort)
+		end
 		return _bv_validate_apply(st, tid, args_off, args_len)
 	end
 	if kind == abi.EXPR_ITE then
@@ -2272,7 +2320,16 @@ function _bv_compute_compound(st: *BvState, tid: u32): bool
 	local rw: u32 = 0
 	if kind == abi.EXPR_APPLY then
 		local op = node.aux
-		if (op >= abi.BV_OP_ULT) and (op <= abi.BV_OP_SGE) then
+		if (st.*.fmv ~= 0) and (op >= abi.FP_OP_MIN) and (op <= abi.FP_OP_MAX) then
+			if node.sort == st.*.bool_sort then
+				is_bool_res = true
+			else
+				rw = _bv_val_width(st, node.sort)
+				if rw == 0 then
+					return false
+				end
+			end
+		elseif (op >= abi.BV_OP_ULT) and (op <= abi.BV_OP_SGE) then
 			is_bool_res = true
 		else
 			rw = _bv_sort_bv_width(st, node.sort)
@@ -2286,7 +2343,7 @@ function _bv_compute_compound(st: *BvState, tid: u32): bool
 		if node.sort == st.*.bool_sort then
 			is_bool_res = true
 		else
-			rw = _bv_sort_bv_width(st, node.sort)
+			rw = _bv_val_width(st, node.sort)
 			if rw == 0 then
 				return false
 			end
@@ -2403,7 +2460,7 @@ function _bv_compute_compound(st: *BvState, tid: u32): bool
 		local first_sort = nodes[cfirst].sort
 		local cnlimbs: u32 = 1
 		if first_sort ~= st.*.bool_sort then
-			local cw = _bv_sort_bv_width(st, first_sort)
+			local cw = _bv_val_width(st, first_sort)
 			if cw == 0 then
 				return false
 			end
@@ -2454,8 +2511,30 @@ function _bv_compute_compound(st: *BvState, tid: u32): bool
 		local src = &pool[memo_off[csel] as usize]
 		_bv_copy_limbs(dst, src, nlimbs)
 	else
-		// EXPR_APPLY with BV_OP_*
+		// EXPR_APPLY with FP_OP_* or BV_OP_*
 		local op = node.aux
+		if (st.*.fmv ~= 0) and (op >= abi.FP_OP_MIN) and (op <= abi.FP_OP_MAX) then
+			local aptrs: [4]u64
+			aptrs[0] = 0
+			aptrs[1] = 0
+			aptrs[2] = 0
+			aptrs[3] = 0
+			local ak: u32 = 0
+			while ak < args_len do
+				local cid = argp[args_off + ak]
+				aptrs[ak] = (&pool[memo_off[cid] as usize]) as u64
+				ak = ak + 1
+			end
+			if not fpe.eval_fp_apply(st.*.ast as *const abi.AstContext, st.*.fmv as *const abi.FpModelView, tid, &aptrs[0], dst, st.*.alloc as *seg.SegAlloc) then
+				return false
+			end
+			if (not is_bool_res) and ((rw & 63) ~= 0) then
+				_bv_mask_top_ptr(dst, nlimbs, rw)
+			end
+			local mstate_fp = st.*.memo_state as *u8
+			mstate_fp[tid] = 2
+			return true
+		end
 		if (op == abi.BV_OP_NOT) or (op == abi.BV_OP_NEG) then
 			local c0 = argp[args_off]
 			local a = &pool[memo_off[c0] as usize]
@@ -3599,7 +3678,7 @@ function _abv_step_term(st: *BvState, idx: u32): bool
 					st.*.abv_work_len = idx
 					return true
 				end
-				local w = _bv_sort_bv_width(st, node.sort)
+				local w = _bv_val_width(st, node.sort)
 				if w == 0 then
 					return false
 				end
@@ -3611,6 +3690,80 @@ function _abv_step_term(st: *BvState, idx: u32): bool
 				local pool = st.*.limb_pool as *u64
 				local dst = &pool[off as usize]
 				if not _bv_load_bv_const(st, tid, dst, w) then
+					return false
+				end
+				if (w & 63) ~= 0 then
+					_bv_mask_top_ptr(dst, nlimbs, w)
+				end
+				if st.*.fmv ~= 0 then
+					local snd = (st.*.sorts as *const abi.SortNode)[node.sort]
+					if snd.kind == abi.SORT_RM then
+						if (dst[0] & 7) > 4 then
+							return false
+						end
+					elseif snd.kind == abi.SORT_FP then
+						// Verify SMT-LIB canonical NaN invariant: if exp == all-1s && sig != 0, must be sgn=0, sig=1<<(sw-1)!
+						local eb = snd.param0
+						local sb = snd.param1
+						local sw = sb - 1
+						local exp_all1 = true
+						local bi: u32 = 0
+						while bi < eb do
+							if _bv_bit(dst, (sw + bi) as u64) == 0 then
+								exp_all1 = false
+								break
+							end
+							bi = bi + 1
+						end
+						if exp_all1 then
+							local sig_nz = false
+							bi = 0
+							while bi < sw do
+								if _bv_bit(dst, bi as u64) ~= 0 then
+									sig_nz = true
+									break
+								end
+								bi = bi + 1
+							end
+							if sig_nz then
+								if (_bv_bit(dst, (sw + eb) as u64) ~= 0) or (_bv_bit(dst, (sw - 1) as u64) == 0) then
+									return false
+								end
+								bi = 0
+								while bi < (sw - 1) do
+									if _bv_bit(dst, bi as u64) ~= 0 then
+										return false
+									end
+									bi = bi + 1
+								end
+							end
+						end
+					end
+				end
+				local offp = st.*.memo_off as *u32
+				offp[tid] = off
+				memo_state[tid] = 2
+				st.*.abv_work_len = idx
+				return true
+			end
+			if (st.*.fmv ~= 0) and (kind == abi.EXPR_APPLY) and (node.args_len == 0) and (node.aux >= abi.FP_OP_MIN) and (node.aux <= abi.FP_OP_MAX) then
+				local w = _bv_val_width(st, node.sort)
+				if w == 0 then
+					return false
+				end
+				local nlimbs = _bv_nlimbs(w)
+				local off = _bv_alloc_result(st, nlimbs)
+				if off == abi.ID_NONE then
+					return false
+				end
+				local pool = st.*.limb_pool as *u64
+				local dst = &pool[off as usize]
+				local aptrs: [4]u64
+				aptrs[0] = 0
+				aptrs[1] = 0
+				aptrs[2] = 0
+				aptrs[3] = 0
+				if not fpe.eval_fp_apply(st.*.ast as *const abi.AstContext, st.*.fmv as *const abi.FpModelView, tid, &aptrs[0], dst, st.*.alloc as *seg.SegAlloc) then
 					return false
 				end
 				if (w & 63) ~= 0 then
@@ -4796,6 +4949,115 @@ export function verify_abv_assertions(actx: *const abi.AstContext, bmv: *const a
 	end
 	local st: BvState
 	_abv_state_init(&st, actx, bmv, amv, alloc)
+	defer _bv_state_destroy(&st)
+	if not _bv_ensure_buffers(&st) then
+		return abi.STATUS_UNKNOWN
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	local memo_state = st.memo_state as *const u8
+	local i: u32 = 0
+	while i < asserts_len do
+		local root = asserts[i]
+		if root >= st.terms_len then
+			return abi.STATUS_UNKNOWN
+		end
+		if nodes[root].sort ~= st.bool_sort then
+			return abi.STATUS_UNKNOWN
+		end
+		if not _abv_run(&st, root) then
+			return abi.STATUS_UNKNOWN
+		end
+		if memo_state[root] ~= 2 then
+			return abi.STATUS_UNKNOWN
+		end
+		local offp = st.memo_off as *const u32
+		local off = offp[root]
+		local pool = st.limb_pool as *const u64
+		if (pool[off as usize] & 1) ~= 1 then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+	return abi.STATUS_SAT
+end
+
+// ============================================================================
+// QF_FP / QF_FPBV / QF_ABVFP Independent Direct AST Model Evaluator
+// Exact BigInt IEEE-754 evaluation via fp_eval.hydro + BV/Array evaluator!
+// ============================================================================
+
+export function eval_fp_term(actx: *const abi.AstContext, fmv: *const abi.FpModelView, amv: *const abi.ArrModelView, root: u32, out_limbs: *u64, alloc: *seg.SegAlloc): (u32, bool)
+	if ((actx as u64) == 0) or ((fmv as u64) == 0) or (fmv.*.bmv == 0) or ((amv as u64) == 0) or ((alloc as u64) == 0) then
+		return 0, false
+	end
+	if (root >= actx.*.terms_len) or (actx.*.terms == 0) then
+		return 0, false
+	end
+	local st: BvState
+	_abv_state_init(&st, actx, fmv.*.bmv as *const abi.BvModelView, amv, alloc)
+	st.fmv = fmv as u64
+	defer _bv_state_destroy(&st)
+	if not _bv_ensure_buffers(&st) then
+		return 0, false
+	end
+	local nodes = actx.*.terms as *const abi.TermNode
+	local rsort = nodes[root].sort
+	local arr_k, arr_v = _abv_array_kv(&st, rsort)
+	if (arr_k ~= abi.ID_NONE) and (arr_v ~= abi.ID_NONE) then
+		return 0, false
+	end
+	local is_bool = rsort == st.bool_sort
+	local w: u32 = 0
+	local nlimbs: u32 = 1
+	if not is_bool then
+		w = _bv_val_width(&st, rsort)
+		if w == 0 then
+			return 0, false
+		end
+		nlimbs = _bv_nlimbs(w)
+		if (out_limbs as u64) == 0 then
+			return 0, false
+		end
+	end
+	if not _abv_run(&st, root) then
+		return 0, false
+	end
+	local offp = st.memo_off as *const u32
+	local off = offp[root]
+	local pool = st.limb_pool as *const u64
+	if is_bool then
+		local bv = pool[off as usize] & 1
+		local val = bv as u32
+		if (out_limbs as u64) ~= 0 then
+			out_limbs[0] = bv
+		end
+		return val, true
+	end
+	local i: u32 = 0
+	while i < nlimbs do
+		out_limbs[i as usize] = pool[(off + i) as usize]
+		i = i + 1
+	end
+	if (w & 63) ~= 0 then
+		local last = (nlimbs - 1) as usize
+		out_limbs[last] = out_limbs[last] & _bv_top_mask(w)
+	end
+	return w, true
+end
+
+export function verify_fp_assertions(actx: *const abi.AstContext, fmv: *const abi.FpModelView, amv: *const abi.ArrModelView, asserts: *const u32, asserts_len: u32, alloc: *seg.SegAlloc): u8
+	if ((actx as u64) == 0) or ((fmv as u64) == 0) or (fmv.*.bmv == 0) or ((amv as u64) == 0) or ((alloc as u64) == 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	if asserts_len == 0 then
+		return abi.STATUS_SAT
+	end
+	if ((asserts as u64) == 0) or (actx.*.terms_len == 0) or (actx.*.terms == 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	local st: BvState
+	_abv_state_init(&st, actx, fmv.*.bmv as *const abi.BvModelView, amv, alloc)
+	st.fmv = fmv as u64
 	defer _bv_state_destroy(&st)
 	if not _bv_ensure_buffers(&st) then
 		return abi.STATUS_UNKNOWN

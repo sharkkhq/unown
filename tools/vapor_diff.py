@@ -3233,6 +3233,242 @@ def run_nla_mode(args: argparse.Namespace, z3_path: str, kind: str) -> int:
     return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
 
 
+def gen_fp_script(rng: random.Random, idx: int) -> Tuple[str, str, bool]:
+    """Generate randomized QF_FP / QF_FPBV / QF_ABVFP scripts covering all 5 RMs,
+    subnormals, signed zeros, NaNs, infinities, FMA, div, sqrt, RTI, conversions & push/pop."""
+    rms = ["RNE", "RNA", "RTP", "RTN", "RTZ"]
+
+    def fp_lit(eb: int, sb: int) -> str:
+        sw = sb - 1
+        pick = rng.random()
+        if pick < 0.08:
+            return f"(_ +zero {eb} {sb})"
+        if pick < 0.16:
+            return f"(_ -zero {eb} {sb})"
+        if pick < 0.22:
+            return f"(_ +oo {eb} {sb})"
+        if pick < 0.28:
+            return f"(_ -oo {eb} {sb})"
+        if pick < 0.34:
+            return f"(_ NaN {eb} {sb})"
+        s = rng.randint(0, 1)
+        if pick < 0.50:
+            # Subnormal
+            e = 0
+            m = rng.randint(1, (1 << sw) - 1)
+        elif pick < 0.65:
+            # Near boundary exponent (1 or max-1)
+            e = rng.choice([1, (1 << eb) - 2])
+            m = rng.choice([0, 1, (1 << sw) - 1, rng.getrandbits(sw)])
+        else:
+            e = rng.randint(0, (1 << eb) - 1)
+            m = rng.getrandbits(sw)
+        return f"(fp #b{s} #b{e:0{eb}b} #b{m:0{sw}b})"
+
+    family = idx % 8
+    # Choose compact formats most of the time so Z3 + Unown stay fast even on div/sqrt/fma,
+    # plus regular Float16 / Float32 / Float64 coverage!
+    if family in (0, 1, 2, 3, 4):
+        eb, sb = rng.choice([(2, 2), (2, 3), (3, 2), (3, 4), (3, 5), (4, 5), (4, 6), (5, 7)])
+    elif family == 5:
+        eb, sb = (5, 11)  # Float16
+    elif family == 6:
+        eb, sb = (8, 24)  # Float32
+    else:
+        eb, sb = rng.choice([(3, 4), (4, 5), (5, 11)])
+
+    fp_sort = f"(_ FloatingPoint {eb} {sb})"
+    w = eb + sb
+    lines = ["(set-logic QF_FPBV)"]
+    use_sym_rm = (idx % 3 == 0)
+    if use_sym_rm:
+        lines.append("(declare-const rm RoundingMode)")
+    rm_pool = rms + (["rm"] if use_sym_rm else [])
+    lines.append(f"(declare-const x {fp_sort})")
+    lines.append(f"(declare-const y {fp_sort})")
+    lines.append(f"(declare-const z {fp_sort})")
+    lines.append(f"(declare-const bx (_ BitVec {w}))")
+    fp_vars = ["x", "y", "z"]
+
+    def pick_rm() -> str:
+        return rng.choice(rm_pool)
+
+    def gen_fp_expr(depth: int, allow_heavy: bool = True) -> str:
+        if depth <= 0 or rng.random() < 0.4:
+            return rng.choice(fp_vars) if rng.random() < 0.65 else fp_lit(eb, sb)
+        ops = ["fp.abs", "fp.neg", "fp.min", "fp.max", "fp.add", "fp.sub"]
+        if allow_heavy:
+            ops += ["fp.mul", "fp.fma", "fp.div", "fp.sqrt", "fp.roundToIntegral"]
+        if rng.random() < 0.2:
+            ops += ["to_fp_bv", "to_fp_sbv", "to_fp_ubv", "to_fp_fp", "ite"]
+        op = rng.choice(ops)
+        if op in ("fp.abs", "fp.neg"):
+            return f"({op} {gen_fp_expr(depth - 1, allow_heavy)})"
+        if op in ("fp.min", "fp.max"):
+            return f"({op} {gen_fp_expr(depth - 1, allow_heavy)} {gen_fp_expr(depth - 1, allow_heavy)})"
+        if op in ("fp.add", "fp.sub", "fp.mul", "fp.div"):
+            return f"({op} {pick_rm()} {gen_fp_expr(depth - 1, False)} {gen_fp_expr(depth - 1, False)})"
+        if op == "fp.fma":
+            return (
+                f"(fp.fma {pick_rm()} {gen_fp_expr(depth - 1, False)} "
+                f"{gen_fp_expr(depth - 1, False)} {gen_fp_expr(depth - 1, False)})"
+            )
+        if op in ("fp.sqrt", "fp.roundToIntegral"):
+            return f"({op} {pick_rm()} {gen_fp_expr(depth - 1, False)})"
+        if op == "to_fp_bv":
+            return f"((_ to_fp {eb} {sb}) bx)"
+        if op == "to_fp_sbv":
+            return f"((_ to_fp {eb} {sb}) {pick_rm()} bx)"
+        if op == "to_fp_ubv":
+            return f"((_ to_fp_unsigned {eb} {sb}) {pick_rm()} bx)"
+        if op == "to_fp_fp":
+            oeb, osb = rng.choice([(3, 4), (4, 5), (5, 7)])
+            return f"((_ to_fp {eb} {sb}) {pick_rm()} {fp_lit(oeb, osb)})"
+        return f"(ite {gen_fp_pred(depth - 1, False)} {gen_fp_expr(depth - 1, False)} {gen_fp_expr(depth - 1, False)})"
+
+    def gen_fp_pred(depth: int, allow_heavy: bool = True) -> str:
+        choice = rng.randrange(7)
+        if choice == 0:
+            p = rng.choice([
+                "fp.isNormal", "fp.isSubnormal", "fp.isZero",
+                "fp.isInfinite", "fp.isNaN", "fp.isNegative", "fp.isPositive",
+            ])
+            return f"({p} {gen_fp_expr(depth, allow_heavy)})"
+        if choice == 1:
+            p = rng.choice(["fp.eq", "fp.lt", "fp.leq", "fp.gt", "fp.geq"])
+            return f"({p} {gen_fp_expr(depth, allow_heavy)} {gen_fp_expr(depth, allow_heavy)})"
+        if choice == 2:
+            return f"(= {gen_fp_expr(depth, allow_heavy)} {gen_fp_expr(depth, allow_heavy)})"
+        if choice == 3:
+            return f"(= (fp.to_ieee_bv {gen_fp_expr(depth, False)}) bx)"
+        if choice == 4:
+            m = rng.choice([4, 6, 8])
+            op = rng.choice(["fp.to_ubv", "fp.to_sbv"])
+            v = rng.getrandbits(m)
+            return f"(= ((_ {op} {m}) {pick_rm()} {gen_fp_expr(depth, False)}) #b{v:0{m}b})"
+        if choice == 5:
+            return f"(not {gen_fp_pred(max(0, depth - 1), False)})"
+        return f"({rng.choice(['and', 'or'])} {gen_fp_pred(max(0, depth - 1), False)} {gen_fp_pred(max(0, depth - 1), False)})"
+
+    allow_heavy = (eb <= 5 and sb <= 11)
+    if family == 6:
+        # Float32 targeted fast identities & conversions + edge cases
+        lines.append(f"(assert (= x {fp_lit(eb, sb)}))")
+        lines.append(f"(assert (= y {fp_lit(eb, sb)}))")
+        lines.append(f"(assert {gen_fp_pred(1, True)})")
+        lines.append(f"(assert {gen_fp_pred(1, False)})")
+        lines.append("(check-sat)")
+        return f"fp32_{idx}", "\n".join(lines) + "\n", True
+
+    if family == 7:
+        # Incremental push/pop with FP
+        lines.append(f"(assert {gen_fp_pred(1, allow_heavy)})")
+        lines.append("(check-sat)")
+        lines.append("(push 1)")
+        lines.append(f"(assert {gen_fp_pred(1, allow_heavy)})")
+        lines.append("(check-sat)")
+        lines.append("(pop 1)")
+        lines.append(f"(assert {gen_fp_pred(1, allow_heavy)})")
+        lines.append("(check-sat)")
+        return f"fp_inc_{idx}", "\n".join(lines) + "\n", False
+
+    # General randomized QF_FPBV formula
+    n_asserts = rng.randint(2, 4)
+    for _ in range(n_asserts):
+        lines.append(f"(assert {gen_fp_pred(1, allow_heavy)})")
+    lines.append("(check-sat)")
+    return f"fp_{eb}_{sb}_{idx}", "\n".join(lines) + "\n", True
+
+
+def run_fp_mode(args: argparse.Namespace, z3_path: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_fp_script(rng, i) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    sat_cnt = 0
+    unsat_cnt = 0
+    unk_cnt = 0
+    soundness_bugs = 0
+    model_bugs = 0
+    errors = 0
+    total_u_ms = 0.0
+    total_z_ms = 0.0
+
+    def eval_one(item: Tuple[str, str, bool]):
+        name, script, check_model = item
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+        z_st, z_out, z_ms, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        if z_rc != 0 or "(error" in z_out:
+            return name, script, u_st, u_out, u_ms, u_rc, ["z3_err:" + z_out.strip()[:60]], z_ms, z_rc, False
+        model_ok = True
+        if check_model and u_rc == 0 and u_st == ["sat"]:
+            m_st, m_out, _, m_rc = run_smt_script(
+                unown_cmd, script + "(get-model)\n", args.timeout
+            )
+            if m_rc != 0 or m_st != ["sat"]:
+                model_ok = False
+            else:
+                model_ok = verify_bv_model_with_z3(z3_path, script, m_out, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, z_rc, model_ok
+
+    t_wall0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = [ex.submit(eval_one, item) for item in cases]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, _z_rc, model_ok = fut.result()
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+
+            if u_rc != 0 or len(u_st) != len(z_st) or any(s not in ("sat", "unsat", "unknown") for s in u_st):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[ERROR        ] {name}: unown={u_st} (rc={u_rc}, out={u_out.strip()[:80]!r}) "
+                    f"vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                errors += 1
+            elif any(
+                u in ("sat", "unsat") and z in ("sat", "unsat") and u != z
+                for u, z in zip(u_st, z_st)
+            ):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[SOUNDNESS-BUG] {name}: unown={u_st} vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                soundness_bugs += 1
+            elif not model_ok:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[MODEL-BUG    ] {name}: Z3 rejected Unown's QF_FP get-model -> saved {path}",
+                    flush=True,
+                )
+                model_bugs += 1
+            else:
+                sat_cnt += sum(1 for s in u_st if s == "sat")
+                unsat_cnt += sum(1 for s in u_st if s == "unsat")
+                unk_cnt += sum(1 for s in u_st if s == "unknown")
+
+            if args.verbose or (done % 500 == 0 and done < len(cases)):
+                print(
+                    f"# progress: {done}/{len(cases)} (sat={sat_cnt}, unsat={unsat_cnt}, unk={unk_cnt}, "
+                    f"bugs={soundness_bugs + model_bugs}, errs={errors})",
+                    flush=True,
+                )
+
+    wall_s = time.monotonic() - t_wall0
+    n = max(1, len(cases))
+    print(
+        f"# vapor QF_FP summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat, {unk_cnt} unk), "
+        f"{soundness_bugs} soundness_bugs, {model_bugs} model_bugs, {errors} errors | "
+        f"wall={wall_s:.2f}s | avg unown={total_u_ms / n:.2f}ms vs z3={total_z_ms / n:.2f}ms"
+    )
+    return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
+
+
 def run_sat_mode(args: argparse.Namespace, z3_path: str) -> int:
     cases = build_sat_corpus(args.count, args.seed)
     unown_cmd = [args.unown, "--dimacs", "-in"]
@@ -3356,7 +3592,7 @@ def run_smt_mode(args: argparse.Namespace, z3_path: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia", "fp"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
@@ -3389,6 +3625,8 @@ def main() -> int:
         return run_nla_mode(args, z3_path, "nra")
     if args.mode == "nia":
         return run_nla_mode(args, z3_path, "nia")
+    if args.mode == "fp":
+        return run_fp_mode(args, z3_path)
     return run_smt_mode(args, z3_path)
 
 

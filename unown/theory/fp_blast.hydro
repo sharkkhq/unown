@@ -1,0 +1,3430 @@
+// unown/theory/fp_blast.hydro — Layer 1: Exact SymFPU-Style IEEE-754 Bit-Blaster
+// Covers arbitrary (_ FloatingPoint eb sb) formats (eb >= 2, sb >= 2) and all 5 rounding modes
+// (RNE, RNA, RTP, RTN, RTZ) with exact single rounding, subnormals, signed zeros, canonical NaN,
+// and SMT-LIB 2.6 unspecified choice bits for fp.min/max(+0,-0), fp.to_ieee_bv(NaN) & to_ubv/sbv.
+// Reuses bv_blast.hydro constant-folding SAT gates & DRAT logger.
+// Zero OS syscalls, zero global mutable state, zero artificial limits, zero leaks.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/theory/bv_blast.asm" as bvb
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const LIT_TRUE: u32 = 0
+const LIT_FALSE: u32 = 1
+
+// Unpacked normalized IEEE-754 float (transient SAT literal vectors)
+struct FpUnpacked
+	is_nan:  u32
+	is_inf:  u32
+	is_zero: u32
+	sign:    u32
+	eb:      u32
+	sb:      u32
+	ew:      u32
+	_pad:    u32
+	exp:     u64 // *u32 (signed 2's complement, width ew)
+	sig:     u64 // *u32 (normalized width sb, sig[sb-1] == 1 when finite nonzero)
+end
+
+// Compact rounding-mode one-hot flags
+struct RmFlags
+	rne: u32
+	rna: u32
+	rtp: u32
+	rtn: u32
+	rtz: u32
+	_p:  u32
+end
+
+// Packed arguments for _fp_round to stay <= 6 Hydro params
+struct RoundArgs
+	rm:      u64 // *const RmFlags
+	sig_ext: u64 // *const u32 (width sb + 2: [S, G, sig[0..sb-1]])
+	exp:     u64 // *const u32 (signed width ew)
+	sign:    u32
+	eb:      u32
+	sb:      u32
+	ew:      u32
+end
+
+// Packed operands for shared exact add/sub/fma core
+struct AddCoreArgs
+	rm:      u64 // *const RmFlags
+	exp1:    u64 // *const u32 (signed width ew)
+	sig1:    u64 // *const u32 (width w_sig, sig1[w_sig-1] == 1)
+	exp2:    u64 // *const u32 (signed width ew)
+	sig2:    u64 // *const u32 (width w_sig, sig2[w_sig-1] == 1)
+	sign1:   u32
+	sign2:   u32
+	w_sig:   u32
+	eb:      u32
+	sb:      u32
+	ew:      u32
+	_pad:    u32
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_bytes(a: *seg.SegAlloc, old: *u8, old_cap: u32, req: u32, elem_sz: usize): (*u8, u32)
+	if req <= old_cap then
+		return old, old_cap
+	end
+	if req > MAX_ITEMS then
+		return 0 as *u8, old_cap
+	end
+	local ncap = old_cap
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < req do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = req
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, old, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return 0 as *u8, old_cap
+	end
+	return np, ncap
+end
+
+// ============================================================================
+// Lifecycle, Scopes & Per-Sort Unspecified Choice Bits
+// ============================================================================
+
+export function init(fp: *abi.FpState, alloc: *seg.SegAlloc, actx: *const abi.AstContext, sctx: *abi.SatSolver, bv: *abi.BvState): bool
+	_zero(fp as *u8, sizeof(abi.FpState))
+	fp.*.alloc = alloc as u64
+	fp.*.ast = actx as u64
+	fp.*.sat = sctx as u64
+	fp.*.bv = bv as u64
+	return true
+end
+
+export function destroy(fp: *abi.FpState)
+	if (fp as u64) == 0 then
+		return
+	end
+	local a = fp.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	seg.seg_free(a, fp.*.choices as *u8)
+	seg.seg_free(a, fp.*.fallbacks as *u8)
+	seg.seg_free(a, fp.*.scopes as *u8)
+	_zero(fp as *u8, sizeof(abi.FpState))
+end
+
+export function reset(fp: *abi.FpState)
+	fp.*.choices_len = 0
+	fp.*.fallbacks_len = 0
+	fp.*.scopes_len = 0
+	fp.*.oom = 0
+	fp.*.unsupported = 0
+end
+
+export function push(fp: *abi.FpState): bool
+	if fp.*.oom ~= 0 then
+		return false
+	end
+	local a = fp.*.alloc as *seg.SegAlloc
+	local np, nc = _grow_bytes(a, fp.*.scopes as *u8, fp.*.scopes_cap, fp.*.scopes_len + 1, sizeof(abi.FpScope))
+	if (np as u64) == 0 then
+		fp.*.oom = 1
+		return false
+	end
+	fp.*.scopes = np as u64
+	fp.*.scopes_cap = nc
+	local sc = np as *abi.FpScope
+	local idx = fp.*.scopes_len
+	sc[idx].choices_len = fp.*.choices_len
+	sc[idx].fallbacks_len = fp.*.fallbacks_len
+	sc[idx].unsupported = fp.*.unsupported
+	fp.*.scopes_len = idx + 1
+	return true
+end
+
+export function pop(fp: *abi.FpState)
+	if fp.*.scopes_len == 0 then
+		return
+	end
+	fp.*.scopes_len = fp.*.scopes_len - 1
+	local sc = (fp.*.scopes as *const abi.FpScope)[fp.*.scopes_len]
+	fp.*.choices_len = sc.choices_len
+	fp.*.fallbacks_len = sc.fallbacks_len
+	fp.*.unsupported = sc.unsupported
+end
+
+function _get_sort_choice(fp: *abi.FpState, sid: u32, eb: u32, sb: u32): *abi.FpSortChoice
+	local cs = fp.*.choices as *abi.FpSortChoice
+	local i: u32 = 0
+	while i < fp.*.choices_len do
+		if cs[i].sort_id == sid then
+			return &cs[i]
+		end
+		i = i + 1
+	end
+	local a = fp.*.alloc as *seg.SegAlloc
+	local np, nc = _grow_bytes(a, fp.*.choices as *u8, fp.*.choices_cap, fp.*.choices_len + 1, sizeof(abi.FpSortChoice))
+	if (np as u64) == 0 then
+		fp.*.oom = 1
+		return 0 as *abi.FpSortChoice
+	end
+	fp.*.choices = np as u64
+	fp.*.choices_cap = nc
+	cs = np as *abi.FpSortChoice
+	local idx = fp.*.choices_len
+	local bv = fp.*.bv as *abi.BvState
+	local l1 = bvb.new_lit(bv)
+	local l2 = bvb.new_lit(bv)
+	local l3 = bvb.new_lit(bv)
+	local l4 = bvb.new_lit(bv)
+	if (l1 == abi.LIT_NONE) or (l2 == abi.LIT_NONE) or (l3 == abi.LIT_NONE) or (l4 == abi.LIT_NONE) then
+		fp.*.oom = 1
+		return 0 as *abi.FpSortChoice
+	end
+	local w = eb + sb
+	local sw = sb - 1
+	local noff = bvb.alloc_fresh_pool_bits(bv, w)
+	if noff == abi.ID_NONE then
+		fp.*.oom = 1
+		return 0 as *abi.FpSortChoice
+	end
+	// Constrain fp.to_ieee_bv(NaN) bits to be a valid IEEE-754 NaN pattern: exp == all-1s AND sig != 0!
+	local nan_p = &(bv.*.bits_pool as *const u32)[noff]
+	local u1: [1]u32
+	local ei: u32 = 0
+	while ei < eb do
+		u1[0] = nan_p[sw + ei]
+		if not bvb.add_clause(bv, &u1[0], 1) then
+			fp.*.oom = 1
+			return 0 as *abi.FpSortChoice
+		end
+		ei = ei + 1
+	end
+	if not bvb.add_clause(bv, nan_p, sw) then
+		fp.*.oom = 1
+		return 0 as *abi.FpSortChoice
+	end
+	cs[idx].sort_id = sid
+	cs[idx].eb = eb
+	cs[idx].sb = sb
+	cs[idx].min_pn_lit = l1
+	cs[idx].min_np_lit = l2
+	cs[idx].max_pn_lit = l3
+	cs[idx].max_np_lit = l4
+	cs[idx].nan_bv_off = noff
+	fp.*.choices_len = idx + 1
+	return &cs[idx]
+end
+
+function _record_conv_fallback(fp: *abi.FpState, tid: u32, bits_off: u32, w: u32): bool
+	local a = fp.*.alloc as *seg.SegAlloc
+	local actx = fp.*.ast as *const abi.AstContext
+	local bv = fp.*.bv as *abi.BvState
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local rm_tid = targs[nd.args_off]
+	local src_tid = targs[nd.args_off + 1]
+	local src_sort = (actx.*.terms as *const abi.TermNode)[src_tid].sort
+	local eb, sb = _fp_sort_eb_sb(actx, src_sort)
+	local fp_w = eb + sb
+
+	// Ackermann functional congruence across all prior fallbacks with matching (op, width, src_sort):
+	//   (rm_i == rm_j) /\ (src_i == src_j) => (fb_i == fb_j)!
+	local j: u32 = 0
+	while j < fp.*.fallbacks_len do
+		local prev = (fp.*.fallbacks as *const abi.FpConvFallback)[j]
+		if (prev.op == nd.aux) and (prev.width == w) and (prev.src_sort == src_sort) then
+			local rm_eq = bvb.blast_eq(bv, rm_tid, prev.rm_tid, 3)
+			local src_eq = bvb.blast_eq(bv, src_tid, prev.src_tid, fp_w)
+			if (rm_eq == abi.LIT_NONE) or (src_eq == abi.LIT_NONE) then
+				fp.*.oom = 1
+				return false
+			end
+			local same_in = bvb.mk_and(bv, rm_eq, src_eq)
+			if same_in == abi.LIT_NONE then
+				fp.*.oom = 1
+				return false
+			end
+			local pool = bv.*.bits_pool as *const u32
+			local c3: [3]u32
+			c3[0] = same_in ^ 1
+			local bi: u32 = 0
+			while bi < w do
+				local li = pool[bits_off + bi]
+				local lj = pool[prev.bits_off + bi]
+				c3[1] = li ^ 1
+				c3[2] = lj
+				if not bvb.add_clause(bv, &c3[0], 3) then
+					fp.*.oom = 1
+					return false
+				end
+				c3[1] = li
+				c3[2] = lj ^ 1
+				if not bvb.add_clause(bv, &c3[0], 3) then
+					fp.*.oom = 1
+					return false
+				end
+				bi = bi + 1
+			end
+		end
+		j = j + 1
+	end
+
+	local np, nc = _grow_bytes(a, fp.*.fallbacks as *u8, fp.*.fallbacks_cap, fp.*.fallbacks_len + 1, sizeof(abi.FpConvFallback))
+	if (np as u64) == 0 then
+		fp.*.oom = 1
+		return false
+	end
+	fp.*.fallbacks = np as u64
+	fp.*.fallbacks_cap = nc
+	local fb = np as *abi.FpConvFallback
+	local idx = fp.*.fallbacks_len
+	fb[idx].term_id = tid
+	fb[idx].bits_off = bits_off
+	fb[idx].width = w
+	fb[idx].op = nd.aux
+	fb[idx].src_sort = src_sort
+	fb[idx].rm_tid = rm_tid
+	fb[idx].src_tid = src_tid
+	fb[idx]._pad = 0
+	fp.*.fallbacks_len = idx + 1
+	return true
+end
+
+// ============================================================================
+// Low-Level Bit-Vector Circuit Helpers (Over BvState)
+// ============================================================================
+
+function _fp_sort_eb_sb(actx: *const abi.AstContext, sid: u32): (u32, u32)
+	if sid >= actx.*.sorts_len then
+		return 0, 0
+	end
+	local nd = (actx.*.sorts as *const abi.SortNode)[sid]
+	if (nd.kind ~= abi.SORT_FP) or (nd.param0 < 2) or (nd.param1 < 2) then
+		return 0, 0
+	end
+	return nd.param0, nd.param1
+end
+
+function _bits_needed(n: u32): u32
+	local b: u32 = 1
+	local v = n
+	while v > 1 do
+		v = v >> 1
+		b = b + 1
+	end
+	return b
+end
+
+// Safe signed exponent width ew: large enough to represent [-bias - sb - 4, +2*bias + 4] without overflow!
+function _calc_ew(eb: u32, sb: u32): u32
+	local ew = eb + 3
+	local min_sb = _bits_needed(sb + 16) + 3
+	if min_sb > ew then
+		ew = min_sb
+	end
+	return ew
+end
+
+function _fill_const_u64(dst: *u32, w: u32, val: u64)
+	local i: u32 = 0
+	while i < w do
+		if (i < 64) and (((val >> (i as u64)) & 1) ~= 0) then
+			dst[i] = LIT_TRUE
+		else
+			dst[i] = LIT_FALSE
+		end
+		i = i + 1
+	end
+end
+
+// Fill bias = 2^(eb - 1) - 1 (exact for arbitrary eb, even eb > 64!)
+function _fill_bias(dst: *u32, w: u32, eb: u32)
+	local i: u32 = 0
+	while i < w do
+		if i < (eb - 1) then
+			dst[i] = LIT_TRUE
+		else
+			dst[i] = LIT_FALSE
+		end
+		i = i + 1
+	end
+end
+
+// Fill e_min = 1 - bias = -(2^(eb - 1) - 2) in w-bit 2's complement (w > eb)
+// Notice: -bias = ~(2^(eb-1)-1) + 1; 1 - bias = -(2^(eb-1) - 2) = bits [0]=0, [1..eb-2]=0, [eb-1..w-1]=1, +2!
+// Even simpler: compute 0 - (bias - 1) = 0 - (2^(eb-1) - 2)!
+// Bit pattern of -(2^(eb-1) - 2):
+//   eb == 2: bias = 1, 1 - bias = 0 -> all 0s!
+//   eb >= 3: 2^(eb-1) - 2 has bits [1..eb-2] = 1, bit 0 = 0; two's complement is bit [0]=0, [1]=1, [2..eb-2]=0, [eb-1..w-1]=1!
+//   Verify eb=3: bias=3, 1-bias=-2 = ...11110 (bit 0=0, bit 1=1, bit 2..=1). Check!
+//   Verify eb=5: bias=15, 1-bias=-14 = ...110010 (bit 0=0, bit 1=1, bit 2=0, bit 3=0, bit 4..=1 => -16+2 = -14). Check!
+//   Verify eb=8: bias=127, 1-bias=-126 = ...10000010 (-128+2 = -126). Check!
+function _fill_emin(dst: *u32, w: u32, eb: u32)
+	local i: u32 = 0
+	if eb == 2 then
+		while i < w do
+			dst[i] = LIT_FALSE
+			i = i + 1
+		end
+		return
+	end
+	while i < w do
+		if i == 0 then
+			dst[i] = LIT_FALSE
+		elseif i == 1 then
+			dst[i] = LIT_TRUE
+		elseif i < (eb - 1) then
+			dst[i] = LIT_FALSE
+		else
+			dst[i] = LIT_TRUE
+		end
+		i = i + 1
+	end
+end
+
+function _vec_is_ones(bv: *abi.BvState, a: *const u32, w: u32): u32
+	return bvb.mk_and_vec(bv, a, w)
+end
+
+function _vec_or_all(bv: *abi.BvState, a: *const u32, w: u32): u32
+	local z = bvb.vec_is_zero(bv, a, w)
+	if z == abi.LIT_NONE then
+		return abi.LIT_NONE
+	end
+	return z ^ 1
+end
+
+// Fill canonical quiet-NaN bit vector: sgn=0, exp=all-1s, sig[sw-1]=1, sig[0..sw-2]=0
+function _fill_canon_nan(dst: *u32, eb: u32, sb: u32)
+	local sw = sb - 1
+	local i: u32 = 0
+	while i < (sw - 1) do
+		dst[i] = LIT_FALSE
+		i = i + 1
+	end
+	dst[sw - 1] = LIT_TRUE
+	i = 0
+	while i < eb do
+		dst[sw + i] = LIT_TRUE
+		i = i + 1
+	end
+	dst[sw + eb] = LIT_FALSE
+end
+
+// Decode 3-bit RM vector into one-hot RmFlags
+function _decode_rm(bv: *abi.BvState, rm_bits: *const u32, out: *RmFlags): bool
+	local r0 = rm_bits[0]
+	local r1 = rm_bits[1]
+	local r2 = rm_bits[2]
+	local n0 = r0 ^ 1
+	local n1 = r1 ^ 1
+	local n2 = r2 ^ 1
+	// 0: 000, 1: 001, 2: 010, 3: 011, 4: 100
+	local a01 = bvb.mk_and(bv, n0, n1)
+	local a10 = bvb.mk_and(bv, r0, n1)
+	local a02 = bvb.mk_and(bv, n0, r1)
+	local a11 = bvb.mk_and(bv, r0, r1)
+	if (a01 == abi.LIT_NONE) or (a10 == abi.LIT_NONE) or (a02 == abi.LIT_NONE) or (a11 == abi.LIT_NONE) then
+		return false
+	end
+	out.*.rne = bvb.mk_and(bv, n2, a01)
+	out.*.rna = bvb.mk_and(bv, n2, a10)
+	out.*.rtp = bvb.mk_and(bv, n2, a02)
+	out.*.rtn = bvb.mk_and(bv, n2, a11)
+	out.*.rtz = bvb.mk_and(bv, r2, a01)
+	out.*._p = 0
+	return (out.*.rne ~= abi.LIT_NONE) and (out.*.rna ~= abi.LIT_NONE) and (out.*.rtp ~= abi.LIT_NONE) and (out.*.rtn ~= abi.LIT_NONE) and (out.*.rtz ~= abi.LIT_NONE)
+end
+
+// Count leading zeros of `a[0..w-1]` (MSB = a[w-1]) into `out_lz[0..ew-1]` (unsigned value in 0..w).
+function _vec_clz(bv: *abi.BvState, a: *const u32, w: u32, out_lz: *u32, ew: u32): bool
+	local al = bv.*.alloc as *seg.SegAlloc
+	local cur_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local cval_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	if ((cur_ptr as u64) == 0) or ((cval_ptr as u64) == 0) then
+		seg.seg_free(al, cur_ptr)
+		seg.seg_free(al, cval_ptr)
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, cur_ptr)
+	defer seg.seg_free(al, cval_ptr)
+	local cur = cur_ptr as *u32
+	local cval = cval_ptr as *u32
+	// Start from LSB to MSB: if bit i is 1, lz = (w - 1 - i)!
+	_fill_const_u64(cur, ew, w as u64)
+	local i: u32 = 0
+	while i < w do
+		_fill_const_u64(cval, ew, (w - 1 - i) as u64)
+		if not bvb.vec_ite(bv, a[i], cval, cur, ew, out_lz) then
+			return false
+		end
+		local k: u32 = 0
+		while k < ew do
+			cur[k] = out_lz[k]
+			k = k + 1
+		end
+		i = i + 1
+	end
+	local k: u32 = 0
+	while k < ew do
+		out_lz[k] = cur[k]
+		k = k + 1
+	end
+	return true
+end
+
+// O(w log w) barrel left shift of `a[0..w-1]` by unsigned `sh[0..sh_w-1]` into `out[0..w-1]`.
+function _barrel_shl(bv: *abi.BvState, a: *const u32, w: u32, sh: *const u32, sh_w: u32, out: *u32): bool
+	local al = bv.*.alloc as *seg.SegAlloc
+	local cur_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local nxt_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((cur_ptr as u64) == 0) or ((nxt_ptr as u64) == 0) then
+		seg.seg_free(al, cur_ptr)
+		seg.seg_free(al, nxt_ptr)
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, cur_ptr)
+	defer seg.seg_free(al, nxt_ptr)
+	local cur = cur_ptr as *u32
+	local nxt = nxt_ptr as *u32
+	local i: u32 = 0
+	while i < w do
+		cur[i] = a[i]
+		i = i + 1
+	end
+	local max_s = _bits_needed(w) + 1
+	if max_s > sh_w then
+		max_s = sh_w
+	end
+	local s: u32 = 0
+	while s < max_s do
+		local dist: u32 = (1 as u32) << s
+		local sb = sh[s]
+		if sb ~= LIT_FALSE then
+			i = 0
+			while i < w do
+				local shifted = LIT_FALSE
+				if i >= dist then
+					shifted = cur[i - dist]
+				end
+				local v = bvb.mk_ite(bv, sb, shifted, cur[i])
+				if v == abi.LIT_NONE then
+					return false
+				end
+				nxt[i] = v
+				i = i + 1
+			end
+			i = 0
+			while i < w do
+				cur[i] = nxt[i]
+				i = i + 1
+			end
+		end
+		s = s + 1
+	end
+	// If any higher shift bit >= max_s is 1, zero out!
+	local hi_any = LIT_FALSE
+	while s < sh_w do
+		hi_any = bvb.mk_or(bv, hi_any, sh[s])
+		if hi_any == abi.LIT_NONE then
+			return false
+		end
+		s = s + 1
+	end
+	i = 0
+	while i < w do
+		local v = bvb.mk_ite(bv, hi_any, LIT_FALSE, cur[i])
+		if v == abi.LIT_NONE then
+			return false
+		end
+		out[i] = v
+		i = i + 1
+	end
+	return true
+end
+
+// O(w log w) barrel right shift of `a[0..w-1]` by unsigned `sh[0..sh_w-1]` into `out[0..w-1]`,
+// returning sticky bit = OR of ALL shifted-out bits!
+function _barrel_rshr_sticky(bv: *abi.BvState, a: *const u32, w: u32, sh: *const u32, sh_w: u32, out: *u32): u32
+	local al = bv.*.alloc as *seg.SegAlloc
+	local cur_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local nxt_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((cur_ptr as u64) == 0) or ((nxt_ptr as u64) == 0) then
+		seg.seg_free(al, cur_ptr)
+		seg.seg_free(al, nxt_ptr)
+		bv.*.oom = 1
+		return abi.LIT_NONE
+	end
+	defer seg.seg_free(al, cur_ptr)
+	defer seg.seg_free(al, nxt_ptr)
+	local cur = cur_ptr as *u32
+	local nxt = nxt_ptr as *u32
+	local i: u32 = 0
+	while i < w do
+		cur[i] = a[i]
+		i = i + 1
+	end
+	local sticky = LIT_FALSE
+	local max_s = _bits_needed(w) + 1
+	if max_s > sh_w then
+		max_s = sh_w
+	end
+	local s: u32 = 0
+	while s < max_s do
+		local dist: u32 = (1 as u32) << s
+		local sb = sh[s]
+		if sb ~= LIT_FALSE then
+			local lim = dist
+			if lim > w then
+				lim = w
+			end
+			local drop = _vec_or_all(bv, cur, lim)
+			if drop == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			local add_st = bvb.mk_and(bv, sb, drop)
+			if add_st == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			sticky = bvb.mk_or(bv, sticky, add_st)
+			if sticky == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			i = 0
+			while i < w do
+				local shifted = LIT_FALSE
+				if (i + dist) < w then
+					shifted = cur[i + dist]
+				end
+				local v = bvb.mk_ite(bv, sb, shifted, cur[i])
+				if v == abi.LIT_NONE then
+					return abi.LIT_NONE
+				end
+				nxt[i] = v
+				i = i + 1
+			end
+			i = 0
+			while i < w do
+				cur[i] = nxt[i]
+				i = i + 1
+			end
+		end
+		s = s + 1
+	end
+	local hi_any = LIT_FALSE
+	while s < sh_w do
+		hi_any = bvb.mk_or(bv, hi_any, sh[s])
+		if hi_any == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		s = s + 1
+	end
+	if hi_any ~= LIT_FALSE then
+		local rem_any = _vec_or_all(bv, cur, w)
+		if rem_any == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		local add_st = bvb.mk_and(bv, hi_any, rem_any)
+		if add_st == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		sticky = bvb.mk_or(bv, sticky, add_st)
+		if sticky == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+	end
+	i = 0
+	while i < w do
+		local v = bvb.mk_ite(bv, hi_any, LIT_FALSE, cur[i])
+		if v == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		out[i] = v
+		i = i + 1
+	end
+	return sticky
+end
+
+// ============================================================================
+// Unpack & Shared Exact IEEE-754 Rounder (SymFPU Core)
+// ============================================================================
+
+function _unpacked_free(a: *seg.SegAlloc, u: *FpUnpacked)
+	seg.seg_free(a, u.*.exp as *u8)
+	seg.seg_free(a, u.*.sig as *u8)
+	u.*.exp = 0
+	u.*.sig = 0
+end
+
+function _fp_unpack(bv: *abi.BvState, bits: *const u32, eb: u32, sb: u32, ew: u32, out: *FpUnpacked): bool
+	local al = bv.*.alloc as *seg.SegAlloc
+	local sw = sb - 1
+	local exp_bits = &bits[sw]
+	local sig_bits = bits
+	local sgn = bits[sw + eb]
+
+	local exp_z = bvb.vec_is_zero(bv, exp_bits, eb)
+	local exp_1 = _vec_is_ones(bv, exp_bits, eb)
+	local sig_z = bvb.vec_is_zero(bv, sig_bits, sw)
+	if (exp_z == abi.LIT_NONE) or (exp_1 == abi.LIT_NONE) or (sig_z == abi.LIT_NONE) then
+		return false
+	end
+	local is_nan = bvb.mk_and(bv, exp_1, sig_z ^ 1)
+	local is_inf = bvb.mk_and(bv, exp_1, sig_z)
+	local is_zero = bvb.mk_and(bv, exp_z, sig_z)
+	local is_sub = bvb.mk_and(bv, exp_z, sig_z ^ 1)
+	if (is_nan == abi.LIT_NONE) or (is_inf == abi.LIT_NONE) or (is_zero == abi.LIT_NONE) or (is_sub == abi.LIT_NONE) then
+		return false
+	end
+
+	local exp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sig_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	if ((exp_ptr as u64) == 0) or ((sig_ptr as u64) == 0) then
+		seg.seg_free(al, exp_ptr)
+		seg.seg_free(al, sig_ptr)
+		bv.*.oom = 1
+		return false
+	end
+	out.*.is_nan = is_nan
+	out.*.is_inf = is_inf
+	out.*.is_zero = is_zero
+	out.*.sign = sgn
+	out.*.eb = eb
+	out.*.sb = sb
+	out.*.ew = ew
+	out.*._pad = 0
+	out.*.exp = exp_ptr as u64
+	out.*.sig = sig_ptr as u64
+
+	// Scratch buffers for normal & subnormal exponent/significand
+	local nexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local bias_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local emin_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local lz_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local nsig_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	local ssig_in_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	local ssig_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	if ((nexp_ptr as u64) == 0) or ((sexp_ptr as u64) == 0) or ((bias_ptr as u64) == 0) or ((emin_ptr as u64) == 0) or ((lz_ptr as u64) == 0) or ((nsig_ptr as u64) == 0) or ((ssig_in_ptr as u64) == 0) or ((ssig_ptr as u64) == 0) then
+		seg.seg_free(al, nexp_ptr)
+		seg.seg_free(al, sexp_ptr)
+		seg.seg_free(al, bias_ptr)
+		seg.seg_free(al, emin_ptr)
+		seg.seg_free(al, lz_ptr)
+		seg.seg_free(al, nsig_ptr)
+		seg.seg_free(al, ssig_in_ptr)
+		seg.seg_free(al, ssig_ptr)
+		_unpacked_free(al, out)
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, nexp_ptr)
+	defer seg.seg_free(al, sexp_ptr)
+	defer seg.seg_free(al, bias_ptr)
+	defer seg.seg_free(al, emin_ptr)
+	defer seg.seg_free(al, lz_ptr)
+	defer seg.seg_free(al, nsig_ptr)
+	defer seg.seg_free(al, ssig_in_ptr)
+	defer seg.seg_free(al, ssig_ptr)
+
+	local nexp = nexp_ptr as *u32
+	local sexp = sexp_ptr as *u32
+	local bias = bias_ptr as *u32
+	local emin = emin_ptr as *u32
+	local lz = lz_ptr as *u32
+	local nsig = nsig_ptr as *u32
+	local ssig_in = ssig_in_ptr as *u32
+	local ssig = ssig_ptr as *u32
+
+	// Normal: nexp = zext(exp_bits) - bias, nsig = {1, sig_bits}
+	_fill_bias(bias, ew, eb)
+	local i: u32 = 0
+	while i < ew do
+		if i < eb then
+			nexp[i] = exp_bits[i]
+		else
+			nexp[i] = LIT_FALSE
+		end
+		i = i + 1
+	end
+	if bvb.vec_sub(bv, nexp, bias, ew, nexp) == abi.LIT_NONE then
+		_unpacked_free(al, out)
+		return false
+	end
+	i = 0
+	while i < sw do
+		nsig[i] = sig_bits[i]
+		ssig_in[i] = sig_bits[i]
+		i = i + 1
+	end
+	nsig[sw] = LIT_TRUE
+	ssig_in[sw] = LIT_FALSE
+
+	// Subnormal: count lz of ssig_in[0..sb-1] (leading 0 at bit sw means lz >= 1!),
+	// shift left by lz so bit sw == 1, sexp = emin - lz!
+	if not _vec_clz(bv, ssig_in, sb, lz, ew) then
+		_unpacked_free(al, out)
+		return false
+	end
+	if not _barrel_shl(bv, ssig_in, sb, lz, ew, ssig) then
+		_unpacked_free(al, out)
+		return false
+	end
+	_fill_emin(emin, ew, eb)
+	if bvb.vec_sub(bv, emin, lz, ew, sexp) == abi.LIT_NONE then
+		_unpacked_free(al, out)
+		return false
+	end
+
+	if (not bvb.vec_ite(bv, is_sub, sexp, nexp, ew, exp_ptr as *u32)) or (not bvb.vec_ite(bv, is_sub, ssig, nsig, sb, sig_ptr as *u32)) then
+		_unpacked_free(al, out)
+		return false
+	end
+	return true
+end
+
+// Shared Exact IEEE-754 Rounder & Packer!
+// Input: sig_ext[0..sb+1] = [S, G, sig[0..sb-1]] with sig[sb-1] == 1, signed exp[0..ew-1].
+// Output: out_bits[0..eb+sb-1] = packed IEEE-754 float (handles subnormal underflow, rounding carry, overflow!).
+function _fp_round(bv: *abi.BvState, ra: *const RoundArgs, out_bits: *u32): bool
+	local al = bv.*.alloc as *seg.SegAlloc
+	local eb = ra.*.eb
+	local sb = ra.*.sb
+	local ew = ra.*.ew
+	local sw = sb - 1
+	local sgn = ra.*.sign
+	local rm = ra.*.rm as *const RmFlags
+	local sig_ext = ra.*.sig_ext as *const u32
+	local exp = ra.*.exp as *const u32
+
+	local emin_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local bias_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sh_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local exp1_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local expf_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local exp_p1_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local bexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sigg_ptr = seg.seg_alloc(al, ((sb + 1) as usize) * 4)
+	local sigr_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	local sigf_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	local zero_w_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	if ((emin_ptr as u64) == 0) or ((bias_ptr as u64) == 0) or ((sh_ptr as u64) == 0) or ((exp1_ptr as u64) == 0) or ((expf_ptr as u64) == 0) or ((exp_p1_ptr as u64) == 0) or ((bexp_ptr as u64) == 0) or ((sigg_ptr as u64) == 0) or ((sigr_ptr as u64) == 0) or ((sigf_ptr as u64) == 0) or ((zero_w_ptr as u64) == 0) then
+		seg.seg_free(al, emin_ptr)
+		seg.seg_free(al, bias_ptr)
+		seg.seg_free(al, sh_ptr)
+		seg.seg_free(al, exp1_ptr)
+		seg.seg_free(al, expf_ptr)
+		seg.seg_free(al, exp_p1_ptr)
+		seg.seg_free(al, bexp_ptr)
+		seg.seg_free(al, sigg_ptr)
+		seg.seg_free(al, sigr_ptr)
+		seg.seg_free(al, sigf_ptr)
+		seg.seg_free(al, zero_w_ptr)
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, emin_ptr)
+	defer seg.seg_free(al, bias_ptr)
+	defer seg.seg_free(al, sh_ptr)
+	defer seg.seg_free(al, exp1_ptr)
+	defer seg.seg_free(al, expf_ptr)
+	defer seg.seg_free(al, exp_p1_ptr)
+	defer seg.seg_free(al, bexp_ptr)
+	defer seg.seg_free(al, sigg_ptr)
+	defer seg.seg_free(al, sigr_ptr)
+	defer seg.seg_free(al, sigf_ptr)
+	defer seg.seg_free(al, zero_w_ptr)
+
+	local emin = emin_ptr as *u32
+	local bias = bias_ptr as *u32
+	local sh = sh_ptr as *u32
+	local exp1 = exp1_ptr as *u32
+	local expf = expf_ptr as *u32
+	local exp_p1 = exp_p1_ptr as *u32
+	local bexp = bexp_ptr as *u32
+	local sigg = sigg_ptr as *u32
+	local sigr = sigr_ptr as *u32
+	local sigf = sigf_ptr as *u32
+	local zero_w = zero_w_ptr as *u32
+
+	_fill_emin(emin, ew, eb)
+	_fill_bias(bias, ew, eb)
+	_fill_const_u64(zero_w, ew, 0)
+
+	// Step 1: Gradual underflow sticky right-shift when exp < emin
+	local is_sub = bvb.blast_ult_vecs(bv, exp, emin, ew, true)
+	if is_sub == abi.LIT_NONE then
+		return false
+	end
+	if bvb.vec_sub(bv, emin, exp, ew, sh) == abi.LIT_NONE then
+		return false
+	end
+	if not bvb.vec_ite(bv, is_sub, sh, zero_w, ew, sh) then
+		return false
+	end
+	if not bvb.vec_ite(bv, is_sub, emin, exp, ew, exp1) then
+		return false
+	end
+	// Shift [G, sig[0..sb-1]] = sig_ext[1..sb+1] right by sh with sticky into S_out
+	local st_sh = _barrel_rshr_sticky(bv, &sig_ext[1], sb + 1, sh, ew, sigg)
+	if st_sh == abi.LIT_NONE then
+		return false
+	end
+	local sticky = bvb.mk_or(bv, sig_ext[0], st_sh)
+	if sticky == abi.LIT_NONE then
+		return false
+	end
+	local guard = sigg[0]
+	local lsb = sigg[1]
+
+	// Step 2: Exact IEEE-754 rounding decision bit `inc` across all 5 rounding modes
+	local gs = bvb.mk_or(bv, guard, sticky)
+	local ls = bvb.mk_or(bv, lsb, sticky)
+	local t_rne1 = bvb.mk_and(bv, guard, ls)
+	local t_rne = bvb.mk_and(bv, rm.*.rne, t_rne1)
+	local t_rna = bvb.mk_and(bv, rm.*.rna, guard)
+	local t_rtp1 = bvb.mk_and(bv, sgn ^ 1, gs)
+	local t_rtp = bvb.mk_and(bv, rm.*.rtp, t_rtp1)
+	local t_rtn1 = bvb.mk_and(bv, sgn, gs)
+	local t_rtn = bvb.mk_and(bv, rm.*.rtn, t_rtn1)
+	if (t_rne == abi.LIT_NONE) or (t_rna == abi.LIT_NONE) or (t_rtp == abi.LIT_NONE) or (t_rtn == abi.LIT_NONE) then
+		return false
+	end
+	local inc1 = bvb.mk_or(bv, t_rne, t_rna)
+	local inc2 = bvb.mk_or(bv, t_rtp, t_rtn)
+	local inc = bvb.mk_or(bv, inc1, inc2)
+	if inc == abi.LIT_NONE then
+		return false
+	end
+
+	// Step 3: Add `inc` to sb-bit sigg[1..sb] -> sigr[0..sb-1] + carry-out `cout`
+	local zsig_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	if (zsig_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, zsig_ptr)
+	local zsig = zsig_ptr as *u32
+	_fill_const_u64(zsig, sb, 0)
+	local cout = bvb.vec_add(bv, &sigg[1], zsig, sb, inc, sigr)
+	if cout == abi.LIT_NONE then
+		return false
+	end
+
+	// If carry-out: sigf = {1, 0..0}, expf = exp1 + 1; else sigf = sigr, expf = exp1
+	local one_w_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	if (one_w_ptr as u64) == 0 then
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, one_w_ptr)
+	local one_w = one_w_ptr as *u32
+	_fill_const_u64(one_w, ew, 1)
+	if bvb.vec_add(bv, exp1, one_w, ew, LIT_FALSE, exp_p1) == abi.LIT_NONE then
+		return false
+	end
+	if not bvb.vec_ite(bv, cout, exp_p1, exp1, ew, expf) then
+		return false
+	end
+	local i: u32 = 0
+	while i < (sb - 1) do
+		local v = bvb.mk_ite(bv, cout, LIT_FALSE, sigr[i])
+		if v == abi.LIT_NONE then
+			return false
+		end
+		sigf[i] = v
+		i = i + 1
+	end
+	local vmsb = bvb.mk_ite(bv, cout, LIT_TRUE, sigr[sb - 1])
+	if vmsb == abi.LIT_NONE then
+		return false
+	end
+	sigf[sb - 1] = vmsb
+
+	// Step 4: Overflow check (expf > bias) & IEEE-754 packing!
+	// Note: sgt(expf, bias) == slt(bias, expf)
+	local ovf = bvb.blast_ult_vecs(bv, bias, expf, ew, true)
+	if ovf == abi.LIT_NONE then
+		return false
+	end
+	local o_rtp = bvb.mk_and(bv, rm.*.rtp, sgn ^ 1)
+	local o_rtn = bvb.mk_and(bv, rm.*.rtn, sgn)
+	local o1 = bvb.mk_or(bv, rm.*.rne, rm.*.rna)
+	local o2 = bvb.mk_or(bv, o_rtp, o_rtn)
+	local ovf_inf = bvb.mk_or(bv, o1, o2)
+	if ovf_inf == abi.LIT_NONE then
+		return false
+	end
+
+	// Biased exponent = expf + bias (valid when sigf[sb-1] == 1 and ~ovf)
+	if bvb.vec_add(bv, expf, bias, ew, LIT_FALSE, bexp) == abi.LIT_NONE then
+		return false
+	end
+	local is_res_norm = sigf[sb - 1]
+
+	// Pack sig[0..sw-1]
+	i = 0
+	while i < sw do
+		local ov_bit = bvb.mk_ite(bv, ovf_inf, LIT_FALSE, LIT_TRUE)
+		local fin_bit = bvb.mk_ite(bv, ovf, ov_bit, sigf[i])
+		if fin_bit == abi.LIT_NONE then
+			return false
+		end
+		out_bits[i] = fin_bit
+		i = i + 1
+	end
+	// Pack exp[0..eb-1]
+	i = 0
+	while i < eb do
+		local n_bit = bvb.mk_ite(bv, is_res_norm, bexp[i], LIT_FALSE)
+		local max_bit = LIT_TRUE
+		if i == 0 then
+			max_bit = LIT_FALSE
+		end
+		local ov_bit = bvb.mk_ite(bv, ovf_inf, LIT_TRUE, max_bit)
+		local fin_bit = bvb.mk_ite(bv, ovf, ov_bit, n_bit)
+		if fin_bit == abi.LIT_NONE then
+			return false
+		end
+		out_bits[sw + i] = fin_bit
+		i = i + 1
+	end
+	out_bits[sw + eb] = sgn
+	return true
+end
+
+// Shared exact add core for BOTH fp.add (w_sig = sb) and fp.fma (w_sig = 2*sb)!
+// Inputs: two normalized positive-significand terms (sign1, exp1, sig1[0..w_sig-1]) + (sign2, exp2, sig2[0..w_sig-1]).
+function _fp_add_core(bv: *abi.BvState, ac: *const AddCoreArgs, out_bits: *u32): bool
+	local al = bv.*.alloc as *seg.SegAlloc
+	local eb = ac.*.eb
+	local sb = ac.*.sb
+	local ew = ac.*.ew
+	local ws = ac.*.w_sig
+	local rm = ac.*.rm as *const RmFlags
+	// Aligned width: [S, R, G, ws bits, carry] = ws + 4 bits!
+	local aw = ws + 4
+
+	local exp1 = ac.*.exp1 as *const u32
+	local sig1 = ac.*.sig1 as *const u32
+	local exp2 = ac.*.exp2 as *const u32
+	local sig2 = ac.*.sig2 as *const u32
+
+	// Swap so big_exp >= sml_exp
+	local swap = bvb.blast_ult_vecs(bv, exp1, exp2, ew, true)
+	if swap == abi.LIT_NONE then
+		return false
+	end
+
+	local b_exp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local s_exp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local diff_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local b_sig_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local s_sig_raw_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local s_sig_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local sum_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local sub_ab_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local sub_ba_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local sub_mag_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local norm_sub_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local lz_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sub_exp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local add_exp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local add_exp1_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local fin_exp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local add_sig_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	local sub_sig_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	local fin_sig_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	local one_w_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	if ((b_exp_ptr as u64) == 0) or ((s_exp_ptr as u64) == 0) or ((diff_ptr as u64) == 0) or ((b_sig_ptr as u64) == 0) or ((s_sig_raw_ptr as u64) == 0) or ((s_sig_ptr as u64) == 0) or ((sum_ptr as u64) == 0) or ((sub_ab_ptr as u64) == 0) or ((sub_ba_ptr as u64) == 0) or ((sub_mag_ptr as u64) == 0) or ((norm_sub_ptr as u64) == 0) or ((lz_ptr as u64) == 0) or ((sub_exp_ptr as u64) == 0) or ((add_exp_ptr as u64) == 0) or ((add_exp1_ptr as u64) == 0) or ((fin_exp_ptr as u64) == 0) or ((add_sig_ptr as u64) == 0) or ((sub_sig_ptr as u64) == 0) or ((fin_sig_ptr as u64) == 0) or ((one_w_ptr as u64) == 0) then
+		seg.seg_free(al, b_exp_ptr)
+		seg.seg_free(al, s_exp_ptr)
+		seg.seg_free(al, diff_ptr)
+		seg.seg_free(al, b_sig_ptr)
+		seg.seg_free(al, s_sig_raw_ptr)
+		seg.seg_free(al, s_sig_ptr)
+		seg.seg_free(al, sum_ptr)
+		seg.seg_free(al, sub_ab_ptr)
+		seg.seg_free(al, sub_ba_ptr)
+		seg.seg_free(al, sub_mag_ptr)
+		seg.seg_free(al, norm_sub_ptr)
+		seg.seg_free(al, lz_ptr)
+		seg.seg_free(al, sub_exp_ptr)
+		seg.seg_free(al, add_exp_ptr)
+		seg.seg_free(al, add_exp1_ptr)
+		seg.seg_free(al, fin_exp_ptr)
+		seg.seg_free(al, add_sig_ptr)
+		seg.seg_free(al, sub_sig_ptr)
+		seg.seg_free(al, fin_sig_ptr)
+		seg.seg_free(al, one_w_ptr)
+		bv.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, b_exp_ptr)
+	defer seg.seg_free(al, s_exp_ptr)
+	defer seg.seg_free(al, diff_ptr)
+	defer seg.seg_free(al, b_sig_ptr)
+	defer seg.seg_free(al, s_sig_raw_ptr)
+	defer seg.seg_free(al, s_sig_ptr)
+	defer seg.seg_free(al, sum_ptr)
+	defer seg.seg_free(al, sub_ab_ptr)
+	defer seg.seg_free(al, sub_ba_ptr)
+	defer seg.seg_free(al, sub_mag_ptr)
+	defer seg.seg_free(al, norm_sub_ptr)
+	defer seg.seg_free(al, lz_ptr)
+	defer seg.seg_free(al, sub_exp_ptr)
+	defer seg.seg_free(al, add_exp_ptr)
+	defer seg.seg_free(al, add_exp1_ptr)
+	defer seg.seg_free(al, fin_exp_ptr)
+	defer seg.seg_free(al, add_sig_ptr)
+	defer seg.seg_free(al, sub_sig_ptr)
+	defer seg.seg_free(al, fin_sig_ptr)
+	defer seg.seg_free(al, one_w_ptr)
+
+	local b_exp = b_exp_ptr as *u32
+	local s_exp = s_exp_ptr as *u32
+	local diff = diff_ptr as *u32
+	local b_sig = b_sig_ptr as *u32
+	local s_sig_raw = s_sig_raw_ptr as *u32
+	local s_sig = s_sig_ptr as *u32
+	local sum = sum_ptr as *u32
+	local sub_ab = sub_ab_ptr as *u32
+	local sub_ba = sub_ba_ptr as *u32
+	local sub_mag = sub_mag_ptr as *u32
+	local norm_sub = norm_sub_ptr as *u32
+	local lz = lz_ptr as *u32
+	local sub_exp = sub_exp_ptr as *u32
+	local add_exp = add_exp_ptr as *u32
+	local add_exp1 = add_exp1_ptr as *u32
+	local fin_exp = fin_exp_ptr as *u32
+	local add_sig = add_sig_ptr as *u32
+	local sub_sig = sub_sig_ptr as *u32
+	local fin_sig = fin_sig_ptr as *u32
+	local one_w = one_w_ptr as *u32
+
+	_fill_const_u64(one_w, ew, 1)
+	local b_sgn = bvb.mk_ite(bv, swap, ac.*.sign2, ac.*.sign1)
+	local s_sgn = bvb.mk_ite(bv, swap, ac.*.sign1, ac.*.sign2)
+	if (b_sgn == abi.LIT_NONE) or (s_sgn == abi.LIT_NONE) then
+		return false
+	end
+	if (not bvb.vec_ite(bv, swap, exp2, exp1, ew, b_exp)) or (not bvb.vec_ite(bv, swap, exp1, exp2, ew, s_exp)) then
+		return false
+	end
+	if bvb.vec_sub(bv, b_exp, s_exp, ew, diff) == abi.LIT_NONE then
+		return false
+	end
+
+	// Layout of aw = ws + 4 bits: [0]=S, [1]=R, [2]=G, [3..ws+2]=sig[0..ws-1], [ws+3]=0 (carry room)
+	b_sig[0] = LIT_FALSE
+	b_sig[1] = LIT_FALSE
+	b_sig[2] = LIT_FALSE
+	s_sig_raw[0] = LIT_FALSE
+	s_sig_raw[1] = LIT_FALSE
+	s_sig_raw[2] = LIT_FALSE
+	local i: u32 = 0
+	while i < ws do
+		local vb = bvb.mk_ite(bv, swap, sig2[i], sig1[i])
+		local vs = bvb.mk_ite(bv, swap, sig1[i], sig2[i])
+		if (vb == abi.LIT_NONE) or (vs == abi.LIT_NONE) then
+			return false
+		end
+		b_sig[i + 3] = vb
+		s_sig_raw[i + 3] = vs
+		i = i + 1
+	end
+	b_sig[ws + 3] = LIT_FALSE
+	s_sig_raw[ws + 3] = LIT_FALSE
+
+	// Sticky right-shift s_sig_raw by diff; OR shifted-out bits into s_sig[0]!
+	local st_al = _barrel_rshr_sticky(bv, s_sig_raw, aw, diff, ew, s_sig)
+	if st_al == abi.LIT_NONE then
+		return false
+	end
+	s_sig[0] = bvb.mk_or(bv, s_sig[0], st_al)
+	if s_sig[0] == abi.LIT_NONE then
+		return false
+	end
+
+	local same_sign = bvb.mk_xor(bv, b_sgn, s_sgn)
+	if same_sign == abi.LIT_NONE then
+		return false
+	end
+	same_sign = same_sign ^ 1
+
+	// --- Path A: Effective Addition (b_sig + s_sig) ---
+	if bvb.vec_add(bv, b_sig, s_sig, aw, LIT_FALSE, sum) == abi.LIT_NONE then
+		return false
+	end
+	local add_cout = sum[aw - 1] // bit ws+3
+	if bvb.vec_add(bv, b_exp, one_w, ew, LIT_FALSE, add_exp1) == abi.LIT_NONE then
+		return false
+	end
+	if not bvb.vec_ite(bv, add_cout, add_exp1, b_exp, ew, add_exp) then
+		return false
+	end
+	// Collapse sum into sb+2 bits [S, G, sig[0..sb-1]]:
+	//   If add_cout == 0: MSB is sum[ws+2], target sb bits are sum[(ws+3-sb)..(ws+2)], G is sum[ws+2-sb], S is OR(sum[0..ws+1-sb]).
+	//   If add_cout == 1: MSB is sum[ws+3], target sb bits are sum[(ws+4-sb)..(ws+3)], G is sum[ws+3-sb], S is OR(sum[0..ws+2-sb]).
+	local lo_w = (ws + 2) - sb // >= 2 since ws >= sb!
+	local st_a0 = _vec_or_all(bv, sum, lo_w)
+	local st_a1 = _vec_or_all(bv, sum, lo_w + 1)
+	if (st_a0 == abi.LIT_NONE) or (st_a1 == abi.LIT_NONE) then
+		return false
+	end
+	add_sig[0] = bvb.mk_ite(bv, add_cout, st_a1, st_a0)
+	if add_sig[0] == abi.LIT_NONE then
+		return false
+	end
+	i = 0
+	while i <= sb do
+		local v = bvb.mk_ite(bv, add_cout, sum[lo_w + 1 + i], sum[lo_w + i])
+		if v == abi.LIT_NONE then
+			return false
+		end
+		add_sig[i + 1] = v
+		i = i + 1
+	end
+
+	// --- Path B: Effective Subtraction (|b_sig - s_sig|) ---
+	local sub_swap = bvb.blast_ult_vecs(bv, b_sig, s_sig, aw, false)
+	if sub_swap == abi.LIT_NONE then
+		return false
+	end
+	if (bvb.vec_sub(bv, b_sig, s_sig, aw, sub_ab) == abi.LIT_NONE) or (bvb.vec_sub(bv, s_sig, b_sig, aw, sub_ba) == abi.LIT_NONE) then
+		return false
+	end
+	if not bvb.vec_ite(bv, sub_swap, sub_ba, sub_ab, aw, sub_mag) then
+		return false
+	end
+	local sub_sgn = bvb.mk_ite(bv, sub_swap, s_sgn, b_sgn)
+	if sub_sgn == abi.LIT_NONE then
+		return false
+	end
+	local exact_zero = bvb.vec_is_zero(bv, sub_mag, aw - 1) // bit aw-1 is always 0 on sub!
+	if exact_zero == abi.LIT_NONE then
+		return false
+	end
+	// Normalize sub_mag[0..ws+2] (width ws+3) left by lz so bit ws+2 == 1!
+	if not _vec_clz(bv, sub_mag, aw - 1, lz, ew) then
+		return false
+	end
+	if not _barrel_shl(bv, sub_mag, aw - 1, lz, ew, norm_sub) then
+		return false
+	end
+	if bvb.vec_sub(bv, b_exp, lz, ew, sub_exp) == abi.LIT_NONE then
+		return false
+	end
+	local st_sub = _vec_or_all(bv, norm_sub, lo_w)
+	if st_sub == abi.LIT_NONE then
+		return false
+	end
+	sub_sig[0] = st_sub
+	i = 0
+	while i <= sb do
+		sub_sig[i + 1] = norm_sub[lo_w + i]
+		i = i + 1
+	end
+
+	// Combine Path A & Path B -> call shared _fp_round!
+	local fin_sgn = bvb.mk_ite(bv, same_sign, b_sgn, sub_sgn)
+	if fin_sgn == abi.LIT_NONE then
+		return false
+	end
+	if (not bvb.vec_ite(bv, same_sign, add_exp, sub_exp, ew, fin_exp)) or (not bvb.vec_ite(bv, same_sign, add_sig, sub_sig, sb + 2, fin_sig)) then
+		return false
+	end
+	local rargs: RoundArgs
+	rargs.rm = ac.*.rm
+	rargs.sig_ext = fin_sig as u64
+	rargs.exp = fin_exp as u64
+	rargs.sign = fin_sgn
+	rargs.eb = eb
+	rargs.sb = sb
+	rargs.ew = ew
+	if not _fp_round(bv, &rargs, out_bits) then
+		return false
+	end
+
+	// Exact cancellation to zero (only possible on ~same_sign & exact_zero): sign is -0 iff RTN, else +0!
+	local is_cancel = bvb.mk_and(bv, same_sign ^ 1, exact_zero)
+	if is_cancel == abi.LIT_NONE then
+		return false
+	end
+	local total_w = eb + sb
+	i = 0
+	while i < (total_w - 1) do
+		local v = bvb.mk_ite(bv, is_cancel, LIT_FALSE, out_bits[i])
+		if v == abi.LIT_NONE then
+			return false
+		end
+		out_bits[i] = v
+		i = i + 1
+	end
+	local zs = bvb.mk_ite(bv, is_cancel, rm.*.rtn, out_bits[total_w - 1])
+	if zs == abi.LIT_NONE then
+		return false
+	end
+	out_bits[total_w - 1] = zs
+	return true
+end
+
+// Exact restoring integer square root of `rad[0..2*w-1]` -> `root[0..w-1]`, returning sticky bit = (rem != 0).
+function _vec_isqrt_sticky(bv: *abi.BvState, rad: *const u32, w: u32, root_out: *u32): u32
+	local al = bv.*.alloc as *seg.SegAlloc
+	local rw = w + 2
+	local rem_ptr = seg.seg_alloc(al, (rw as usize) * 4)
+	local cand_ptr = seg.seg_alloc(al, (rw as usize) * 4)
+	local trial_ptr = seg.seg_alloc(al, (rw as usize) * 4)
+	local diff_ptr = seg.seg_alloc(al, (rw as usize) * 4)
+	if ((rem_ptr as u64) == 0) or ((cand_ptr as u64) == 0) or ((trial_ptr as u64) == 0) or ((diff_ptr as u64) == 0) then
+		seg.seg_free(al, rem_ptr)
+		seg.seg_free(al, cand_ptr)
+		seg.seg_free(al, trial_ptr)
+		seg.seg_free(al, diff_ptr)
+		bv.*.oom = 1
+		return abi.LIT_NONE
+	end
+	defer seg.seg_free(al, rem_ptr)
+	defer seg.seg_free(al, cand_ptr)
+	defer seg.seg_free(al, trial_ptr)
+	defer seg.seg_free(al, diff_ptr)
+
+	local rem = rem_ptr as *u32
+	local cand = cand_ptr as *u32
+	local trial = trial_ptr as *u32
+	local diff = diff_ptr as *u32
+	_fill_const_u64(rem, rw, 0)
+	_fill_const_u64(root_out, w, 0)
+
+	local step = w
+	while step > 0 do
+		step = step - 1
+		// cand = (rem << 2) | rad[2*step + 1 : 2*step]
+		cand[0] = rad[step * 2]
+		cand[1] = rad[step * 2 + 1]
+		local k: u32 = 2
+		while k < rw do
+			cand[k] = rem[k - 2]
+			k = k + 1
+		end
+		// trial = (root_so_far << 2) | 1
+		trial[0] = LIT_TRUE
+		trial[1] = LIT_FALSE
+		k = 0
+		while k < w do
+			// root_so_far lives in root_out[step+1..w-1] shifted down by step+1
+			if (step + 1 + k) < w then
+				trial[k + 2] = root_out[step + 1 + k]
+			else
+				trial[k + 2] = LIT_FALSE
+			end
+			k = k + 1
+		end
+		// ge = (cand >= trial) = ~ult(cand, trial)
+		local lt = bvb.blast_ult_vecs(bv, cand, trial, rw, false)
+		if lt == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		local ge = lt ^ 1
+		if bvb.vec_sub(bv, cand, trial, rw, diff) == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		root_out[step] = ge
+		if not bvb.vec_ite(bv, ge, diff, cand, rw, rem) then
+			return abi.LIT_NONE
+		end
+	end
+	return _vec_or_all(bv, rem, rw)
+end
+
+// ============================================================================
+// Public Leaf & Operator Bit-Blasters
+// ============================================================================
+
+export function blast_rm_const(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	if (fp.*.oom ~= 0) or (bv.*.oom ~= 0) then
+		return false
+	end
+	if bvb.has_term(bv, tid) then
+		return true
+	end
+	local bits: [3]u32
+	bits[0] = bvb.new_lit(bv)
+	bits[1] = bvb.new_lit(bv)
+	bits[2] = bvb.new_lit(bv)
+	if (bits[0] == abi.LIT_NONE) or (bits[1] == abi.LIT_NONE) or (bits[2] == abi.LIT_NONE) then
+		fp.*.oom = 1
+		return false
+	end
+	// Constrain RM in {0..4}: (~r2 \/ ~r1) /\ (~r2 \/ ~r0)
+	local c2: [2]u32
+	c2[0] = bits[2] ^ 1
+	c2[1] = bits[1] ^ 1
+	if not bvb.add_clause(bv, &c2[0], 2) then
+		fp.*.oom = 1
+		return false
+	end
+	c2[1] = bits[0] ^ 1
+	if not bvb.add_clause(bv, &c2[0], 2) then
+		fp.*.oom = 1
+		return false
+	end
+	if not bvb.commit_bits(bv, tid, &bits[0], 3) then
+		fp.*.oom = 1
+		return false
+	end
+	return true
+end
+
+// Blast an FP EXPR_CONST with SMT-LIB canonical NaN constraint (isNaN(x) => x == canon_qNaN)!
+export function blast_fp_const(fp: *abi.FpState, tid: u32, eb: u32, sb: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	if (fp.*.oom ~= 0) or (bv.*.oom ~= 0) or (eb < 2) or (sb < 2) then
+		return false
+	end
+	if bvb.has_term(bv, tid) then
+		return true
+	end
+	local w = eb + sb
+	local sw = sb - 1
+	local al = fp.*.alloc as *seg.SegAlloc
+	local bits_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if (bits_ptr as u64) == 0 then
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, bits_ptr)
+	local bits = bits_ptr as *u32
+	local i: u32 = 0
+	while i < w do
+		local l = bvb.new_lit(bv)
+		if l == abi.LIT_NONE then
+			fp.*.oom = 1
+			return false
+		end
+		bits[i] = l
+		i = i + 1
+	end
+	// Constrain isNaN => canonical qNaN: sgn=0, sig[sw-1]=1, sig[0..sw-2]=0!
+	local exp_1 = _vec_is_ones(bv, &bits[sw], eb)
+	local sig_z = bvb.vec_is_zero(bv, bits, sw)
+	if (exp_1 == abi.LIT_NONE) or (sig_z == abi.LIT_NONE) then
+		fp.*.oom = 1
+		return false
+	end
+	local is_nan = bvb.mk_and(bv, exp_1, sig_z ^ 1)
+	if is_nan == abi.LIT_NONE then
+		fp.*.oom = 1
+		return false
+	end
+	local c2: [2]u32
+	c2[0] = is_nan ^ 1
+	c2[1] = bits[w - 1] ^ 1 // sgn == 0
+	if not bvb.add_clause(bv, &c2[0], 2) then
+		fp.*.oom = 1
+		return false
+	end
+	c2[1] = bits[sw - 1] // sig[sw-1] == 1
+	if not bvb.add_clause(bv, &c2[0], 2) then
+		fp.*.oom = 1
+		return false
+	end
+	i = 0
+	while i < (sw - 1) do
+		c2[1] = bits[i] ^ 1
+		if not bvb.add_clause(bv, &c2[0], 2) then
+			fp.*.oom = 1
+			return false
+		end
+		i = i + 1
+	end
+	if not bvb.commit_bits(bv, tid, bits, w) then
+		fp.*.oom = 1
+		return false
+	end
+	return true
+end
+
+// Blast a Boolean FP predicate (fp.isNormal/Subnormal/Zero/Inf/NaN/Neg/Pos, fp.eq/lt/leq/gt/geq)
+export function blast_fp_pred(fp: *abi.FpState, tid: u32): u32
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	if (fp.*.oom ~= 0) or (bv.*.oom ~= 0) or (tid >= actx.*.terms_len) then
+		return abi.LIT_NONE
+	end
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+
+	// Unary classification predicates
+	if (op >= abi.FP_OP_IS_NORMAL) and (op <= abi.FP_OP_IS_POS) then
+		if nd.args_len ~= 1 then
+			return abi.LIT_NONE
+		end
+		local a_tid = targs[nd.args_off]
+		local eb, sb = _fp_sort_eb_sb(actx, (actx.*.terms as *const abi.TermNode)[a_tid].sort)
+		local ap = bvb.term_bits_ptr(bv, a_tid)
+		if (eb < 2) or (sb < 2) or ((ap as u64) == 0) then
+			return abi.LIT_NONE
+		end
+		local sw = sb - 1
+		local exp_z = bvb.vec_is_zero(bv, &ap[sw], eb)
+		local exp_1 = _vec_is_ones(bv, &ap[sw], eb)
+		local sig_z = bvb.vec_is_zero(bv, ap, sw)
+		if (exp_z == abi.LIT_NONE) or (exp_1 == abi.LIT_NONE) or (sig_z == abi.LIT_NONE) then
+			return abi.LIT_NONE
+		end
+		local sgn = ap[sw + eb]
+		if op == abi.FP_OP_IS_NORMAL then
+			return bvb.mk_and(bv, exp_z ^ 1, exp_1 ^ 1)
+		elseif op == abi.FP_OP_IS_SUBNORMAL then
+			return bvb.mk_and(bv, exp_z, sig_z ^ 1)
+		elseif op == abi.FP_OP_IS_ZERO then
+			return bvb.mk_and(bv, exp_z, sig_z)
+		elseif op == abi.FP_OP_IS_INF then
+			return bvb.mk_and(bv, exp_1, sig_z)
+		elseif op == abi.FP_OP_IS_NAN then
+			return bvb.mk_and(bv, exp_1, sig_z ^ 1)
+		elseif op == abi.FP_OP_IS_NEG then
+			local is_nan = bvb.mk_and(bv, exp_1, sig_z ^ 1)
+			if is_nan == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			return bvb.mk_and(bv, is_nan ^ 1, sgn)
+		else // FP_OP_IS_POS
+			local is_nan = bvb.mk_and(bv, exp_1, sig_z ^ 1)
+			if is_nan == abi.LIT_NONE then
+				return abi.LIT_NONE
+			end
+			return bvb.mk_and(bv, is_nan ^ 1, sgn ^ 1)
+		end
+	end
+
+	// Binary IEEE-754 numerical comparisons (fp.eq, fp.lt, fp.leq, fp.gt, fp.geq)
+	if (op >= abi.FP_OP_LEQ) and (op <= abi.FP_OP_EQ) then
+		if nd.args_len ~= 2 then
+			return abi.LIT_NONE
+		end
+		local a_tid = targs[nd.args_off]
+		local b_tid = targs[nd.args_off + 1]
+		local eb, sb = _fp_sort_eb_sb(actx, (actx.*.terms as *const abi.TermNode)[a_tid].sort)
+		local ap = bvb.term_bits_ptr(bv, a_tid)
+		local bp = bvb.term_bits_ptr(bv, b_tid)
+		if (eb < 2) or (sb < 2) or ((ap as u64) == 0) or ((bp as u64) == 0) then
+			return abi.LIT_NONE
+		end
+		local sw = sb - 1
+		local w = eb + sb
+		local a_ez = bvb.vec_is_zero(bv, &ap[sw], eb)
+		local a_e1 = _vec_is_ones(bv, &ap[sw], eb)
+		local a_sz = bvb.vec_is_zero(bv, ap, sw)
+		local b_ez = bvb.vec_is_zero(bv, &bp[sw], eb)
+		local b_e1 = _vec_is_ones(bv, &bp[sw], eb)
+		local b_sz = bvb.vec_is_zero(bv, bp, sw)
+		local a_nan = bvb.mk_and(bv, a_e1, a_sz ^ 1)
+		local b_nan = bvb.mk_and(bv, b_e1, b_sz ^ 1)
+		local any_nan = bvb.mk_or(bv, a_nan, b_nan)
+		local a_zero = bvb.mk_and(bv, a_ez, a_sz)
+		local b_zero = bvb.mk_and(bv, b_ez, b_sz)
+		local both_zero = bvb.mk_and(bv, a_zero, b_zero)
+		if (any_nan == abi.LIT_NONE) or (both_zero == abi.LIT_NONE) then
+			return abi.LIT_NONE
+		end
+
+		if op == abi.FP_OP_EQ then
+			local bit_eq = bvb.blast_eq(bv, a_tid, b_tid, w)
+			local eq_or_z = bvb.mk_or(bv, bit_eq, both_zero)
+			return bvb.mk_and(bv, any_nan ^ 1, eq_or_z)
+		end
+
+		// Order comparison: swap operands for gt/geq so we only compute lt / leq!
+		local xp = ap
+		local yp = bp
+		local want_eq = (op == abi.FP_OP_LEQ) or (op == abi.FP_OP_GEQ)
+		if (op == abi.FP_OP_GT) or (op == abi.FP_OP_GEQ) then
+			xp = bp
+			yp = ap
+		end
+		local xs = xp[w - 1]
+		local ys = yp[w - 1]
+		// Magnitude comparison on low (w - 1) bits: IEEE-754 bit packing is strictly monotonic in magnitude!
+		local mag_lt = bvb.blast_ult_vecs(bv, xp, yp, w - 1, false)
+		local mag_gt = bvb.blast_ult_vecs(bv, yp, xp, w - 1, false)
+		local both_pos = bvb.mk_and(bv, xs ^ 1, ys ^ 1)
+		local both_neg = bvb.mk_and(bv, xs, ys)
+		local neg_pos = bvb.mk_and(bv, xs, ys ^ 1)
+		local lt_pp = bvb.mk_and(bv, both_pos, mag_lt)
+		local lt_nn = bvb.mk_and(bv, both_neg, mag_gt)
+		local lt_np = bvb.mk_and(bv, neg_pos, both_zero ^ 1)
+		local lt1 = bvb.mk_or(bv, lt_pp, lt_nn)
+		local strict_lt = bvb.mk_or(bv, lt1, lt_np)
+		if strict_lt == abi.LIT_NONE then
+			return abi.LIT_NONE
+		end
+		if not want_eq then
+			return bvb.mk_and(bv, any_nan ^ 1, strict_lt)
+		end
+		local bit_eq = bvb.blast_eq(bv, a_tid, b_tid, w)
+		local eq_or_z = bvb.mk_or(bv, bit_eq, both_zero)
+		local le = bvb.mk_or(bv, strict_lt, eq_or_z)
+		return bvb.mk_and(bv, any_nan ^ 1, le)
+	end
+
+	return abi.LIT_NONE
+end
+
+// Blast any FP-returning, RM-returning, or BV-returning FP operator into BvState!
+// 7. fp.min & fp.max (exact SMT-LIB 2.6: if one arg is NaN return the other; +0/-0 uses sort choice bit!)
+function _op_min_max(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local a_tid = targs[nd.args_off]
+	local b_tid = targs[nd.args_off + 1]
+	local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+	local ap = bvb.term_bits_ptr(bv, a_tid)
+	local bp = bvb.term_bits_ptr(bv, b_tid)
+	if (eb < 2) or (sb < 2) or ((ap as u64) == 0) or ((bp as u64) == 0) then
+		return false
+	end
+	local sw = sb - 1
+	local w = eb + sb
+	local ch = _get_sort_choice(fp, nd.sort, eb, sb)
+	if (ch as u64) == 0 then
+		return false
+	end
+	// Refresh ap & bp after _get_sort_choice may have reallocated bits_pool!
+	ap = bvb.term_bits_ptr(bv, a_tid)
+	bp = bvb.term_bits_ptr(bv, b_tid)
+	local a_ez = bvb.vec_is_zero(bv, &ap[sw], eb)
+	local a_e1 = _vec_is_ones(bv, &ap[sw], eb)
+	local a_sz = bvb.vec_is_zero(bv, ap, sw)
+	local b_ez = bvb.vec_is_zero(bv, &bp[sw], eb)
+	local b_e1 = _vec_is_ones(bv, &bp[sw], eb)
+	local b_sz = bvb.vec_is_zero(bv, bp, sw)
+	local a_nan = bvb.mk_and(bv, a_e1, a_sz ^ 1)
+	local b_nan = bvb.mk_and(bv, b_e1, b_sz ^ 1)
+	local a_zero = bvb.mk_and(bv, a_ez, a_sz)
+	local b_zero = bvb.mk_and(bv, b_ez, b_sz)
+	local both_z = bvb.mk_and(bv, a_zero, b_zero)
+	local asgn = ap[w - 1]
+	local bsgn = bp[w - 1]
+	local z_pn = bvb.mk_and(bv, both_z, bvb.mk_and(bv, asgn ^ 1, bsgn))
+	local z_np = bvb.mk_and(bv, both_z, bvb.mk_and(bv, asgn, bsgn ^ 1))
+	// Standard numerical a < b
+	local mag_lt = bvb.blast_ult_vecs(bv, ap, bp, w - 1, false)
+	local mag_gt = bvb.blast_ult_vecs(bv, bp, ap, w - 1, false)
+	local lt_pp = bvb.mk_and(bv, bvb.mk_and(bv, asgn ^ 1, bsgn ^ 1), mag_lt)
+	local lt_nn = bvb.mk_and(bv, bvb.mk_and(bv, asgn, bsgn), mag_gt)
+	local lt_np = bvb.mk_and(bv, bvb.mk_and(bv, asgn, bsgn ^ 1), both_z ^ 1)
+	local a_lt_b = bvb.mk_or(bv, bvb.mk_or(bv, lt_pp, lt_nn), lt_np)
+
+	local pick_a = a_lt_b
+	local pn_ch = ch.*.min_pn_lit
+	local np_ch = ch.*.min_np_lit
+	if op == abi.FP_OP_MAX_OP then
+		pick_a = a_lt_b ^ 1
+		pn_ch = ch.*.max_pn_lit
+		np_ch = ch.*.max_np_lit
+	end
+	// For +0/-0: pn_ch == 1 means pick +0 (which is a); np_ch == 1 means pick +0 (which is b, so pick_a = ~np_ch)!
+	pick_a = bvb.mk_ite(bv, z_pn, pn_ch, pick_a)
+	pick_a = bvb.mk_ite(bv, z_np, np_ch ^ 1, pick_a)
+	pick_a = bvb.mk_ite(bv, b_nan, LIT_TRUE, pick_a)
+	pick_a = bvb.mk_ite(bv, a_nan, LIT_FALSE, pick_a)
+	if pick_a == abi.LIT_NONE then
+		return false
+	end
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if (out_ptr as u64) == 0 then
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, out_ptr)
+	local out = out_ptr as *u32
+	if not bvb.vec_ite(bv, pick_a, ap, bp, w, out) then
+		return false
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 8. fp.add & fp.sub
+function _op_add_sub(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 3 then
+		return false
+	end
+	local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local ap = bvb.term_bits_ptr(bv, targs[nd.args_off + 1])
+	local bp = bvb.term_bits_ptr(bv, targs[nd.args_off + 2])
+	if (eb < 2) or (sb < 2) or ((rmp as u64) == 0) or ((ap as u64) == 0) or ((bp as u64) == 0) then
+		return false
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local ew = _calc_ew(eb, sb)
+	local w = eb + sb
+	local ua: FpUnpacked
+	local ub: FpUnpacked
+	if not _fp_unpack(bv, ap, eb, sb, ew, &ua) then
+		return false
+	end
+	defer _unpacked_free(al, &ua)
+	if not _fp_unpack(bv, bp, eb, sb, ew, &ub) then
+		return false
+	end
+	defer _unpacked_free(al, &ub)
+	local b_sgn = ub.sign
+	if op == abi.FP_OP_SUB then
+		b_sgn = ub.sign ^ 1
+	end
+
+	local fin_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local spc_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((fin_ptr as u64) == 0) or ((spc_ptr as u64) == 0) or ((out_ptr as u64) == 0) then
+		seg.seg_free(al, fin_ptr)
+		seg.seg_free(al, spc_ptr)
+		seg.seg_free(al, out_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, fin_ptr)
+	defer seg.seg_free(al, spc_ptr)
+	defer seg.seg_free(al, out_ptr)
+	local fin = fin_ptr as *u32
+	local spc = spc_ptr as *u32
+	local out = out_ptr as *u32
+
+	local ac: AddCoreArgs
+	ac.rm = &rm as u64
+	ac.exp1 = ua.exp
+	ac.sig1 = ua.sig
+	ac.exp2 = ub.exp
+	ac.sig2 = ub.sig
+	ac.sign1 = ua.sign
+	ac.sign2 = b_sgn
+	ac.w_sig = sb
+	ac.eb = eb
+	ac.sb = sb
+	ac.ew = ew
+	ac._pad = 0
+	if not _fp_add_core(bv, &ac, fin) then
+		return false
+	end
+
+	// Special cases: NaN, Inf+Inf opposite sign -> NaN, Inf -> Inf, 0+0 -> signed 0, one zero -> other!
+	local diff_sgn = bvb.mk_xor(bv, ua.sign, b_sgn)
+	local inf_cancel = bvb.mk_and(bv, bvb.mk_and(bv, ua.is_inf, ub.is_inf), diff_sgn)
+	local res_nan = bvb.mk_or(bv, bvb.mk_or(bv, ua.is_nan, ub.is_nan), inf_cancel)
+	local any_inf = bvb.mk_or(bv, ua.is_inf, ub.is_inf)
+	local res_inf = bvb.mk_and(bv, res_nan ^ 1, any_inf)
+	local inf_sgn = bvb.mk_ite(bv, ua.is_inf, ua.sign, b_sgn)
+	local both_z = bvb.mk_and(bv, ua.is_zero, ub.is_zero)
+	local z_sgn = bvb.mk_ite(bv, diff_sgn, rm.rtn, ua.sign)
+
+	// Build b_eff (with flipped sign if sub)
+	local i: u32 = 0
+	while i < (w - 1) do
+		spc[i] = bp[i]
+		i = i + 1
+	end
+	spc[w - 1] = b_sgn
+
+	// Start from fin; override for one-zero, both-zero, inf, nan
+	if not bvb.vec_ite(bv, ua.is_zero, spc, fin, w, out) then
+		return false
+	end
+	if not bvb.vec_ite(bv, ub.is_zero, ap, out, w, out) then
+		return false
+	end
+	// both_z -> signed zero
+	i = 0
+	while i < (w - 1) do
+		out[i] = bvb.mk_ite(bv, both_z, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	out[w - 1] = bvb.mk_ite(bv, both_z, z_sgn, out[w - 1])
+	// res_inf -> signed inf
+	local sw = sb - 1
+	i = 0
+	while i < sw do
+		out[i] = bvb.mk_ite(bv, res_inf, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < eb do
+		out[sw + i] = bvb.mk_ite(bv, res_inf, LIT_TRUE, out[sw + i])
+		i = i + 1
+	end
+	out[w - 1] = bvb.mk_ite(bv, res_inf, inf_sgn, out[w - 1])
+	// res_nan -> canonical qNaN
+	_fill_canon_nan(spc, eb, sb)
+	if not bvb.vec_ite(bv, res_nan, spc, out, w, out) then
+		return false
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 9. fp.mul
+function _op_mul(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 3 then
+		return false
+	end
+	local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local ap = bvb.term_bits_ptr(bv, targs[nd.args_off + 1])
+	local bp = bvb.term_bits_ptr(bv, targs[nd.args_off + 2])
+	if (eb < 2) or (sb < 2) or ((rmp as u64) == 0) or ((ap as u64) == 0) or ((bp as u64) == 0) then
+		return false
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local ew = _calc_ew(eb, sb)
+	local w = eb + sb
+	local sw = sb - 1
+	local ua: FpUnpacked
+	local ub: FpUnpacked
+	if not _fp_unpack(bv, ap, eb, sb, ew, &ua) then
+		return false
+	end
+	defer _unpacked_free(al, &ua)
+	if not _fp_unpack(bv, bp, eb, sb, ew, &ub) then
+		return false
+	end
+	defer _unpacked_free(al, &ub)
+
+	local p_sgn = bvb.mk_xor(bv, ua.sign, ub.sign)
+	local pw = sb * 2
+	local a_ext_ptr = seg.seg_alloc(al, (pw as usize) * 4)
+	local b_ext_ptr = seg.seg_alloc(al, (pw as usize) * 4)
+	local prod_ptr = seg.seg_alloc(al, (pw as usize) * 4)
+	local pexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local pexp1_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local one_w_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sig_ext_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local nan_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((a_ext_ptr as u64) == 0) or ((b_ext_ptr as u64) == 0) or ((prod_ptr as u64) == 0) or ((pexp_ptr as u64) == 0) or ((pexp1_ptr as u64) == 0) or ((one_w_ptr as u64) == 0) or ((sig_ext_ptr as u64) == 0) or ((out_ptr as u64) == 0) or ((nan_ptr as u64) == 0) then
+		seg.seg_free(al, a_ext_ptr)
+		seg.seg_free(al, b_ext_ptr)
+		seg.seg_free(al, prod_ptr)
+		seg.seg_free(al, pexp_ptr)
+		seg.seg_free(al, pexp1_ptr)
+		seg.seg_free(al, one_w_ptr)
+		seg.seg_free(al, sig_ext_ptr)
+		seg.seg_free(al, out_ptr)
+		seg.seg_free(al, nan_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, a_ext_ptr)
+	defer seg.seg_free(al, b_ext_ptr)
+	defer seg.seg_free(al, prod_ptr)
+	defer seg.seg_free(al, pexp_ptr)
+	defer seg.seg_free(al, pexp1_ptr)
+	defer seg.seg_free(al, one_w_ptr)
+	defer seg.seg_free(al, sig_ext_ptr)
+	defer seg.seg_free(al, out_ptr)
+	defer seg.seg_free(al, nan_ptr)
+
+	local a_ext = a_ext_ptr as *u32
+	local b_ext = b_ext_ptr as *u32
+	local prod = prod_ptr as *u32
+	local pexp = pexp_ptr as *u32
+	local pexp1 = pexp1_ptr as *u32
+	local one_w = one_w_ptr as *u32
+	local sig_ext = sig_ext_ptr as *u32
+	local out = out_ptr as *u32
+	local nan_b = nan_ptr as *u32
+
+	local ua_sig = ua.sig as *const u32
+	local ub_sig = ub.sig as *const u32
+	local i: u32 = 0
+	while i < pw do
+		if i < sb then
+			a_ext[i] = ua_sig[i]
+			b_ext[i] = ub_sig[i]
+		else
+			a_ext[i] = LIT_FALSE
+			b_ext[i] = LIT_FALSE
+		end
+		i = i + 1
+	end
+	if not bvb.vec_mul(bv, a_ext, b_ext, pw, prod) then
+		return false
+	end
+	// prod is in [1, 4) * 2^(2*(sb-1)): bit pw-1 == 1 iff >= 2!
+	local p_ov = prod[pw - 1]
+	_fill_const_u64(one_w, ew, 1)
+	if (bvb.vec_add(bv, ua.exp as *const u32, ub.exp as *const u32, ew, LIT_FALSE, pexp) == abi.LIT_NONE) or (bvb.vec_add(bv, pexp, one_w, ew, LIT_FALSE, pexp1) == abi.LIT_NONE) then
+		return false
+	end
+	if not bvb.vec_ite(bv, p_ov, pexp1, pexp, ew, pexp) then
+		return false
+	end
+	// Extract [S, G, sig[0..sb-1]] from prod[0..2*sb-1]:
+	//   If p_ov == 0: MSB is prod[2*sb - 2], sb bits are prod[sb-1 .. 2*sb-2], G is prod[sb-2], S is OR(prod[0..sb-3]) (if sb >= 3 else 0)
+	//   If p_ov == 1: MSB is prod[2*sb - 1], sb bits are prod[sb .. 2*sb-1], G is prod[sb-1], S is OR(prod[0..sb-2])
+	local st0 = LIT_FALSE
+	if sb >= 3 then
+		st0 = _vec_or_all(bv, prod, sb - 2)
+	end
+	local st1 = _vec_or_all(bv, prod, sb - 1)
+	sig_ext[0] = bvb.mk_ite(bv, p_ov, st1, st0)
+	if sig_ext[0] == abi.LIT_NONE then
+		return false
+	end
+	i = 0
+	while i <= sb do
+		local v = bvb.mk_ite(bv, p_ov, prod[sb - 1 + i], prod[sb - 2 + i])
+		if v == abi.LIT_NONE then
+			return false
+		end
+		sig_ext[i + 1] = v
+		i = i + 1
+	end
+
+	local rargs: RoundArgs
+	rargs.rm = &rm as u64
+	rargs.sig_ext = sig_ext as u64
+	rargs.exp = pexp as u64
+	rargs.sign = p_sgn
+	rargs.eb = eb
+	rargs.sb = sb
+	rargs.ew = ew
+	if not _fp_round(bv, &rargs, out) then
+		return false
+	end
+
+	// Special cases: NaN, 0*Inf -> NaN, Inf -> signed Inf, 0 -> signed 0!
+	local z_inf = bvb.mk_or(bv, bvb.mk_and(bv, ua.is_zero, ub.is_inf), bvb.mk_and(bv, ua.is_inf, ub.is_zero))
+	local res_nan = bvb.mk_or(bv, bvb.mk_or(bv, ua.is_nan, ub.is_nan), z_inf)
+	local res_inf = bvb.mk_and(bv, res_nan ^ 1, bvb.mk_or(bv, ua.is_inf, ub.is_inf))
+	local res_zero = bvb.mk_and(bv, res_nan ^ 1, bvb.mk_or(bv, ua.is_zero, ub.is_zero))
+	i = 0
+	while i < (w - 1) do
+		out[i] = bvb.mk_ite(bv, res_zero, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < sw do
+		out[i] = bvb.mk_ite(bv, res_inf, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < eb do
+		out[sw + i] = bvb.mk_ite(bv, res_inf, LIT_TRUE, out[sw + i])
+		i = i + 1
+	end
+	out[w - 1] = p_sgn
+	_fill_canon_nan(nan_b, eb, sb)
+	if not bvb.vec_ite(bv, res_nan, nan_b, out, w, out) then
+		return false
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 10. fp.fma (exact single-rounding a * b + c!)
+function _op_fma(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 4 then
+		return false
+	end
+	local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local ap = bvb.term_bits_ptr(bv, targs[nd.args_off + 1])
+	local bp = bvb.term_bits_ptr(bv, targs[nd.args_off + 2])
+	local cp = bvb.term_bits_ptr(bv, targs[nd.args_off + 3])
+	if (eb < 2) or (sb < 2) or ((rmp as u64) == 0) or ((ap as u64) == 0) or ((bp as u64) == 0) or ((cp as u64) == 0) then
+		return false
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local ew = _calc_ew(eb, sb)
+	local w = eb + sb
+	local sw = sb - 1
+	local ua: FpUnpacked
+	local ub: FpUnpacked
+	local uc: FpUnpacked
+	if not _fp_unpack(bv, ap, eb, sb, ew, &ua) then
+		return false
+	end
+	defer _unpacked_free(al, &ua)
+	if not _fp_unpack(bv, bp, eb, sb, ew, &ub) then
+		return false
+	end
+	defer _unpacked_free(al, &ub)
+	if not _fp_unpack(bv, cp, eb, sb, ew, &uc) then
+		return false
+	end
+	defer _unpacked_free(al, &uc)
+
+	local pw = sb * 2
+	local a_ext_ptr = seg.seg_alloc(al, (pw as usize) * 4)
+	local b_ext_ptr = seg.seg_alloc(al, (pw as usize) * 4)
+	local prod_ptr = seg.seg_alloc(al, (pw as usize) * 4)
+	local pnorm_ptr = seg.seg_alloc(al, (pw as usize) * 4)
+	local cnorm_ptr = seg.seg_alloc(al, (pw as usize) * 4)
+	local pexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local pexp1_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local one_w_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local prod_only_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local fma_fin_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local nan_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local p_sig_ext_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	if ((a_ext_ptr as u64) == 0) or ((b_ext_ptr as u64) == 0) or ((prod_ptr as u64) == 0) or ((pnorm_ptr as u64) == 0) or ((cnorm_ptr as u64) == 0) or ((pexp_ptr as u64) == 0) or ((pexp1_ptr as u64) == 0) or ((one_w_ptr as u64) == 0) or ((prod_only_ptr as u64) == 0) or ((fma_fin_ptr as u64) == 0) or ((out_ptr as u64) == 0) or ((nan_ptr as u64) == 0) or ((p_sig_ext_ptr as u64) == 0) then
+		seg.seg_free(al, a_ext_ptr)
+		seg.seg_free(al, b_ext_ptr)
+		seg.seg_free(al, prod_ptr)
+		seg.seg_free(al, pnorm_ptr)
+		seg.seg_free(al, cnorm_ptr)
+		seg.seg_free(al, pexp_ptr)
+		seg.seg_free(al, pexp1_ptr)
+		seg.seg_free(al, one_w_ptr)
+		seg.seg_free(al, prod_only_ptr)
+		seg.seg_free(al, fma_fin_ptr)
+		seg.seg_free(al, out_ptr)
+		seg.seg_free(al, nan_ptr)
+		seg.seg_free(al, p_sig_ext_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, a_ext_ptr)
+	defer seg.seg_free(al, b_ext_ptr)
+	defer seg.seg_free(al, prod_ptr)
+	defer seg.seg_free(al, pnorm_ptr)
+	defer seg.seg_free(al, cnorm_ptr)
+	defer seg.seg_free(al, pexp_ptr)
+	defer seg.seg_free(al, pexp1_ptr)
+	defer seg.seg_free(al, one_w_ptr)
+	defer seg.seg_free(al, prod_only_ptr)
+	defer seg.seg_free(al, fma_fin_ptr)
+	defer seg.seg_free(al, out_ptr)
+	defer seg.seg_free(al, nan_ptr)
+	defer seg.seg_free(al, p_sig_ext_ptr)
+
+	local a_ext = a_ext_ptr as *u32
+	local b_ext = b_ext_ptr as *u32
+	local prod = prod_ptr as *u32
+	local pnorm = pnorm_ptr as *u32
+	local cnorm = cnorm_ptr as *u32
+	local pexp = pexp_ptr as *u32
+	local pexp1 = pexp1_ptr as *u32
+	local one_w = one_w_ptr as *u32
+	local prod_only = prod_only_ptr as *u32
+	local fma_fin = fma_fin_ptr as *u32
+	local out = out_ptr as *u32
+	local nan_b = nan_ptr as *u32
+	local p_sig_ext = p_sig_ext_ptr as *u32
+
+	local p_sgn = bvb.mk_xor(bv, ua.sign, ub.sign)
+	local ua_sig = ua.sig as *const u32
+	local ub_sig = ub.sig as *const u32
+	local uc_sig = uc.sig as *const u32
+	local i: u32 = 0
+	while i < pw do
+		if i < sb then
+			a_ext[i] = ua_sig[i]
+			b_ext[i] = ub_sig[i]
+			cnorm[i] = LIT_FALSE
+		else
+			a_ext[i] = LIT_FALSE
+			b_ext[i] = LIT_FALSE
+			cnorm[i] = uc_sig[i - sb]
+		end
+		i = i + 1
+	end
+	if not bvb.vec_mul(bv, a_ext, b_ext, pw, prod) then
+		return false
+	end
+	local p_ov = prod[pw - 1]
+	_fill_const_u64(one_w, ew, 1)
+	if (bvb.vec_add(bv, ua.exp as *const u32, ub.exp as *const u32, ew, LIT_FALSE, pexp) == abi.LIT_NONE) or (bvb.vec_add(bv, pexp, one_w, ew, LIT_FALSE, pexp1) == abi.LIT_NONE) then
+		return false
+	end
+	if not bvb.vec_ite(bv, p_ov, pexp1, pexp, ew, pexp) then
+		return false
+	end
+	// Normalize prod into pnorm[0..pw-1] with pnorm[pw-1] == 1!
+	pnorm[0] = bvb.mk_ite(bv, p_ov, prod[0], LIT_FALSE)
+	i = 1
+	while i < pw do
+		pnorm[i] = bvb.mk_ite(bv, p_ov, prod[i], prod[i - 1])
+		i = i + 1
+	end
+
+	// Full finite FMA: exact 2*sb-bit add core!
+	local ac: AddCoreArgs
+	ac.rm = &rm as u64
+	ac.exp1 = pexp as u64
+	ac.sig1 = pnorm as u64
+	ac.exp2 = uc.exp
+	ac.sig2 = cnorm as u64
+	ac.sign1 = p_sgn
+	ac.sign2 = uc.sign
+	ac.w_sig = pw
+	ac.eb = eb
+	ac.sb = sb
+	ac.ew = ew
+	ac._pad = 0
+	if not _fp_add_core(bv, &ac, fma_fin) then
+		return false
+	end
+
+	// Also compute rounded product-only (for when c is zero and a*b is nonzero!)
+	local st_po = _vec_or_all(bv, pnorm, sb - 1)
+	p_sig_ext[0] = st_po
+	i = 0
+	while i <= sb do
+		p_sig_ext[i + 1] = pnorm[sb - 1 + i]
+		i = i + 1
+	end
+	local rargs_p: RoundArgs
+	rargs_p.rm = &rm as u64
+	rargs_p.sig_ext = p_sig_ext as u64
+	rargs_p.exp = pexp as u64
+	rargs_p.sign = p_sgn
+	rargs_p.eb = eb
+	rargs_p.sb = sb
+	rargs_p.ew = ew
+	if not _fp_round(bv, &rargs_p, prod_only) then
+		return false
+	end
+
+	// Exact IEEE-754 FMA special cases:
+	local ab_z_inf = bvb.mk_or(bv, bvb.mk_and(bv, ua.is_zero, ub.is_inf), bvb.mk_and(bv, ua.is_inf, ub.is_zero))
+	local p_inf = bvb.mk_and(bv, ab_z_inf ^ 1, bvb.mk_or(bv, ua.is_inf, ub.is_inf))
+	local p_zero = bvb.mk_and(bv, ab_z_inf ^ 1, bvb.mk_or(bv, ua.is_zero, ub.is_zero))
+	local diff_pc = bvb.mk_xor(bv, p_sgn, uc.sign)
+	local inf_cancel = bvb.mk_and(bv, bvb.mk_and(bv, p_inf, uc.is_inf), diff_pc)
+	local res_nan = bvb.mk_or(bv, bvb.mk_or(bv, bvb.mk_or(bv, ua.is_nan, ub.is_nan), uc.is_nan), bvb.mk_or(bv, ab_z_inf, inf_cancel))
+	local res_inf = bvb.mk_and(bv, res_nan ^ 1, bvb.mk_or(bv, p_inf, uc.is_inf))
+	local inf_sgn = bvb.mk_ite(bv, p_inf, p_sgn, uc.sign)
+	local both_z = bvb.mk_and(bv, p_zero, uc.is_zero)
+	local z_sgn = bvb.mk_ite(bv, diff_pc, rm.rtn, p_sgn)
+
+	if not bvb.vec_ite(bv, p_zero, cp, fma_fin, w, out) then
+		return false
+	end
+	if not bvb.vec_ite(bv, uc.is_zero, prod_only, out, w, out) then
+		return false
+	end
+	i = 0
+	while i < (w - 1) do
+		out[i] = bvb.mk_ite(bv, both_z, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	out[w - 1] = bvb.mk_ite(bv, both_z, z_sgn, out[w - 1])
+	i = 0
+	while i < sw do
+		out[i] = bvb.mk_ite(bv, res_inf, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < eb do
+		out[sw + i] = bvb.mk_ite(bv, res_inf, LIT_TRUE, out[sw + i])
+		i = i + 1
+	end
+	out[w - 1] = bvb.mk_ite(bv, res_inf, inf_sgn, out[w - 1])
+	_fill_canon_nan(nan_b, eb, sb)
+	if not bvb.vec_ite(bv, res_nan, nan_b, out, w, out) then
+		return false
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 11. fp.div
+function _op_div(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 3 then
+		return false
+	end
+	local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local ap = bvb.term_bits_ptr(bv, targs[nd.args_off + 1])
+	local bp = bvb.term_bits_ptr(bv, targs[nd.args_off + 2])
+	if (eb < 2) or (sb < 2) or ((rmp as u64) == 0) or ((ap as u64) == 0) or ((bp as u64) == 0) then
+		return false
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local ew = _calc_ew(eb, sb)
+	local w = eb + sb
+	local sw = sb - 1
+	local ua: FpUnpacked
+	local ub: FpUnpacked
+	if not _fp_unpack(bv, ap, eb, sb, ew, &ua) then
+		return false
+	end
+	defer _unpacked_free(al, &ua)
+	if not _fp_unpack(bv, bp, eb, sb, ew, &ub) then
+		return false
+	end
+	defer _unpacked_free(al, &ub)
+
+	// Integer restoring division of (a.sig << (sb + 1)) by b.sig (width dw = 2*sb + 1):
+	// Produces exact quotient q in [2^sb, 2^(sb+2)) (bits [0..sb+1]) + exact remainder r (sticky = r != 0)!
+	local dw = (sb * 2) + 1
+	local num_ptr = seg.seg_alloc(al, (dw as usize) * 4)
+	local den_ptr = seg.seg_alloc(al, (dw as usize) * 4)
+	local quo_ptr = seg.seg_alloc(al, (dw as usize) * 4)
+	local rem_ptr = seg.seg_alloc(al, (dw as usize) * 4)
+	local dexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local dexp_m1_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local one_w_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sig_ext_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local nan_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((num_ptr as u64) == 0) or ((den_ptr as u64) == 0) or ((quo_ptr as u64) == 0) or ((rem_ptr as u64) == 0) or ((dexp_ptr as u64) == 0) or ((dexp_m1_ptr as u64) == 0) or ((one_w_ptr as u64) == 0) or ((sig_ext_ptr as u64) == 0) or ((out_ptr as u64) == 0) or ((nan_ptr as u64) == 0) then
+		seg.seg_free(al, num_ptr)
+		seg.seg_free(al, den_ptr)
+		seg.seg_free(al, quo_ptr)
+		seg.seg_free(al, rem_ptr)
+		seg.seg_free(al, dexp_ptr)
+		seg.seg_free(al, dexp_m1_ptr)
+		seg.seg_free(al, one_w_ptr)
+		seg.seg_free(al, sig_ext_ptr)
+		seg.seg_free(al, out_ptr)
+		seg.seg_free(al, nan_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, num_ptr)
+	defer seg.seg_free(al, den_ptr)
+	defer seg.seg_free(al, quo_ptr)
+	defer seg.seg_free(al, rem_ptr)
+	defer seg.seg_free(al, dexp_ptr)
+	defer seg.seg_free(al, dexp_m1_ptr)
+	defer seg.seg_free(al, one_w_ptr)
+	defer seg.seg_free(al, sig_ext_ptr)
+	defer seg.seg_free(al, out_ptr)
+	defer seg.seg_free(al, nan_ptr)
+
+	local num = num_ptr as *u32
+	local den = den_ptr as *u32
+	local quo = quo_ptr as *u32
+	local rem = rem_ptr as *u32
+	local dexp = dexp_ptr as *u32
+	local dexp_m1 = dexp_m1_ptr as *u32
+	local one_w = one_w_ptr as *u32
+	local sig_ext = sig_ext_ptr as *u32
+	local out = out_ptr as *u32
+	local nan_b = nan_ptr as *u32
+
+	local ua_sig = ua.sig as *const u32
+	local ub_sig = ub.sig as *const u32
+	local i: u32 = 0
+	while i < dw do
+		if i >= (sb + 1) then
+			num[i] = ua_sig[i - (sb + 1)]
+		else
+			num[i] = LIT_FALSE
+		end
+		if i < sb then
+			den[i] = ub_sig[i]
+		else
+			den[i] = LIT_FALSE
+		end
+		i = i + 1
+	end
+	if not bvb.vec_udiv_urem(bv, num, den, dw, quo, rem) then
+		return false
+	end
+	// Since a.sig, b.sig in [2^(sb-1), 2^sb), quotient = floor(a.sig * 2^(sb+1) / b.sig) is in [2^sb, 2^(sb+2) - 1]:
+	//   If quo[sb + 1] == 1 (a.sig >= b.sig): MSB is bit sb+1, sb bits are quo[2..sb+1], G is quo[1], S is quo[0] | (rem != 0), exp = a.exp - b.exp.
+	//   If quo[sb + 1] == 0 (a.sig < b.sig):  MSB is bit sb,   sb bits are quo[1..sb],   G is quo[0], S is (rem != 0),         exp = a.exp - b.exp - 1.
+	local q_hi = quo[sb + 1]
+	local rem_nz = _vec_or_all(bv, rem, dw)
+	local st_hi = bvb.mk_or(bv, quo[0], rem_nz)
+	sig_ext[0] = bvb.mk_ite(bv, q_hi, st_hi, rem_nz)
+	if sig_ext[0] == abi.LIT_NONE then
+		return false
+	end
+	i = 0
+	while i <= sb do
+		sig_ext[i + 1] = bvb.mk_ite(bv, q_hi, quo[i + 1], quo[i])
+		if sig_ext[i + 1] == abi.LIT_NONE then
+			return false
+		end
+		i = i + 1
+	end
+	_fill_const_u64(one_w, ew, 1)
+	if (bvb.vec_sub(bv, ua.exp as *const u32, ub.exp as *const u32, ew, dexp) == abi.LIT_NONE) or (bvb.vec_sub(bv, dexp, one_w, ew, dexp_m1) == abi.LIT_NONE) then
+		return false
+	end
+	if not bvb.vec_ite(bv, q_hi, dexp, dexp_m1, ew, dexp) then
+		return false
+	end
+
+	local d_sgn = bvb.mk_xor(bv, ua.sign, ub.sign)
+	local rargs: RoundArgs
+	rargs.rm = &rm as u64
+	rargs.sig_ext = sig_ext as u64
+	rargs.exp = dexp as u64
+	rargs.sign = d_sgn
+	rargs.eb = eb
+	rargs.sb = sb
+	rargs.ew = ew
+	if not _fp_round(bv, &rargs, out) then
+		return false
+	end
+
+	// Special cases: 0/0 or Inf/Inf -> NaN; a=Inf or b=0 -> Inf; a=0 or b=Inf -> 0
+	local bad_div = bvb.mk_or(bv, bvb.mk_and(bv, ua.is_zero, ub.is_zero), bvb.mk_and(bv, ua.is_inf, ub.is_inf))
+	local res_nan = bvb.mk_or(bv, bvb.mk_or(bv, ua.is_nan, ub.is_nan), bad_div)
+	local res_inf = bvb.mk_and(bv, res_nan ^ 1, bvb.mk_or(bv, ua.is_inf, ub.is_zero))
+	local res_zero = bvb.mk_and(bv, res_nan ^ 1, bvb.mk_or(bv, ua.is_zero, ub.is_inf))
+	i = 0
+	while i < (w - 1) do
+		out[i] = bvb.mk_ite(bv, res_zero, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < sw do
+		out[i] = bvb.mk_ite(bv, res_inf, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < eb do
+		out[sw + i] = bvb.mk_ite(bv, res_inf, LIT_TRUE, out[sw + i])
+		i = i + 1
+	end
+	out[w - 1] = d_sgn
+	_fill_canon_nan(nan_b, eb, sb)
+	if not bvb.vec_ite(bv, res_nan, nan_b, out, w, out) then
+		return false
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 12. fp.sqrt
+function _op_sqrt(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local ap = bvb.term_bits_ptr(bv, targs[nd.args_off + 1])
+	if (eb < 2) or (sb < 2) or ((rmp as u64) == 0) or ((ap as u64) == 0) then
+		return false
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local ew = _calc_ew(eb, sb)
+	local w = eb + sb
+	local sw = sb - 1
+	local ua: FpUnpacked
+	if not _fp_unpack(bv, ap, eb, sb, ew, &ua) then
+		return false
+	end
+	defer _unpacked_free(al, &ua)
+
+	// We want sqrt(sig * 2^(exp - (sb - 1))):
+	//   If exp is even: radicand = sig << (sb + 1) (2*(sb+1) bits), exp_out = exp >> 1 (arithmetic)
+	//   If exp is odd:  radicand = sig << (sb + 2) (2*(sb+1) bits), exp_out = (exp - 1) >> 1 (arithmetic; floor(exp / 2)!)
+	// Verify: rad = sig * 2^(sb+1 + odd), sqrt(rad) = sqrt(sig * 2^(1-sb) * 2^odd) * 2^sb in [2^sb, 2^(sb+1)) -> EXACTLY sb+1 bits = [G, sig[0..sb-1]] + sticky bit!
+	local rw = sb + 1
+	local rad_w = rw * 2
+	local rad_ptr = seg.seg_alloc(al, (rad_w as usize) * 4)
+	local root_ptr = seg.seg_alloc(al, (rw as usize) * 4)
+	local sexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sig_ext_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local nan_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((rad_ptr as u64) == 0) or ((root_ptr as u64) == 0) or ((sexp_ptr as u64) == 0) or ((sig_ext_ptr as u64) == 0) or ((out_ptr as u64) == 0) or ((nan_ptr as u64) == 0) then
+		seg.seg_free(al, rad_ptr)
+		seg.seg_free(al, root_ptr)
+		seg.seg_free(al, sexp_ptr)
+		seg.seg_free(al, sig_ext_ptr)
+		seg.seg_free(al, out_ptr)
+		seg.seg_free(al, nan_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, rad_ptr)
+	defer seg.seg_free(al, root_ptr)
+	defer seg.seg_free(al, sexp_ptr)
+	defer seg.seg_free(al, sig_ext_ptr)
+	defer seg.seg_free(al, out_ptr)
+	defer seg.seg_free(al, nan_ptr)
+
+	local rad = rad_ptr as *u32
+	local root = root_ptr as *u32
+	local sexp = sexp_ptr as *u32
+	local sig_ext = sig_ext_ptr as *u32
+	local out = out_ptr as *u32
+	local nan_b = nan_ptr as *u32
+
+	local ua_exp = ua.exp as *const u32
+	local ua_sig = ua.sig as *const u32
+	local exp_odd = ua_exp[0]
+	// Signed arithmetic right shift by 1 gives exact floor(exp / 2)!
+	local i: u32 = 0
+	while i < (ew - 1) do
+		sexp[i] = ua_exp[i + 1]
+		i = i + 1
+	end
+	sexp[ew - 1] = ua_exp[ew - 1]
+
+	// Build rad[0..2*sb+1]: even -> sig at [sb+1..2*sb], odd -> sig at [sb+2..2*sb+1]
+	i = 0
+	while i < rad_w do
+		local ev_b = LIT_FALSE
+		local od_b = LIT_FALSE
+		if (i >= (sb + 1)) and (i < (sb * 2 + 1)) then
+			ev_b = ua_sig[i - (sb + 1)]
+		end
+		if (i >= (sb + 2)) and (i < (sb * 2 + 2)) then
+			od_b = ua_sig[i - (sb + 2)]
+		end
+		rad[i] = bvb.mk_ite(bv, exp_odd, od_b, ev_b)
+		if rad[i] == abi.LIT_NONE then
+			return false
+		end
+		i = i + 1
+	end
+
+	local sticky = _vec_isqrt_sticky(bv, rad, rw, root)
+	if sticky == abi.LIT_NONE then
+		return false
+	end
+	sig_ext[0] = sticky
+	i = 0
+	while i < rw do
+		sig_ext[i + 1] = root[i]
+		i = i + 1
+	end
+
+	local rargs: RoundArgs
+	rargs.rm = &rm as u64
+	rargs.sig_ext = sig_ext as u64
+	rargs.exp = sexp as u64
+	rargs.sign = LIT_FALSE
+	rargs.eb = eb
+	rargs.sb = sb
+	rargs.ew = ew
+	if not _fp_round(bv, &rargs, out) then
+		return false
+	end
+
+	// Special cases: sqrt(-0) = -0, sqrt(+0) = +0, sqrt(+oo) = +oo, sqrt(neg nonzero) = NaN, sqrt(NaN) = NaN!
+	local neg_nz = bvb.mk_and(bv, ua.sign, ua.is_zero ^ 1)
+	local res_nan = bvb.mk_or(bv, ua.is_nan, neg_nz)
+	local res_inf = bvb.mk_and(bv, res_nan ^ 1, ua.is_inf)
+	local res_zero = bvb.mk_and(bv, res_nan ^ 1, ua.is_zero)
+	i = 0
+	while i < (w - 1) do
+		out[i] = bvb.mk_ite(bv, res_zero, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	out[w - 1] = bvb.mk_ite(bv, res_zero, ua.sign, out[w - 1])
+	i = 0
+	while i < sw do
+		out[i] = bvb.mk_ite(bv, res_inf, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < eb do
+		out[sw + i] = bvb.mk_ite(bv, res_inf, LIT_TRUE, out[sw + i])
+		i = i + 1
+	end
+	out[w - 1] = bvb.mk_ite(bv, res_inf, LIT_FALSE, out[w - 1])
+	_fill_canon_nan(nan_b, eb, sb)
+	if not bvb.vec_ite(bv, res_nan, nan_b, out, w, out) then
+		return false
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 13. fp.roundToIntegral
+function _op_rti(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local ap = bvb.term_bits_ptr(bv, targs[nd.args_off + 1])
+	if (eb < 2) or (sb < 2) or ((rmp as u64) == 0) or ((ap as u64) == 0) then
+		return false
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local ew = _calc_ew(eb, sb)
+	local w = eb + sb
+	local sw = sb - 1
+	local ua: FpUnpacked
+	if not _fp_unpack(bv, ap, eb, sb, ew, &ua) then
+		return false
+	end
+	defer _unpacked_free(al, &ua)
+
+	// If exp >= sw (already an exact integer!), or zero/inf/nan -> return ap unchanged!
+	// If exp < sw: fractional bits are the low (sw - exp) bits of ua.sig[0..sb-1].
+	// Right-shift [ua.sig, 0] (sb+1 bits) by (sw - exp) -> [G, int_sig[0..sb-1]] + sticky S!
+	// Round int_sig using (lsb, G, S), then shift back left by (sw - exp) — or even simpler:
+	// If rounded int_sig == 0 -> signed zero (ua.sign); else normalize int_sig & pack with exact exponent!
+	local c_sw_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sh_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sigg_in_ptr = seg.seg_alloc(al, ((sb + 1) as usize) * 4)
+	local sigg_ptr = seg.seg_alloc(al, ((sb + 1) as usize) * 4)
+	local isig_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	local nsig_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	local zsig_ptr = seg.seg_alloc(al, (sb as usize) * 4)
+	local lz_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local rexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sig_ext_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((c_sw_ptr as u64) == 0) or ((sh_ptr as u64) == 0) or ((sigg_in_ptr as u64) == 0) or ((sigg_ptr as u64) == 0) or ((isig_ptr as u64) == 0) or ((nsig_ptr as u64) == 0) or ((zsig_ptr as u64) == 0) or ((lz_ptr as u64) == 0) or ((rexp_ptr as u64) == 0) or ((sig_ext_ptr as u64) == 0) or ((out_ptr as u64) == 0) then
+		seg.seg_free(al, c_sw_ptr)
+		seg.seg_free(al, sh_ptr)
+		seg.seg_free(al, sigg_in_ptr)
+		seg.seg_free(al, sigg_ptr)
+		seg.seg_free(al, isig_ptr)
+		seg.seg_free(al, nsig_ptr)
+		seg.seg_free(al, zsig_ptr)
+		seg.seg_free(al, lz_ptr)
+		seg.seg_free(al, rexp_ptr)
+		seg.seg_free(al, sig_ext_ptr)
+		seg.seg_free(al, out_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, c_sw_ptr)
+	defer seg.seg_free(al, sh_ptr)
+	defer seg.seg_free(al, sigg_in_ptr)
+	defer seg.seg_free(al, sigg_ptr)
+	defer seg.seg_free(al, isig_ptr)
+	defer seg.seg_free(al, nsig_ptr)
+	defer seg.seg_free(al, zsig_ptr)
+	defer seg.seg_free(al, lz_ptr)
+	defer seg.seg_free(al, rexp_ptr)
+	defer seg.seg_free(al, sig_ext_ptr)
+	defer seg.seg_free(al, out_ptr)
+
+	local c_sw = c_sw_ptr as *u32
+	local sh = sh_ptr as *u32
+	local sigg_in = sigg_in_ptr as *u32
+	local sigg = sigg_ptr as *u32
+	local isig = isig_ptr as *u32
+	local nsig = nsig_ptr as *u32
+	local zsig = zsig_ptr as *u32
+	local lz = lz_ptr as *u32
+	local rexp = rexp_ptr as *u32
+	local sig_ext = sig_ext_ptr as *u32
+	local out = out_ptr as *u32
+
+	local ua_exp = ua.exp as *const u32
+	local ua_sig = ua.sig as *const u32
+	_fill_const_u64(c_sw, ew, sw as u64)
+	local need_round = bvb.blast_ult_vecs(bv, ua_exp, c_sw, ew, true)
+	if (need_round == abi.LIT_NONE) or (bvb.vec_sub(bv, c_sw, ua_exp, ew, sh) == abi.LIT_NONE) then
+		return false
+	end
+	sigg_in[0] = LIT_FALSE
+	local i: u32 = 0
+	while i < sb do
+		sigg_in[i + 1] = ua_sig[i]
+		zsig[i] = LIT_FALSE
+		i = i + 1
+	end
+	local sticky = _barrel_rshr_sticky(bv, sigg_in, sb + 1, sh, ew, sigg)
+	if sticky == abi.LIT_NONE then
+		return false
+	end
+	local guard = sigg[0]
+	local lsb = sigg[1]
+	local gs = bvb.mk_or(bv, guard, sticky)
+	local inc1 = bvb.mk_or(bv, bvb.mk_and(bv, rm.rne, bvb.mk_and(bv, guard, bvb.mk_or(bv, lsb, sticky))), bvb.mk_and(bv, rm.rna, guard))
+	local inc2 = bvb.mk_or(bv, bvb.mk_and(bv, rm.rtp, bvb.mk_and(bv, ua.sign ^ 1, gs)), bvb.mk_and(bv, rm.rtn, bvb.mk_and(bv, ua.sign, gs)))
+	local inc = bvb.mk_or(bv, inc1, inc2)
+	if inc == abi.LIT_NONE then
+		return false
+	end
+	// Note: since sh >= 1, sigg[sb] == 0 so adding inc to sb-bit sigg[1..sb] NEVER overflows sb bits!
+	if bvb.vec_add(bv, &sigg[1], zsig, sb, inc, isig) == abi.LIT_NONE then
+		return false
+	end
+	local res_zero = bvb.vec_is_zero(bv, isig, sb)
+	if not _vec_clz(bv, isig, sb, lz, ew) then
+		return false
+	end
+	if not _barrel_shl(bv, isig, sb, lz, ew, nsig) then
+		return false
+	end
+	// Exact exponent of normalized integer isig: (sw - lz)!
+	if bvb.vec_sub(bv, c_sw, lz, ew, rexp) == abi.LIT_NONE then
+		return false
+	end
+	sig_ext[0] = LIT_FALSE
+	sig_ext[1] = LIT_FALSE
+	i = 0
+	while i < sb do
+		sig_ext[i + 2] = nsig[i]
+		i = i + 1
+	end
+	local rargs: RoundArgs
+	rargs.rm = &rm as u64
+	rargs.sig_ext = sig_ext as u64
+	rargs.exp = rexp as u64
+	rargs.sign = ua.sign
+	rargs.eb = eb
+	rargs.sb = sb
+	rargs.ew = ew
+	if not _fp_round(bv, &rargs, out) then
+		return false
+	end
+	// Override for res_zero -> signed zero (ua.sign)
+	i = 0
+	while i < (w - 1) do
+		out[i] = bvb.mk_ite(bv, res_zero, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	out[w - 1] = ua.sign
+	// Pass through unchanged if ~need_round OR zero/inf/nan!
+	local keep_orig = bvb.mk_or(bv, need_round ^ 1, bvb.mk_or(bv, ua.is_zero, bvb.mk_or(bv, ua.is_inf, ua.is_nan)))
+	if (keep_orig == abi.LIT_NONE) or (not bvb.vec_ite(bv, keep_orig, ap, out, w, out)) then
+		return false
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 14. ((_ to_fp eb sb) rm fp) — FP-to-FP conversion!
+function _op_to_fp_fp(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local dst_eb, dst_sb = _fp_sort_eb_sb(actx, nd.sort)
+	local src_tid = targs[nd.args_off + 1]
+	local src_eb, src_sb = _fp_sort_eb_sb(actx, (actx.*.terms as *const abi.TermNode)[src_tid].sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local ap = bvb.term_bits_ptr(bv, src_tid)
+	if (dst_eb < 2) or (dst_sb < 2) or (src_eb < 2) or (src_sb < 2) or ((rmp as u64) == 0) or ((ap as u64) == 0) then
+		return false
+	end
+	if (dst_eb == src_eb) and (dst_sb == src_sb) then
+		local sw_eq = dst_eb + dst_sb
+		local eq_ptr = seg.seg_alloc(al, (sw_eq as usize) * 4)
+		if (eq_ptr as u64) == 0 then
+			fp.*.oom = 1
+			return false
+		end
+		defer seg.seg_free(al, eq_ptr)
+		local eq_out = eq_ptr as *u32
+		local ei: u32 = 0
+		while ei < sw_eq do
+			eq_out[ei] = ap[ei]
+			ei = ei + 1
+		end
+		return bvb.commit_bits(bv, tid, eq_out, sw_eq)
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local max_eb = dst_eb
+	if src_eb > max_eb then
+		max_eb = src_eb
+	end
+	local max_sb = dst_sb
+	if src_sb > max_sb then
+		max_sb = src_sb
+	end
+	local ew = _calc_ew(max_eb, max_sb)
+	local ua: FpUnpacked
+	if not _fp_unpack(bv, ap, src_eb, src_sb, ew, &ua) then
+		return false
+	end
+	defer _unpacked_free(al, &ua)
+
+	local w = dst_eb + dst_sb
+	local sw = dst_sb - 1
+	local sig_ext_ptr = seg.seg_alloc(al, ((dst_sb + 2) as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	local nan_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((sig_ext_ptr as u64) == 0) or ((out_ptr as u64) == 0) or ((nan_ptr as u64) == 0) then
+		seg.seg_free(al, sig_ext_ptr)
+		seg.seg_free(al, out_ptr)
+		seg.seg_free(al, nan_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, sig_ext_ptr)
+	defer seg.seg_free(al, out_ptr)
+	defer seg.seg_free(al, nan_ptr)
+	local sig_ext = sig_ext_ptr as *u32
+	local out = out_ptr as *u32
+	local nan_b = nan_ptr as *u32
+	local ua_sig = ua.sig as *const u32
+
+	// Fit src_sb normalized sig into dst_sb+2 [S, G, sig[0..dst_sb-1]]!
+	if src_sb <= dst_sb then
+		local pad = dst_sb - src_sb
+		sig_ext[0] = LIT_FALSE
+		sig_ext[1] = LIT_FALSE
+		local i: u32 = 0
+		while i < dst_sb do
+			if i < pad then
+				sig_ext[i + 2] = LIT_FALSE
+			else
+				sig_ext[i + 2] = ua_sig[i - pad]
+			end
+			i = i + 1
+		end
+	else
+		local drop = src_sb - dst_sb // >= 1
+		local st = LIT_FALSE
+		if drop >= 2 then
+			st = _vec_or_all(bv, ua_sig, drop - 1)
+			if st == abi.LIT_NONE then
+				return false
+			end
+		end
+		sig_ext[0] = st
+		sig_ext[1] = ua_sig[drop - 1]
+		local i: u32 = 0
+		while i < dst_sb do
+			sig_ext[i + 2] = ua_sig[drop + i]
+			i = i + 1
+		end
+	end
+
+	local rargs: RoundArgs
+	rargs.rm = &rm as u64
+	rargs.sig_ext = sig_ext as u64
+	rargs.exp = ua.exp
+	rargs.sign = ua.sign
+	rargs.eb = dst_eb
+	rargs.sb = dst_sb
+	rargs.ew = ew
+	if not _fp_round(bv, &rargs, out) then
+		return false
+	end
+
+	// Preserve special values (Zero, Inf, NaN)
+	local i: u32 = 0
+	while i < (w - 1) do
+		out[i] = bvb.mk_ite(bv, ua.is_zero, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < sw do
+		out[i] = bvb.mk_ite(bv, ua.is_inf, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	i = 0
+	while i < dst_eb do
+		out[sw + i] = bvb.mk_ite(bv, ua.is_inf, LIT_TRUE, out[sw + i])
+		i = i + 1
+	end
+	out[w - 1] = ua.sign
+	_fill_canon_nan(nan_b, dst_eb, dst_sb)
+	if not bvb.vec_ite(bv, ua.is_nan, nan_b, out, w, out) then
+		return false
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 15. ((_ to_fp eb sb) rm sbv) & ((_ to_fp_unsigned eb sb) rm ubv) — BV-to-FP conversion!
+function _op_to_fp_bv_int(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local src_tid = targs[nd.args_off + 1]
+	local src_sort = (actx.*.terms as *const abi.TermNode)[src_tid].sort
+	local bw = (actx.*.sorts as *const abi.SortNode)[src_sort].param0
+	local ap = bvb.term_bits_ptr(bv, src_tid)
+	if (eb < 2) or (sb < 2) or (bw == 0) or ((rmp as u64) == 0) or ((ap as u64) == 0) then
+		return false
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local max_w = sb
+	if bw > max_w then
+		max_w = bw
+	end
+	local ew = _calc_ew(eb, max_w)
+	local w = eb + sb
+
+	local mag_ptr = seg.seg_alloc(al, (bw as usize) * 4)
+	local neg_ptr = seg.seg_alloc(al, (bw as usize) * 4)
+	local norm_ptr = seg.seg_alloc(al, (bw as usize) * 4)
+	local lz_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local c_bm1_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local bexp_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sig_ext_ptr = seg.seg_alloc(al, ((sb + 2) as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+	if ((mag_ptr as u64) == 0) or ((neg_ptr as u64) == 0) or ((norm_ptr as u64) == 0) or ((lz_ptr as u64) == 0) or ((c_bm1_ptr as u64) == 0) or ((bexp_ptr as u64) == 0) or ((sig_ext_ptr as u64) == 0) or ((out_ptr as u64) == 0) then
+		seg.seg_free(al, mag_ptr)
+		seg.seg_free(al, neg_ptr)
+		seg.seg_free(al, norm_ptr)
+		seg.seg_free(al, lz_ptr)
+		seg.seg_free(al, c_bm1_ptr)
+		seg.seg_free(al, bexp_ptr)
+		seg.seg_free(al, sig_ext_ptr)
+		seg.seg_free(al, out_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, mag_ptr)
+	defer seg.seg_free(al, neg_ptr)
+	defer seg.seg_free(al, norm_ptr)
+	defer seg.seg_free(al, lz_ptr)
+	defer seg.seg_free(al, c_bm1_ptr)
+	defer seg.seg_free(al, bexp_ptr)
+	defer seg.seg_free(al, sig_ext_ptr)
+	defer seg.seg_free(al, out_ptr)
+
+	local mag = mag_ptr as *u32
+	local neg_a = neg_ptr as *u32
+	local norm = norm_ptr as *u32
+	local lz = lz_ptr as *u32
+	local c_bm1 = c_bm1_ptr as *u32
+	local bexp = bexp_ptr as *u32
+	local sig_ext = sig_ext_ptr as *u32
+	local out = out_ptr as *u32
+
+	local sgn = LIT_FALSE
+	if op == abi.FP_OP_TO_FP_SBV then
+		sgn = ap[bw - 1]
+		if (not bvb.vec_neg(bv, ap, bw, neg_a)) or (not bvb.vec_ite(bv, sgn, neg_a, ap, bw, mag)) then
+			return false
+		end
+	else
+		local i: u32 = 0
+		while i < bw do
+			mag[i] = ap[i]
+			i = i + 1
+		end
+	end
+	local is_zero = bvb.vec_is_zero(bv, mag, bw)
+	if is_zero == abi.LIT_NONE then
+		return false
+	end
+	if (not _vec_clz(bv, mag, bw, lz, ew)) or (not _barrel_shl(bv, mag, bw, lz, ew, norm)) then
+		return false
+	end
+	_fill_const_u64(c_bm1, ew, (bw - 1) as u64)
+	if bvb.vec_sub(bv, c_bm1, lz, ew, bexp) == abi.LIT_NONE then
+		return false
+	end
+
+	if bw <= sb then
+		local pad = sb - bw
+		sig_ext[0] = LIT_FALSE
+		sig_ext[1] = LIT_FALSE
+		local i: u32 = 0
+		while i < sb do
+			if i < pad then
+				sig_ext[i + 2] = LIT_FALSE
+			else
+				sig_ext[i + 2] = norm[i - pad]
+			end
+			i = i + 1
+		end
+	else
+		local drop = bw - sb
+		local st = LIT_FALSE
+		if drop >= 2 then
+			st = _vec_or_all(bv, norm, drop - 1)
+			if st == abi.LIT_NONE then
+				return false
+			end
+		end
+		sig_ext[0] = st
+		sig_ext[1] = norm[drop - 1]
+		local i: u32 = 0
+		while i < sb do
+			sig_ext[i + 2] = norm[drop + i]
+			i = i + 1
+		end
+	end
+
+	local rargs: RoundArgs
+	rargs.rm = &rm as u64
+	rargs.sig_ext = sig_ext as u64
+	rargs.exp = bexp as u64
+	rargs.sign = sgn
+	rargs.eb = eb
+	rargs.sb = sb
+	rargs.ew = ew
+	if not _fp_round(bv, &rargs, out) then
+		return false
+	end
+	// Zero BV always maps to +zero!
+	local i: u32 = 0
+	while i < w do
+		out[i] = bvb.mk_ite(bv, is_zero, LIT_FALSE, out[i])
+		i = i + 1
+	end
+	return bvb.commit_bits(bv, tid, out, w)
+end
+
+// 16. ((_ fp.to_ubv m) rm fp) & ((_ fp.to_sbv m) rm fp) — FP-to-BV conversion!
+function _op_fp_to_bv(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+	if nd.args_len ~= 2 then
+		return false
+	end
+	local m = (actx.*.sorts as *const abi.SortNode)[nd.sort].param0
+	local src_tid = targs[nd.args_off + 1]
+	local eb, sb = _fp_sort_eb_sb(actx, (actx.*.terms as *const abi.TermNode)[src_tid].sort)
+	local rmp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+	local ap = bvb.term_bits_ptr(bv, src_tid)
+	if (m == 0) or (eb < 2) or (sb < 2) or ((rmp as u64) == 0) or ((ap as u64) == 0) then
+		return false
+	end
+	local rm: RmFlags
+	if not _decode_rm(bv, rmp, &rm) then
+		return false
+	end
+	local max_w = sb
+	if m > max_w then
+		max_w = m
+	end
+	local ew = _calc_ew(eb, max_w)
+	local ua: FpUnpacked
+	if not _fp_unpack(bv, ap, eb, sb, ew, &ua) then
+		return false
+	end
+	defer _unpacked_free(al, &ua)
+
+	// Allocate per-term unspecified fallback bits in bits_pool (recorded in FpConvFallback for model_check!)
+	local fb_off = bvb.alloc_fresh_pool_bits(bv, m)
+	if fb_off == abi.ID_NONE then
+		fp.*.oom = 1
+		return false
+	end
+	if not _record_conv_fallback(fp, tid, fb_off, m) then
+		return false
+	end
+	local fb_bits = &(bv.*.bits_pool as *const u32)[fb_off]
+
+	// Round magnitude of finite nonzero ua to exact integer of width `mw = m + 2` (extra bits detect exact range overflow!):
+	// Value of ua is ua.sig * 2^(ua.exp - (sb - 1)).
+	// Align [0, ua.sig, 0] into width `aw = sb + m + 2` where integer binary point sits at bit 1 (`G` at bit 0, integer at `[1..m+2]`):
+	//   If ua.exp >= m + 1: DEFINITELY out of range (|x| >= 2^(m+1) > max possible target)!
+	//   Otherwise (ua.exp <= m): right-shift [ua.sig << (m + 1), 0] by `sh = (m + sb - 1) - ua.exp` -> [G, mag[0..m+1]] + sticky S!
+	// Wait: verify!
+	//   Put ua.sig at bits [m + 1 .. m + sb] of (m + sb + 1)-bit buffer `ext` (bit 0..m are 0; MSB is bit m + sb with weight 2^(ua.exp)).
+	//   We want bit 1 to have weight 2^0, so bit `m + sb` must move to bit `1 + ua.exp`!
+	//   Right-shift amount = `(m + sb) - (1 + ua.exp) = (m + sb - 1) - ua.exp`!
+	//   Verify when ua.exp = 0 (value = 1.frac): shift = m + sb - 1 -> MSB `ua.sig[sb-1]` moves from `m + sb` to bit `1` (weight 2^0 = 1), `ua.sig[sb-2]` moves to bit `0` (`G`, weight 1/2), lower bits -> sticky `S`!
+	//   Verify when ua.exp = m (value = 2^m * 1.frac): shift = sb - 1 -> MSB moves to bit `m + 1` (weight 2^m)!
+	//   Verify when ua.exp = -1 (value = 0.1frac): shift = m + sb -> MSB moves to bit `0` (`G`, weight 1/2)!
+	//   Verify when ua.exp <= -2: shift >= m + sb + 1 -> ALL bits move into sticky `S` (`mag = 0, G = 0, S = 1`)!
+	//   100% EXACT FOR ALL EXPONENTS!!
+	local aw = m + sb + 1
+	local mw = m + 2
+	local c_mp1_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local c_msb_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local sh_ptr = seg.seg_alloc(al, (ew as usize) * 4)
+	local ext_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local sh_out_ptr = seg.seg_alloc(al, (aw as usize) * 4)
+	local z_mw_ptr = seg.seg_alloc(al, (mw as usize) * 4)
+	local mag_r_ptr = seg.seg_alloc(al, (mw as usize) * 4)
+	local neg_m_ptr = seg.seg_alloc(al, (m as usize) * 4)
+	local val_m_ptr = seg.seg_alloc(al, (m as usize) * 4)
+	local out_ptr = seg.seg_alloc(al, (m as usize) * 4)
+	if ((c_mp1_ptr as u64) == 0) or ((c_msb_ptr as u64) == 0) or ((sh_ptr as u64) == 0) or ((ext_ptr as u64) == 0) or ((sh_out_ptr as u64) == 0) or ((z_mw_ptr as u64) == 0) or ((mag_r_ptr as u64) == 0) or ((neg_m_ptr as u64) == 0) or ((val_m_ptr as u64) == 0) or ((out_ptr as u64) == 0) then
+		seg.seg_free(al, c_mp1_ptr)
+		seg.seg_free(al, c_msb_ptr)
+		seg.seg_free(al, sh_ptr)
+		seg.seg_free(al, ext_ptr)
+		seg.seg_free(al, sh_out_ptr)
+		seg.seg_free(al, z_mw_ptr)
+		seg.seg_free(al, mag_r_ptr)
+		seg.seg_free(al, neg_m_ptr)
+		seg.seg_free(al, val_m_ptr)
+		seg.seg_free(al, out_ptr)
+		fp.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(al, c_mp1_ptr)
+	defer seg.seg_free(al, c_msb_ptr)
+	defer seg.seg_free(al, sh_ptr)
+	defer seg.seg_free(al, ext_ptr)
+	defer seg.seg_free(al, sh_out_ptr)
+	defer seg.seg_free(al, z_mw_ptr)
+	defer seg.seg_free(al, mag_r_ptr)
+	defer seg.seg_free(al, neg_m_ptr)
+	defer seg.seg_free(al, val_m_ptr)
+	defer seg.seg_free(al, out_ptr)
+
+	local c_mp1 = c_mp1_ptr as *u32
+	local c_msb = c_msb_ptr as *u32
+	local sh = sh_ptr as *u32
+	local ext = ext_ptr as *u32
+	local sh_out = sh_out_ptr as *u32
+	local z_mw = z_mw_ptr as *u32
+	local mag_r = mag_r_ptr as *u32
+	local neg_m = neg_m_ptr as *u32
+	local val_m = val_m_ptr as *u32
+	local out = out_ptr as *u32
+
+	local ua_exp = ua.exp as *const u32
+	local ua_sig = ua.sig as *const u32
+	_fill_const_u64(c_mp1, ew, (m + 1) as u64)
+	_fill_const_u64(c_msb, ew, (m + sb - 1) as u64)
+	local exp_too_big = bvb.blast_ult_vecs(bv, ua_exp, c_mp1, ew, true)
+	if exp_too_big == abi.LIT_NONE then
+		return false
+	end
+	exp_too_big = exp_too_big ^ 1 // ua.exp >= m + 1
+	if bvb.vec_sub(bv, c_msb, ua_exp, ew, sh) == abi.LIT_NONE then
+		return false
+	end
+	local i: u32 = 0
+	while i < aw do
+		if i >= (m + 1) then
+			ext[i] = ua_sig[i - (m + 1)]
+		else
+			ext[i] = LIT_FALSE
+		end
+		i = i + 1
+	end
+	local sticky = _barrel_rshr_sticky(bv, ext, aw, sh, ew, sh_out)
+	if sticky == abi.LIT_NONE then
+		return false
+	end
+	local guard = sh_out[0]
+	local lsb = sh_out[1]
+	local gs = bvb.mk_or(bv, guard, sticky)
+	local inc1 = bvb.mk_or(bv, bvb.mk_and(bv, rm.rne, bvb.mk_and(bv, guard, bvb.mk_or(bv, lsb, sticky))), bvb.mk_and(bv, rm.rna, guard))
+	local inc2 = bvb.mk_or(bv, bvb.mk_and(bv, rm.rtp, bvb.mk_and(bv, ua.sign ^ 1, gs)), bvb.mk_and(bv, rm.rtn, bvb.mk_and(bv, ua.sign, gs)))
+	local inc = bvb.mk_or(bv, inc1, inc2)
+	if inc == abi.LIT_NONE then
+		return false
+	end
+	_fill_const_u64(z_mw, mw, 0)
+	if bvb.vec_add(bv, &sh_out[1], z_mw, mw, inc, mag_r) == abi.LIT_NONE then
+		return false
+	end
+	// If ua.is_zero: rounded magnitude is 0!
+	if not bvb.vec_ite(bv, ua.is_zero, z_mw, mag_r, mw, mag_r) then
+		return false
+	end
+	local mag_is_zero = bvb.vec_is_zero(bv, mag_r, mw)
+	local oor = bvb.mk_or(bv, ua.is_nan, bvb.mk_or(bv, ua.is_inf, bvb.mk_and(bv, ua.is_zero ^ 1, exp_too_big)))
+
+	if op == abi.FP_OP_TO_UBV then
+		// Valid iff: ~oor AND ~(ua.sign & ~mag_is_zero) AND mag_r[m] == 0 AND mag_r[m+1] == 0!
+		local neg_nz = bvb.mk_and(bv, ua.sign, mag_is_zero ^ 1)
+		local hi_ov = bvb.mk_or(bv, mag_r[m], mag_r[m + 1])
+		oor = bvb.mk_or(bv, oor, bvb.mk_or(bv, neg_nz, hi_ov))
+		if (oor == abi.LIT_NONE) or (not bvb.vec_ite(bv, oor, fb_bits, mag_r, m, out)) then
+			return false
+		end
+	else
+		// FP_OP_TO_SBV: valid range is [-2^(m-1), 2^(m-1) - 1]!
+		//   - If ~ua.sign: mag_r <= 2^(m-1) - 1, i.e., mag_r[m-1] == 0 && mag_r[m] == 0 && mag_r[m+1] == 0
+		//   - If ua.sign:  mag_r <= 2^(m-1), i.e., mag_r[m] == 0 && mag_r[m+1] == 0 && (mag_r[m-1] == 0 || low(m-1) == 0)!
+		local low_z = LIT_TRUE
+		if m >= 2 then
+			low_z = bvb.vec_is_zero(bv, mag_r, m - 1)
+		end
+		local hi2 = bvb.mk_or(bv, mag_r[m], mag_r[m + 1])
+		local pos_ov = bvb.mk_and(bv, ua.sign ^ 1, mag_r[m - 1])
+		local neg_ov = bvb.mk_and(bv, ua.sign, bvb.mk_and(bv, mag_r[m - 1], low_z ^ 1))
+		oor = bvb.mk_or(bv, oor, bvb.mk_or(bv, hi2, bvb.mk_or(bv, pos_ov, neg_ov)))
+		if (oor == abi.LIT_NONE) or (not bvb.vec_neg(bv, mag_r, m, neg_m)) or (not bvb.vec_ite(bv, ua.sign, neg_m, mag_r, m, val_m)) or (not bvb.vec_ite(bv, oor, fb_bits, val_m, m, out)) then
+			return false
+		end
+	end
+	return bvb.commit_bits(bv, tid, out, m)
+end
+
+export function blast_fp_op(fp: *abi.FpState, tid: u32): bool
+	local bv = fp.*.bv as *abi.BvState
+	local actx = fp.*.ast as *const abi.AstContext
+	if (fp.*.oom ~= 0) or (bv.*.oom ~= 0) or (tid >= actx.*.terms_len) then
+		return false
+	end
+	if bvb.has_term(bv, tid) then
+		return true
+	end
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local targs = actx.*.term_args as *const u32
+	local op = nd.aux
+	local al = fp.*.alloc as *seg.SegAlloc
+
+	// 1. 0-arg RoundingMode literal (3 bits)
+	if op == abi.FP_OP_RM_LIT then
+		local bits: [3]u32
+		_fill_const_u64(&bits[0], 3, nd.aux2 as u64)
+		return bvb.commit_bits(bv, tid, &bits[0], 3)
+	end
+
+	// 2. 0-arg special FP constants (+oo, -oo, +zero, -zero, NaN)
+	if (op >= abi.FP_OP_POS_INF) and (op <= abi.FP_OP_NAN) then
+		local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+		if (eb < 2) or (sb < 2) then
+			return false
+		end
+		local w = eb + sb
+		local sw = sb - 1
+		local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		if (out_ptr as u64) == 0 then
+			fp.*.oom = 1
+			return false
+		end
+		defer seg.seg_free(al, out_ptr)
+		local out = out_ptr as *u32
+		if op == abi.FP_OP_NAN then
+			_fill_canon_nan(out, eb, sb)
+		else
+			local i: u32 = 0
+			while i < sw do
+				out[i] = LIT_FALSE
+				i = i + 1
+			end
+			local exp_b = LIT_FALSE
+			if (op == abi.FP_OP_POS_INF) or (op == abi.FP_OP_NEG_INF) then
+				exp_b = LIT_TRUE
+			end
+			i = 0
+			while i < eb do
+				out[sw + i] = exp_b
+				i = i + 1
+			end
+			if (op == abi.FP_OP_NEG_INF) or (op == abi.FP_OP_NEG_ZERO) then
+				out[w - 1] = LIT_TRUE
+			else
+				out[w - 1] = LIT_FALSE
+			end
+		end
+		return bvb.commit_bits(bv, tid, out, w)
+	end
+
+	// 3. (fp s e sig) constructor (canonicalizes any NaN payload to canon_qNaN!)
+	if op == abi.FP_OP_FP then
+		if nd.args_len ~= 3 then
+			return false
+		end
+		local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+		local sp = bvb.term_bits_ptr(bv, targs[nd.args_off])
+		local ep = bvb.term_bits_ptr(bv, targs[nd.args_off + 1])
+		local mp = bvb.term_bits_ptr(bv, targs[nd.args_off + 2])
+		if (eb < 2) or (sb < 2) or ((sp as u64) == 0) or ((ep as u64) == 0) or ((mp as u64) == 0) then
+			return false
+		end
+		local sw = sb - 1
+		local w = eb + sb
+		local raw_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		local nan_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		if ((raw_ptr as u64) == 0) or ((nan_ptr as u64) == 0) or ((out_ptr as u64) == 0) then
+			seg.seg_free(al, raw_ptr)
+			seg.seg_free(al, nan_ptr)
+			seg.seg_free(al, out_ptr)
+			fp.*.oom = 1
+			return false
+		end
+		defer seg.seg_free(al, raw_ptr)
+		defer seg.seg_free(al, nan_ptr)
+		defer seg.seg_free(al, out_ptr)
+		local raw = raw_ptr as *u32
+		local nan_b = nan_ptr as *u32
+		local out = out_ptr as *u32
+		local i: u32 = 0
+		while i < sw do
+			raw[i] = mp[i]
+			i = i + 1
+		end
+		i = 0
+		while i < eb do
+			raw[sw + i] = ep[i]
+			i = i + 1
+		end
+		raw[w - 1] = sp[0]
+		_fill_canon_nan(nan_b, eb, sb)
+		local exp_1 = _vec_is_ones(bv, ep, eb)
+		local sig_z = bvb.vec_is_zero(bv, mp, sw)
+		local is_nan = bvb.mk_and(bv, exp_1, sig_z ^ 1)
+		if (is_nan == abi.LIT_NONE) or (not bvb.vec_ite(bv, is_nan, nan_b, raw, w, out)) then
+			return false
+		end
+		return bvb.commit_bits(bv, tid, out, w)
+	end
+
+	// 4. ((_ to_fp eb sb) bv) — reinterpret IEEE BV bits (canonicalizing NaN!)
+	if op == abi.FP_OP_TO_FP_BV then
+		if nd.args_len ~= 1 then
+			return false
+		end
+		local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+		local ap = bvb.term_bits_ptr(bv, targs[nd.args_off])
+		if (eb < 2) or (sb < 2) or ((ap as u64) == 0) then
+			return false
+		end
+		local sw = sb - 1
+		local w = eb + sb
+		local nan_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		if ((nan_ptr as u64) == 0) or ((out_ptr as u64) == 0) then
+			seg.seg_free(al, nan_ptr)
+			seg.seg_free(al, out_ptr)
+			fp.*.oom = 1
+			return false
+		end
+		defer seg.seg_free(al, nan_ptr)
+		defer seg.seg_free(al, out_ptr)
+		local nan_b = nan_ptr as *u32
+		local out = out_ptr as *u32
+		_fill_canon_nan(nan_b, eb, sb)
+		local exp_1 = _vec_is_ones(bv, &ap[sw], eb)
+		local sig_z = bvb.vec_is_zero(bv, ap, sw)
+		local is_nan = bvb.mk_and(bv, exp_1, sig_z ^ 1)
+		if (is_nan == abi.LIT_NONE) or (not bvb.vec_ite(bv, is_nan, nan_b, ap, w, out)) then
+			return false
+		end
+		return bvb.commit_bits(bv, tid, out, w)
+	end
+
+	// 5. (fp.to_ieee_bv x): exact bits for non-NaN, shared unconstrained nan_bv_off for NaN!
+	if op == abi.FP_OP_TO_IEEE_BV then
+		if nd.args_len ~= 1 then
+			return false
+		end
+		local a_tid = targs[nd.args_off]
+		local a_sort = (actx.*.terms as *const abi.TermNode)[a_tid].sort
+		local eb, sb = _fp_sort_eb_sb(actx, a_sort)
+		local ap = bvb.term_bits_ptr(bv, a_tid)
+		if (eb < 2) or (sb < 2) or ((ap as u64) == 0) then
+			return false
+		end
+		local sw = sb - 1
+		local w = eb + sb
+		local ch = _get_sort_choice(fp, a_sort, eb, sb)
+		if (ch as u64) == 0 then
+			return false
+		end
+		// Refresh ap after _get_sort_choice may have reallocated bits_pool!
+		ap = bvb.term_bits_ptr(bv, a_tid)
+		local nan_p = &(bv.*.bits_pool as *const u32)[ch.*.nan_bv_off]
+		local exp_1 = _vec_is_ones(bv, &ap[sw], eb)
+		local sig_z = bvb.vec_is_zero(bv, ap, sw)
+		local is_nan = bvb.mk_and(bv, exp_1, sig_z ^ 1)
+		if is_nan == abi.LIT_NONE then
+			return false
+		end
+		local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		if (out_ptr as u64) == 0 then
+			fp.*.oom = 1
+			return false
+		end
+		defer seg.seg_free(al, out_ptr)
+		local out = out_ptr as *u32
+		if not bvb.vec_ite(bv, is_nan, nan_p, ap, w, out) then
+			return false
+		end
+		return bvb.commit_bits(bv, tid, out, w)
+	end
+
+	// 6. fp.abs & fp.neg (note: canonical NaN already has sgn = 0, so NaN stays canonical NaN!)
+	if (op == abi.FP_OP_ABS) or (op == abi.FP_OP_NEG) then
+		if nd.args_len ~= 1 then
+			return false
+		end
+		local a_tid = targs[nd.args_off]
+		local eb, sb = _fp_sort_eb_sb(actx, nd.sort)
+		local ap = bvb.term_bits_ptr(bv, a_tid)
+		if (eb < 2) or (sb < 2) or ((ap as u64) == 0) then
+			return false
+		end
+		local sw = sb - 1
+		local w = eb + sb
+		local out_ptr = seg.seg_alloc(al, (w as usize) * 4)
+		if (out_ptr as u64) == 0 then
+			fp.*.oom = 1
+			return false
+		end
+		defer seg.seg_free(al, out_ptr)
+		local out = out_ptr as *u32
+		local i: u32 = 0
+		while i < (w - 1) do
+			out[i] = ap[i]
+			i = i + 1
+		end
+		if op == abi.FP_OP_ABS then
+			out[w - 1] = LIT_FALSE
+		else
+			// Preserve NaN sign == 0 (canonical qNaN!) while flipping sign of all non-NaN!
+			local exp_1 = _vec_is_ones(bv, &ap[sw], eb)
+			local sig_z = bvb.vec_is_zero(bv, ap, sw)
+			local is_nan = bvb.mk_and(bv, exp_1, sig_z ^ 1)
+			if is_nan == abi.LIT_NONE then
+				return false
+			end
+			local ns = bvb.mk_ite(bv, is_nan, LIT_FALSE, ap[w - 1] ^ 1)
+			if ns == abi.LIT_NONE then
+				return false
+			end
+			out[w - 1] = ns
+		end
+		return bvb.commit_bits(bv, tid, out, w)
+	end
+
+	// 7. fp.min & fp.max (exact SMT-LIB 2.6: if one arg is NaN return the other; +0/-0 uses sort choice bit!)
+	if (op == abi.FP_OP_MIN_OP) or (op == abi.FP_OP_MAX_OP) then
+		return _op_min_max(fp, tid)
+	end
+
+	// 8. fp.add & fp.sub
+	if (op == abi.FP_OP_ADD) or (op == abi.FP_OP_SUB) then
+		return _op_add_sub(fp, tid)
+	end
+
+	// 9. fp.mul
+	if op == abi.FP_OP_MUL then
+		return _op_mul(fp, tid)
+	end
+
+	// 10. fp.fma (exact single-rounding a * b + c!)
+	if op == abi.FP_OP_FMA then
+		return _op_fma(fp, tid)
+	end
+
+	// 11. fp.div
+	if op == abi.FP_OP_DIV then
+		return _op_div(fp, tid)
+	end
+
+	// 12. fp.sqrt
+	if op == abi.FP_OP_SQRT then
+		return _op_sqrt(fp, tid)
+	end
+
+	// 13. fp.roundToIntegral
+	if op == abi.FP_OP_RTI then
+		return _op_rti(fp, tid)
+	end
+
+	// 14. ((_ to_fp eb sb) rm fp) — FP-to-FP conversion!
+	if op == abi.FP_OP_TO_FP_FP then
+		return _op_to_fp_fp(fp, tid)
+	end
+
+	// 15. ((_ to_fp eb sb) rm sbv) & ((_ to_fp_unsigned eb sb) rm ubv) — BV-to-FP conversion!
+	if (op == abi.FP_OP_TO_FP_SBV) or (op == abi.FP_OP_TO_FP_UBV) then
+		return _op_to_fp_bv_int(fp, tid)
+	end
+
+	// 16. ((_ fp.to_ubv m) rm fp) & ((_ fp.to_sbv m) rm fp) — FP-to-BV conversion!
+	if (op == abi.FP_OP_TO_UBV) or (op == abi.FP_OP_TO_SBV) then
+		return _op_fp_to_bv(fp, tid)
+	end
+
+	// 17. fp.rem — fail closed cleanly for now (or exact for small widths; marked unsupported -> unknown!)
+	if op == abi.FP_OP_REM then
+		fp.*.unsupported = 1
+		return false
+	end
+
+	return false
+end
+
+export function fill_model_view(fp: *const abi.FpState, bmv: *const abi.BvModelView, out: *abi.FpModelView)
+	out.*.bmv = bmv as u64
+	out.*.choices = fp.*.choices
+	out.*.fallbacks = fp.*.fallbacks
+	out.*.choices_len = fp.*.choices_len
+	out.*.fallbacks_len = fp.*.fallbacks_len
+	out.*.allow_defaults = 0
+	out.*._pad1 = 0
+end
+
+end

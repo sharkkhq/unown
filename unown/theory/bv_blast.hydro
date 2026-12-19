@@ -109,6 +109,40 @@ function _commit_bits(bv: *abi.BvState, tid: u32, src: *const u32, w: u32): bool
 	return true
 end
 
+export function commit_bits(bv: *abi.BvState, tid: u32, src: *const u32, w: u32): bool
+	return _commit_bits(bv, tid, src, w)
+end
+
+// Allocate `w` fresh unconstrained SAT literals directly into BvState.bits_pool (rewound on scope_pop!)
+// Returns starting offset in bits_pool, or abi.ID_NONE on failure.
+export function alloc_fresh_pool_bits(bv: *abi.BvState, w: u32): u32
+	if (bv.*.oom ~= 0) or (w == 0) then
+		return abi.ID_NONE
+	end
+	if w > (MAX_ITEMS - bv.*.bits_pool_len) then
+		bv.*.oom = 1
+		return abi.ID_NONE
+	end
+	local a = bv.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &bv.*.bits_pool, &bv.*.bits_pool_cap, bv.*.bits_pool_len + w, 4) then
+		bv.*.oom = 1
+		return abi.ID_NONE
+	end
+	local off = bv.*.bits_pool_len
+	local pool = bv.*.bits_pool as *u32
+	local i: u32 = 0
+	while i < w do
+		local l = _new_lit(bv)
+		if l == abi.LIT_NONE then
+			return abi.ID_NONE
+		end
+		pool[off + i] = l
+		i = i + 1
+	end
+	bv.*.bits_pool_len = off + w
+	return off
+end
+
 // ============================================================================
 // Constant-Folding SAT Gate Builders (with optional DRAT logging)
 // ============================================================================
@@ -128,6 +162,66 @@ function _add_clause(bv: *abi.BvState, lits: *const u32, len: u32): bool
 		return false
 	end
 	return true
+end
+
+export function add_clause(bv: *abi.BvState, lits: *const u32, len: u32): bool
+	return _add_clause(bv, lits, len)
+end
+
+export function new_lit(bv: *abi.BvState): u32
+	return _new_lit(bv)
+end
+
+export function mk_and(bv: *abi.BvState, a: u32, b: u32): u32
+	return _mk_and(bv, a, b)
+end
+
+export function mk_or(bv: *abi.BvState, a: u32, b: u32): u32
+	return _mk_or(bv, a, b)
+end
+
+export function mk_xor(bv: *abi.BvState, a: u32, b: u32): u32
+	return _mk_xor(bv, a, b)
+end
+
+export function mk_ite(bv: *abi.BvState, c: u32, t: u32, e: u32): u32
+	return _mk_ite(bv, c, t, e)
+end
+
+export function mk_and_vec(bv: *abi.BvState, lits: *const u32, len: u32): u32
+	return _mk_and_vec(bv, lits, len)
+end
+
+export function vec_add(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, cin: u32, out: *u32): u32
+	return _vec_add(bv, a, b, w, cin, out)
+end
+
+export function vec_sub(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, out: *u32): u32
+	return _vec_sub(bv, a, b, w, out)
+end
+
+export function vec_neg(bv: *abi.BvState, a: *const u32, w: u32, out: *u32): bool
+	return _vec_neg(bv, a, w, out)
+end
+
+export function vec_ite(bv: *abi.BvState, cond: u32, t: *const u32, e: *const u32, w: u32, out: *u32): bool
+	return _vec_ite(bv, cond, t, e, w, out)
+end
+
+export function vec_mul(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, out: *u32): bool
+	return _vec_mul(bv, a, b, w, out)
+end
+
+export function vec_udiv_urem(bv: *abi.BvState, a: *const u32, b: *const u32, w: u32, q_out: *u32, r_out: *u32): bool
+	return _vec_udiv_urem(bv, a, b, w, q_out, r_out)
+end
+
+export function vec_is_zero(bv: *abi.BvState, a: *const u32, w: u32): u32
+	return _vec_is_zero(bv, a, w)
+end
+
+export function blast_ult_vecs(bv: *abi.BvState, ap: *const u32, bp: *const u32, w: u32, flip_msb: bool): u32
+	return _blast_ult_vecs(bv, ap, bp, w, flip_msb)
 end
 
 function _add_c2(bv: *abi.BvState, a: u32, b: u32): bool
