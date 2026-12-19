@@ -333,6 +333,7 @@ test: build check
 	bash tests/test_m9c.sh
 	bash tests/test_m10.sh
 	bash tests/test_c2.sh
+	bash tests/test_c5.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown

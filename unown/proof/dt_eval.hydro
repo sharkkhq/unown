@@ -2040,6 +2040,161 @@ function _dt_out_sym(st: *const DtState, sym: u32, out: *abi.OutBuf): bool
 	return hsh.out_smt_sym(out, p, n)
 end
 
+function _dt_out_sort(st: *const DtState, root: u32, out: *abi.OutBuf): bool
+	local actx = st.*.ast as *const abi.AstContext
+	if ((actx as u64) == 0) or (st.*.sorts == 0) or (root >= st.*.sorts_len) then
+		return false
+	end
+	local a = st.*.alloc as *seg.SegAlloc
+	local cap: u32 = 32
+	local sp = seg.seg_alloc(a, (cap as usize) * 8)
+	if (sp as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, sp)
+	local stk = sp as *u32
+	stk[0] = root
+	stk[1] = 0
+	local len: u32 = 1
+	local sorts = st.*.sorts as *const abi.SortNode
+	local sargs = actx.*.sort_args as *const u32
+	local s_bool = "Bool"
+	local s_int = "Int"
+	local s_real = "Real"
+	local s_str = "String"
+	local s_rl = "RegLan"
+	local s_rm = "RoundingMode"
+	local s_bv = "(_ BitVec "
+	local s_fp = "(_ FloatingPoint "
+	local s_arr = "(Array"
+	while len > 0 do
+		len = len - 1
+		local sid = stk[len * 2]
+		local stg = stk[len * 2 + 1]
+		if stg == 1 then
+			if not hsh.out_byte(out, 41) then
+				return false
+			end
+			continue
+		end
+		if stg == 2 then
+			if not hsh.out_byte(out, 32) then
+				return false
+			end
+			continue
+		end
+		if sid >= st.*.sorts_len then
+			return false
+		end
+		local nd = sorts[sid as usize]
+		if nd.kind == abi.SORT_BOOL then
+			if not hsh.out_cstr(out, &s_bool[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_INT then
+			if not hsh.out_cstr(out, &s_int[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_REAL then
+			if not hsh.out_cstr(out, &s_real[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_STRING then
+			if not hsh.out_cstr(out, &s_str[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_REGLAN then
+			if not hsh.out_cstr(out, &s_rl[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_RM then
+			if not hsh.out_cstr(out, &s_rm[0]) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_BITVEC then
+			if (not hsh.out_cstr(out, &s_bv[0])) or (not hsh.out_u64(out, nd.param0 as u64)) or (not hsh.out_byte(out, 41)) then
+				return false
+			end
+		elseif nd.kind == abi.SORT_FP then
+			if (not hsh.out_cstr(out, &s_fp[0])) or (not hsh.out_u64(out, nd.param0 as u64)) or (not hsh.out_byte(out, 32)) or (not hsh.out_u64(out, nd.param1 as u64)) or (not hsh.out_byte(out, 41)) then
+				return false
+			end
+		elseif (nd.kind == abi.SORT_ARRAY) and (nd.args_len == 2) then
+			if (len + 5) > cap then
+				local ncap = cap * 2
+				while ncap < (len + 5) do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, sp, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					return false
+				end
+				sp = np
+				cap = ncap
+				stk = sp as *u32
+			end
+			if not hsh.out_cstr(out, &s_arr[0]) then
+				return false
+			end
+			stk[len * 2] = 0
+			stk[len * 2 + 1] = 1
+			len = len + 1
+			stk[len * 2] = sargs[nd.args_off + 1]
+			stk[len * 2 + 1] = 0
+			len = len + 1
+			stk[len * 2] = 0
+			stk[len * 2 + 1] = 2
+			len = len + 1
+			stk[len * 2] = sargs[nd.args_off]
+			stk[len * 2 + 1] = 0
+			len = len + 1
+			stk[len * 2] = 0
+			stk[len * 2 + 1] = 2
+			len = len + 1
+		elseif (nd.kind == abi.SORT_UNINTERP) or (nd.kind == abi.SORT_DATATYPE) then
+			if nd.args_len == 0 then
+				if not _dt_out_sym(st, nd.name, out) then
+					return false
+				end
+			else
+				local need = len + 1 + nd.args_len * 2
+				if need > cap then
+					local ncap = cap * 2
+					while ncap < need do
+						ncap = ncap * 2
+					end
+					local np = seg.seg_realloc(a, sp, (ncap as usize) * 8)
+					if (np as u64) == 0 then
+						return false
+					end
+					sp = np
+					cap = ncap
+					stk = sp as *u32
+				end
+				if (not hsh.out_byte(out, 40)) or (not _dt_out_sym(st, nd.name, out)) then
+					return false
+				end
+				stk[len * 2] = 0
+				stk[len * 2 + 1] = 1
+				len = len + 1
+				local k = nd.args_len
+				while k > 0 do
+					k = k - 1
+					stk[len * 2] = sargs[nd.args_off + k]
+					stk[len * 2 + 1] = 0
+					len = len + 1
+					stk[len * 2] = 0
+					stk[len * 2 + 1] = 2
+					len = len + 1
+				end
+			end
+		else
+			return false
+		end
+	end
+	return true
+end
+
 function _dt_out_uninterp_val(st: *const DtState, sort_id: u32, val: u64, out: *abi.OutBuf): bool
 	if st.*.sorts == 0 then
 		return false
@@ -2161,8 +2316,15 @@ function _dt_format_value(st: *DtState, root_val: u64, root_sort: u32, out: *abi
 				return false
 			end
 			if vn.args_len == 0 then
-				if not _dt_out_sym(st, cd.sym, out) then
-					return false
+				if (st.*.sorts ~= 0) and (sort_id < st.*.sorts_len) and ((st.*.sorts as *const abi.SortNode)[sort_id as usize].args_len > 0) then
+					local s_as = "(as "
+					if (not hsh.out_cstr(out, &s_as[0])) or (not _dt_out_sym(st, cd.sym, out)) or (not hsh.out_byte(out, 32)) or (not _dt_out_sort(st, sort_id, out)) or (not hsh.out_byte(out, 41)) then
+						return false
+					end
+				else
+					if not _dt_out_sym(st, cd.sym, out) then
+						return false
+					end
 				end
 				st.*.fmt_len = top_idx
 				continue

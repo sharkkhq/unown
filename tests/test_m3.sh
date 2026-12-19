@@ -372,7 +372,7 @@ PY
 fi
 echo "  PASS: get-model & get-value for Bool and uninterpreted sorts${Z3_NOTE}"
 
-echo "=== 10. Mixed QF_UF + Int / BitVec Fail-Closed to unknown ==="
+echo "=== 10. Mixed QF_UF + Int (now solved by C2 QF_UFLIA) & Mixed QF_UF + BitVec Fail-Closed ==="
 OUT10A="$("$UNOWN" -smt2 -in <<'EOF'
 (set-logic QF_UF)
 (declare-sort U 0)
@@ -384,11 +384,7 @@ OUT10A="$("$UNOWN" -smt2 -in <<'EOF'
 EOF
 )"
 printf '%s\n' "$OUT10A"
-printf '%s\n' "$OUT10A" | grep -q '^unknown$'
-if printf '%s\n' "$OUT10A" | grep -Eq '^(sat|unsat)$'; then
-	echo "FAIL: mixed QF_UF+Int must not return sat/unsat"
-	exit 1
-fi
+printf '%s\n' "$OUT10A" | grep -q '^unsat$'
 OUT10B="$("$UNOWN" -smt2 -in <<'EOF'
 (set-logic QF_UF)
 (declare-sort U 0)
@@ -405,7 +401,7 @@ if printf '%s\n' "$OUT10B" | grep -Eq '^(sat|unsat)$'; then
 	echo "FAIL: mixed QF_UF+BitVec must not return sat/unsat"
 	exit 1
 fi
-echo "  PASS: mixed QF_UF + Int/BitVec fails closed to unknown"
+echo "  PASS: QF_UF+Int solved unsat (C2), mixed QF_UF+BitVec fails closed to unknown"
 
 echo "=== 11. Deep 600-Nested UF-Chain Stack Safety ==="
 python3 - <<'PY' | "$UNOWN" -smt2 -in > "$TMP/deep_uf.out"

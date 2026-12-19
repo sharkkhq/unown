@@ -465,6 +465,18 @@ export function mk_dt_sort(ctx: *abi.AstContext, name_sym: u32): u32
 	return _sort_intern(ctx, &nd, 0 as *const u32)
 end
 
+export function mk_dt_sort_app(ctx: *abi.AstContext, name_sym: u32, args: *const u32, args_len: u32): u32
+	local nd: abi.SortNode
+	nd.kind = abi.SORT_DATATYPE
+	nd.name = name_sym
+	nd.param0 = 0
+	nd.param1 = 0
+	nd.args_off = 0
+	nd.args_len = args_len
+	nd.hash = 0
+	return _sort_intern(ctx, &nd, args)
+end
+
 // ============================================================================
 // Algebraic Datatype Registry (grow-by-2x, zero caps)
 // ============================================================================
@@ -623,6 +635,70 @@ export function find_dt_tester(ctx: *const abi.AstContext, sym: u32): u32
 	while i > 0 do
 		i = i - 1
 		if arr[i].tester_sym == sym then
+			return i
+		end
+	end
+	return abi.ID_NONE
+end
+
+export function find_dt_ctor_by_sort(ctx: *const abi.AstContext, sym: u32, dt_sort_id: u32): u32
+	local ds = ctx.*.dt_sorts as *const abi.DtSortDesc
+	local cs = ctx.*.dt_ctors as *const abi.DtCtorDesc
+	local i = ctx.*.dt_ctors_len
+	while i > 0 do
+		i = i - 1
+		if (cs[i].sym == sym) and (ds[cs[i].dt_id].sort_id == dt_sort_id) then
+			return i
+		end
+	end
+	return abi.ID_NONE
+end
+
+export function find_dt_ctor_by_args(ctx: *const abi.AstContext, sym: u32, arg_sorts: *const u32, n_args: u32): u32
+	local cs = ctx.*.dt_ctors as *const abi.DtCtorDesc
+	local ss = ctx.*.dt_sels as *const abi.DtSelDesc
+	local i = ctx.*.dt_ctors_len
+	while i > 0 do
+		i = i - 1
+		if (cs[i].sym == sym) and (cs[i].sels_len == n_args) then
+			local ok = true
+			local j: u32 = 0
+			while j < n_args do
+				if ss[cs[i].sels_off + j].field_sort ~= arg_sorts[j] then
+					ok = false
+					break
+				end
+				j = j + 1
+			end
+			if ok then
+				return i
+			end
+		end
+	end
+	return abi.ID_NONE
+end
+
+export function find_dt_sel_by_sort(ctx: *const abi.AstContext, sym: u32, dt_sort_id: u32): u32
+	local ds = ctx.*.dt_sorts as *const abi.DtSortDesc
+	local cs = ctx.*.dt_ctors as *const abi.DtCtorDesc
+	local ss = ctx.*.dt_sels as *const abi.DtSelDesc
+	local i = ctx.*.dt_sels_len
+	while i > 0 do
+		i = i - 1
+		if (ss[i].sym == sym) and (ds[cs[ss[i].ctor_id].dt_id].sort_id == dt_sort_id) then
+			return i
+		end
+	end
+	return abi.ID_NONE
+end
+
+export function find_dt_tester_by_sort(ctx: *const abi.AstContext, sym: u32, dt_sort_id: u32): u32
+	local ds = ctx.*.dt_sorts as *const abi.DtSortDesc
+	local cs = ctx.*.dt_ctors as *const abi.DtCtorDesc
+	local i = ctx.*.dt_ctors_len
+	while i > 0 do
+		i = i - 1
+		if (cs[i].tester_sym == sym) and (ds[cs[i].dt_id].sort_id == dt_sort_id) then
 			return i
 		end
 	end

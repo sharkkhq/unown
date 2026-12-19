@@ -97,6 +97,7 @@ const FK_LET: u32 = 23
 const FK_ANNOT: u32 = 37
 const FK_QUANT: u32 = 41
 const FK_PAT: u32 = 53
+const SF_PDT: u32 = 3
 
 struct EnvEntry
 	sym:   u32
@@ -135,6 +136,58 @@ struct SortFrame
 	state:     u32
 end
 
+struct ParamDtTmpl
+	sym:       u32
+	arity:     u32
+	ctors_off: u32
+	ctors_len: u32
+	self_sort: u32
+end
+
+struct ParamDtCtor
+	sym:        u32
+	tester_sym: u32
+	sels_off:   u32
+	sels_len:   u32
+end
+
+struct ParamDtSel
+	sym:        u32
+	field_sort: u32
+end
+
+struct PdtScope
+	tmpls_len: u32
+	ctors_len: u32
+	sels_len:  u32
+end
+
+struct PdtDeclInfo
+	sym:   u32
+	arity: u32
+	aux:   u32
+end
+
+struct PdtJob
+	tmpl_idx: u32
+	dt_id:    u32
+	conc_sort: u32
+	args_off: u32
+	args_len: u32
+end
+
+struct PdtQueue
+	jobs:     u64
+	jobs_cap: u32
+	jobs_len: u32
+	pool:     u64
+	pool_cap: u32
+	pool_len: u32
+	scan:     u64
+	scan_cap: u32
+	scan_len: u32
+end
+
 struct PState
 	sess:      u64
 	actx:      u64
@@ -150,10 +203,22 @@ struct PState
 	emitted:   u32
 	env_len:   u32
 	env_cap:   u32
-	named_sym: u32
-	qdepth:    u32
-	_pad0:     u32
-	last_end:  u64
+	named_sym:   u32
+	qdepth:      u32
+	pdt_parsing: u32
+	last_end:    u64
+	pdt_tmpls:      u64
+	pdt_tmpls_len:  u32
+	pdt_tmpls_cap:  u32
+	pdt_ctors:      u64
+	pdt_ctors_len:  u32
+	pdt_ctors_cap:  u32
+	pdt_sels:       u64
+	pdt_sels_len:   u32
+	pdt_sels_cap:   u32
+	pdt_scopes:     u64
+	pdt_scopes_len: u32
+	pdt_scopes_cap: u32
 end
 
 region text
@@ -468,6 +533,905 @@ function _sort_kind_of(actx: *const abi.AstContext, sid: u32): u32
 end
 
 // ============================================================================
+// Parametric Datatype Templates, On-Demand Monomorphization & Scopes
+// ============================================================================
+
+function _find_pdt_tmpl(p: *const PState, sym: u32): u32
+	local arr = p.*.pdt_tmpls as *const ParamDtTmpl
+	local i = p.*.pdt_tmpls_len
+	while i > 0 do
+		i = i - 1
+		if arr[i].sym == sym then
+			return i
+		end
+	end
+	return abi.ID_NONE
+end
+
+function _find_pdt_ctor_sym(p: *const PState, sym: u32): u32
+	local arr = p.*.pdt_ctors as *const ParamDtCtor
+	local i = p.*.pdt_ctors_len
+	while i > 0 do
+		i = i - 1
+		if arr[i].sym == sym then
+			return i
+		end
+	end
+	return abi.ID_NONE
+end
+
+function _find_pdt_sel_sym(p: *const PState, sym: u32): u32
+	local arr = p.*.pdt_sels as *const ParamDtSel
+	local i = p.*.pdt_sels_len
+	while i > 0 do
+		i = i - 1
+		if arr[i].sym == sym then
+			return i
+		end
+	end
+	return abi.ID_NONE
+end
+
+function _find_pdt_tester_sym(p: *const PState, sym: u32): u32
+	local arr = p.*.pdt_ctors as *const ParamDtCtor
+	local i = p.*.pdt_ctors_len
+	while i > 0 do
+		i = i - 1
+		if arr[i].tester_sym == sym then
+			return i
+		end
+	end
+	return abi.ID_NONE
+end
+
+function _dt_tester_sym(p: *PState, ctor_sym: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local sb, slen = ast.sym_bytes(actx, ctor_sym)
+	if slen > ((MAX_ITEMS as usize) - 3) then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local total = slen + 3
+	local a = p.*.alloc as *seg.SegAlloc
+	local buf_ptr = seg.seg_alloc(a, total)
+	if (buf_ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local buf = buf_ptr as *u8
+	buf[0] = 105
+	buf[1] = 115
+	buf[2] = 45
+	if slen > 0 then
+		local _ = smem.copy(&buf[3], sb, slen)
+	end
+	local sym = ast.intern_sym(actx, buf, total)
+	seg.seg_free(a, buf_ptr)
+	if sym == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+	end
+	return sym
+end
+
+// Keep permanent Bool literals mapped to SAT_TRUE_LIT/SAT_FALSE_LIT after scope unwinds.
+function _restore_bool_lit_map(p: *PState)
+	local session = p.*.sess as *abi.SmtSession
+	local actx = p.*.actx as *const abi.AstContext
+	if session.*.term_to_lit ~= 0 then
+		local cap = session.*.term_to_lit_cap
+		local ttl = session.*.term_to_lit as *u32
+		local tt = actx.*.true_term
+		local ft = actx.*.false_term
+		if (tt ~= abi.ID_NONE) and (tt < cap) then
+			ttl[tt] = 0
+		end
+		if (ft ~= abi.ID_NONE) and (ft < cap) then
+			ttl[ft] = 1
+		end
+	end
+end
+
+// Marks layout: [0]=dt_sorts, [1]=dt_ctors, [2]=dt_sels, [3]=sort_decls,
+// [4]=pdt_tmpls, [5]=pdt_ctors, [6]=pdt_sels
+function _dt_cmd_rollback(p: *PState, m: *const u32)
+	local actx = p.*.actx as *abi.AstContext
+	local session = p.*.sess as *abi.SmtSession
+	ast.dt_rollback(actx, m[0], m[1], m[2])
+	session.*.sort_decls_len = m[3]
+	p.*.pdt_tmpls_len = m[4]
+	p.*.pdt_ctors_len = m[5]
+	p.*.pdt_sels_len = m[6]
+end
+
+function _pdt_add_tmpl(p: *PState, sym: u32, arity: u32, self_sort: u32): u32
+	if p.*.pdt_tmpls_len >= MAX_ITEMS then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local np, nc = _grow_bytes(a, p.*.pdt_tmpls as *u8, p.*.pdt_tmpls_cap, p.*.pdt_tmpls_len + 1, sizeof(ParamDtTmpl))
+	if (np as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	p.*.pdt_tmpls = np as u64
+	p.*.pdt_tmpls_cap = nc
+	local arr = p.*.pdt_tmpls as *ParamDtTmpl
+	local idx = p.*.pdt_tmpls_len
+	arr[idx].sym = sym
+	arr[idx].arity = arity
+	arr[idx].ctors_off = 0
+	arr[idx].ctors_len = 0
+	arr[idx].self_sort = self_sort
+	p.*.pdt_tmpls_len = idx + 1
+	return idx
+end
+
+function _pdt_add_ctor(p: *PState, tmpl_idx: u32, sym: u32, tester_sym: u32): u32
+	if (tmpl_idx >= p.*.pdt_tmpls_len) or (p.*.pdt_ctors_len >= MAX_ITEMS) then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local np, nc = _grow_bytes(a, p.*.pdt_ctors as *u8, p.*.pdt_ctors_cap, p.*.pdt_ctors_len + 1, sizeof(ParamDtCtor))
+	if (np as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	p.*.pdt_ctors = np as u64
+	p.*.pdt_ctors_cap = nc
+	local arr = p.*.pdt_ctors as *ParamDtCtor
+	local idx = p.*.pdt_ctors_len
+	arr[idx].sym = sym
+	arr[idx].tester_sym = tester_sym
+	arr[idx].sels_off = p.*.pdt_sels_len
+	arr[idx].sels_len = 0
+	p.*.pdt_ctors_len = idx + 1
+	local tmpls = p.*.pdt_tmpls as *ParamDtTmpl
+	if tmpls[tmpl_idx].ctors_len == 0 then
+		tmpls[tmpl_idx].ctors_off = idx
+	end
+	tmpls[tmpl_idx].ctors_len = tmpls[tmpl_idx].ctors_len + 1
+	return idx
+end
+
+function _pdt_add_sel(p: *PState, ctor_idx: u32, sym: u32, field_sort: u32): u32
+	if (ctor_idx >= p.*.pdt_ctors_len) or (p.*.pdt_sels_len >= MAX_ITEMS) then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local np, nc = _grow_bytes(a, p.*.pdt_sels as *u8, p.*.pdt_sels_cap, p.*.pdt_sels_len + 1, sizeof(ParamDtSel))
+	if (np as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	p.*.pdt_sels = np as u64
+	p.*.pdt_sels_cap = nc
+	local arr = p.*.pdt_sels as *ParamDtSel
+	local idx = p.*.pdt_sels_len
+	arr[idx].sym = sym
+	arr[idx].field_sort = field_sort
+	p.*.pdt_sels_len = idx + 1
+	local ctors = p.*.pdt_ctors as *ParamDtCtor
+	if ctors[ctor_idx].sels_len == 0 then
+		ctors[ctor_idx].sels_off = idx
+	end
+	ctors[ctor_idx].sels_len = ctors[ctor_idx].sels_len + 1
+	return idx
+end
+
+function _pdt_scope_push(p: *PState, n: u32): bool
+	if n == 0 then
+		return true
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local i: u32 = 0
+	while i < n do
+		if p.*.pdt_scopes_len >= MAX_ITEMS then
+			_err(p, ERR_INTERNAL)
+			return false
+		end
+		local np, nc = _grow_bytes(a, p.*.pdt_scopes as *u8, p.*.pdt_scopes_cap, p.*.pdt_scopes_len + 1, sizeof(PdtScope))
+		if (np as u64) == 0 then
+			_err(p, ERR_INTERNAL)
+			return false
+		end
+		p.*.pdt_scopes = np as u64
+		p.*.pdt_scopes_cap = nc
+		local arr = p.*.pdt_scopes as *PdtScope
+		local idx = p.*.pdt_scopes_len
+		arr[idx].tmpls_len = p.*.pdt_tmpls_len
+		arr[idx].ctors_len = p.*.pdt_ctors_len
+		arr[idx].sels_len = p.*.pdt_sels_len
+		p.*.pdt_scopes_len = idx + 1
+		i = i + 1
+	end
+	return true
+end
+
+function _pdt_scope_pop(p: *PState, n: u32): bool
+	if n == 0 then
+		return true
+	end
+	if n > p.*.pdt_scopes_len then
+		return false
+	end
+	local i: u32 = 0
+	while i < n do
+		p.*.pdt_scopes_len = p.*.pdt_scopes_len - 1
+		local arr = p.*.pdt_scopes as *const PdtScope
+		local fr = arr[p.*.pdt_scopes_len]
+		p.*.pdt_tmpls_len = fr.tmpls_len
+		p.*.pdt_ctors_len = fr.ctors_len
+		p.*.pdt_sels_len = fr.sels_len
+		i = i + 1
+	end
+	return true
+end
+
+function _sort_contains_param(p: *PState, root: u32): bool
+	local actx = p.*.actx as *abi.AstContext
+	if (root == abi.ID_NONE) or (root >= actx.*.sorts_len) then
+		return true
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local cap: u32 = 32
+	local ptr = seg.seg_alloc(a, (cap as usize) * 4)
+	if (ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return true
+	end
+	defer seg.seg_free(a, ptr)
+	local st = ptr as *u32
+	local len: u32 = 1
+	st[0] = root
+	while len > 0 do
+		len = len - 1
+		st = ptr as *u32
+		local sid = st[len]
+		if sid >= actx.*.sorts_len then
+			return true
+		end
+		local sorts = actx.*.sorts as *const abi.SortNode
+		local nd = sorts[sid]
+		if nd.kind == abi.SORT_PARAM then
+			return true
+		end
+		local alen = nd.args_len
+		if alen > 0 then
+			if alen > (MAX_ITEMS - len) then
+				_err(p, ERR_INTERNAL)
+				return true
+			end
+			local need = len + alen
+			if need > cap then
+				local np, nc = _grow_bytes(a, ptr, cap, need, 4)
+				if (np as u64) == 0 then
+					_err(p, ERR_INTERNAL)
+					return true
+				end
+				ptr = np
+				cap = nc
+			end
+			st = ptr as *u32
+			local sargs = actx.*.sort_args as *const u32
+			local k: u32 = 0
+			while k < alen do
+				st[len + k] = sargs[nd.args_off + k]
+				k = k + 1
+			end
+			len = need
+		end
+	end
+	return false
+end
+
+function _pdt_queue_release(a: *seg.SegAlloc, q: *PdtQueue)
+	if q.*.jobs ~= 0 then
+		seg.seg_free(a, q.*.jobs as *u8)
+	end
+	if q.*.pool ~= 0 then
+		seg.seg_free(a, q.*.pool as *u8)
+	end
+	if q.*.scan ~= 0 then
+		seg.seg_free(a, q.*.scan as *u8)
+	end
+end
+
+function _pdt_enqueue_app(p: *PState, q: *PdtQueue, tmpl_idx: u32, arg_sorts: *const u32, arity: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	if (tmpl_idx >= p.*.pdt_tmpls_len) or (arity == 0) then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local tmpls = p.*.pdt_tmpls as *const ParamDtTmpl
+	local tmpl = tmpls[tmpl_idx]
+	if tmpl.arity ~= arity then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	local cs = ast.mk_dt_sort_app(actx, tmpl.sym, arg_sorts, arity)
+	if cs == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	if ast.find_dt_by_sort(actx, cs) ~= abi.ID_NONE then
+		return cs
+	end
+	local dt_id = ast.dt_add_sort(actx, tmpl.sym, cs)
+	if dt_id == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	if arity > (MAX_ITEMS - q.*.pool_len) then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local need = q.*.pool_len + arity
+	local pp, pc = _grow_bytes(a, q.*.pool as *u8, q.*.pool_cap, need, 4)
+	if (pp as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	q.*.pool = pp as u64
+	q.*.pool_cap = pc
+	local pool = q.*.pool as *u32
+	local off = q.*.pool_len
+	local k: u32 = 0
+	while k < arity do
+		pool[off + k] = arg_sorts[k]
+		k = k + 1
+	end
+	q.*.pool_len = need
+	local jp, jc = _grow_bytes(a, q.*.jobs as *u8, q.*.jobs_cap, q.*.jobs_len + 1, sizeof(PdtJob))
+	if (jp as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	q.*.jobs = jp as u64
+	q.*.jobs_cap = jc
+	local jobs = q.*.jobs as *PdtJob
+	local ji = q.*.jobs_len
+	jobs[ji].tmpl_idx = tmpl_idx
+	jobs[ji].dt_id = dt_id
+	jobs[ji].conc_sort = cs
+	jobs[ji].args_off = off
+	jobs[ji].args_len = arity
+	q.*.jobs_len = ji + 1
+	return cs
+end
+
+function _pdt_scan_and_enqueue(p: *PState, q: *PdtQueue, root: u32): bool
+	local actx = p.*.actx as *abi.AstContext
+	local a = p.*.alloc as *seg.SegAlloc
+	q.*.scan_len = 0
+	local sp0, sc0 = _grow_bytes(a, q.*.scan as *u8, q.*.scan_cap, 1, 4)
+	if (sp0 as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return false
+	end
+	q.*.scan = sp0 as u64
+	q.*.scan_cap = sc0
+	local st0 = q.*.scan as *u32
+	st0[0] = root
+	q.*.scan_len = 1
+	while q.*.scan_len > 0 do
+		local ln = q.*.scan_len - 1
+		q.*.scan_len = ln
+		local st = q.*.scan as *u32
+		local sid = st[ln]
+		if sid >= actx.*.sorts_len then
+			_err(p, ERR_INTERNAL)
+			return false
+		end
+		local sorts = actx.*.sorts as *const abi.SortNode
+		local nd = sorts[sid]
+		local alen = nd.args_len
+		if alen > 0 then
+			if alen > (MAX_ITEMS - q.*.scan_len) then
+				_err(p, ERR_INTERNAL)
+				return false
+			end
+			local need = q.*.scan_len + alen
+			local sp, sc = _grow_bytes(a, q.*.scan as *u8, q.*.scan_cap, need, 4)
+			if (sp as u64) == 0 then
+				_err(p, ERR_INTERNAL)
+				return false
+			end
+			q.*.scan = sp as u64
+			q.*.scan_cap = sc
+			local st2 = q.*.scan as *u32
+			local sargs = actx.*.sort_args as *const u32
+			local aoff = nd.args_off
+			local k: u32 = 0
+			while k < alen do
+				st2[q.*.scan_len + k] = sargs[aoff + k]
+				k = k + 1
+			end
+			q.*.scan_len = need
+			if (nd.kind == abi.SORT_DATATYPE) and (ast.find_dt_by_sort(actx, sid) == abi.ID_NONE) then
+				local t_idx = _find_pdt_tmpl(p, nd.name)
+				if t_idx == abi.ID_NONE then
+					_err(p, ERR_UNKNOWN_SORT)
+					return false
+				end
+				local tmp_ptr = seg.seg_alloc(a, (alen as usize) * 4)
+				if (tmp_ptr as u64) == 0 then
+					_err(p, ERR_INTERNAL)
+					return false
+				end
+				local tmp = tmp_ptr as *u32
+				k = 0
+				while k < alen do
+					tmp[k] = sargs[aoff + k]
+					k = k + 1
+				end
+				local cs = _pdt_enqueue_app(p, q, t_idx, tmp, alen)
+				seg.seg_free(a, tmp_ptr)
+				if cs == abi.ID_NONE then
+					return false
+				end
+			end
+		end
+	end
+	return true
+end
+
+function _pdt_process_queue(p: *PState, q: *PdtQueue, first_new: u32): bool
+	local actx = p.*.actx as *abi.AstContext
+	local ok = true
+	local ji: u32 = 0
+	while (ji < q.*.jobs_len) and ok do
+		if q.*.jobs_len > 256 then
+			_err(p, ERR_NOT_WELL_FOUNDED)
+			ok = false
+			break
+		end
+		local jobs = q.*.jobs as *const PdtJob
+		local job = jobs[ji]
+		local t_idx = job.tmpl_idx
+		local dt_id = job.dt_id
+		local args_off = job.args_off
+		local args_len = job.args_len
+		if (t_idx >= p.*.pdt_tmpls_len) or (dt_id >= actx.*.dt_sorts_len) then
+			_err(p, ERR_INTERNAL)
+			ok = false
+			break
+		end
+		local tmpls = p.*.pdt_tmpls as *const ParamDtTmpl
+		local tmpl = tmpls[t_idx]
+		local ci: u32 = 0
+		while (ci < tmpl.ctors_len) and ok do
+			local pctors = p.*.pdt_ctors as *const ParamDtCtor
+			local pc = pctors[tmpl.ctors_off + ci]
+			local cid = ast.dt_add_ctor(actx, dt_id, pc.sym, pc.tester_sym)
+			if cid == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				ok = false
+				break
+			end
+			local sj: u32 = 0
+			while (sj < pc.sels_len) and ok do
+				local psels = p.*.pdt_sels as *const ParamDtSel
+				local ps = psels[pc.sels_off + sj]
+				local pool = q.*.pool as *const u32
+				local fs = ast.instantiate_sort(actx, ps.field_sort, &pool[args_off], args_len)
+				if fs == abi.ID_NONE then
+					_err(p, ERR_INTERNAL)
+					ok = false
+					break
+				end
+				if not _pdt_scan_and_enqueue(p, q, fs) then
+					ok = false
+					break
+				end
+				local sid = ast.dt_add_sel(actx, cid, ps.sym, fs)
+				if sid == abi.ID_NONE then
+					_err(p, ERR_INTERNAL)
+					ok = false
+					break
+				end
+				sj = sj + 1
+			end
+			ci = ci + 1
+		end
+		ji = ji + 1
+	end
+	if ok and (first_new < actx.*.dt_sorts_len) then
+		if not ast.dt_finalize_block(actx, first_new) then
+			_err(p, ERR_NOT_WELL_FOUNDED)
+			ok = false
+		end
+	end
+	return ok
+end
+
+function _is_builtin_sort_sym(p: *const PState, off: usize, len: usize): bool
+	local sb = "Bool"
+	local si = "Int"
+	local sr = "Real"
+	local ss = "String"
+	local srl = "RegLan"
+	local srm = "RoundingMode"
+	return _tok_eq_cstr(p, off, len, &sb[0]) or _tok_eq_cstr(p, off, len, &si[0]) or _tok_eq_cstr(p, off, len, &sr[0]) or _tok_eq_cstr(p, off, len, &ss[0]) or _tok_eq_cstr(p, off, len, &srl[0]) or _tok_eq_cstr(p, off, len, &srm[0])
+end
+
+// Validate regularity (no non-uniform recursion like `(Nest (Option T))`) and template well-foundedness for parametric DT block!
+function _pdt_validate_block(p: *PState, first_tmpl: u32): bool
+	local n_tot = p.*.pdt_tmpls_len
+	if first_tmpl >= n_tot then
+		return true
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	local actx = p.*.actx as *const abi.AstContext
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local sargs = actx.*.sort_args as *const u32
+	local tmpls = p.*.pdt_tmpls as *const ParamDtTmpl
+	local pctors = p.*.pdt_ctors as *const ParamDtCtor
+	local psels = p.*.pdt_sels as *const ParamDtSel
+	local n_blk = n_tot - first_tmpl
+
+	local stk_cap: u32 = 32
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+
+	// 1. Regularity check: any reference to a block template `tj` whose args contain a SORT_PARAM MUST have exact args [PARAM(0)..PARAM(k-1)]!
+	local ti = first_tmpl
+	while ti < n_tot do
+		local t = tmpls[ti]
+		local ci: u32 = 0
+		while ci < t.ctors_len do
+			local pc = pctors[t.ctors_off + ci]
+			local si: u32 = 0
+			while si < pc.sels_len do
+				local fs = psels[pc.sels_off + si].field_sort
+				local stk = stk_ptr as *u32
+				stk[0] = fs
+				local sp: u32 = 1
+				while sp > 0 do
+					sp = sp - 1
+					local cur = stk[sp]
+					if cur >= actx.*.sorts_len then
+						continue
+					end
+					local nd = sorts[cur]
+					if nd.kind == abi.SORT_DATATYPE then
+						local tj = first_tmpl
+						while tj < n_tot do
+							if tmpls[tj].sym == nd.name then
+								// Check if any arg contains SORT_PARAM: if so, require exact [PARAM(0)..PARAM(k-1)]!
+								local has_p = false
+								local k: u32 = 0
+								while k < nd.args_len do
+									if _sort_contains_param(p, sargs[nd.args_off + k]) then
+										has_p = true
+										break
+									end
+									k = k + 1
+								end
+								if has_p then
+									if nd.args_len ~= tmpls[tj].arity then
+										_err(p, ERR_NOT_WELL_FOUNDED)
+										return false
+									end
+									k = 0
+									while k < nd.args_len do
+										local an = sorts[sargs[nd.args_off + k]]
+										if (an.kind ~= abi.SORT_PARAM) or (an.param0 ~= k) then
+											_err(p, ERR_NOT_WELL_FOUNDED)
+											return false
+										end
+										k = k + 1
+									end
+								end
+							end
+							tj = tj + 1
+						end
+					end
+					if nd.args_len > 0 then
+						if (sp + nd.args_len) > stk_cap then
+							local ncap = stk_cap * 2
+							while ncap < (sp + nd.args_len) do
+								ncap = ncap * 2
+							end
+							local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+							if (np as u64) == 0 then
+								_err(p, ERR_INTERNAL)
+								return false
+							end
+							stk_ptr = np
+							stk_cap = ncap
+							stk = stk_ptr as *u32
+						end
+						local k: u32 = 0
+						while k < nd.args_len do
+							stk[sp] = sargs[nd.args_off + k]
+							sp = sp + 1
+							k = k + 1
+						end
+					end
+				end
+				si = si + 1
+			end
+			ci = ci + 1
+		end
+		ti = ti + 1
+	end
+
+	// 2. Fixed-point template well-foundedness check (rejects ungrounded `(declare-datatype Bad (par (T) ((wrap (inner (Bad T))))))` at declaration!)
+	local wf_ptr = seg.seg_alloc(a, n_blk as usize)
+	if (wf_ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return false
+	end
+	local _zw = smem.zero(wf_ptr, n_blk as usize)
+	defer seg.seg_free(a, wf_ptr)
+	local wf = wf_ptr as *u8
+
+	local rnd: u32 = 0
+	while rnd <= n_blk do
+		local changed = false
+		ti = first_tmpl
+		while ti < n_tot do
+			if wf[ti - first_tmpl] == 0 then
+				local t = tmpls[ti]
+				local ci: u32 = 0
+				while ci < t.ctors_len do
+					local pc = pctors[t.ctors_off + ci]
+					local ctor_ok = true
+					local si: u32 = 0
+					while (si < pc.sels_len) and ctor_ok do
+						local fs = psels[pc.sels_off + si].field_sort
+						local stk = stk_ptr as *u32
+						stk[0] = fs
+						local sp: u32 = 1
+						while (sp > 0) and ctor_ok do
+							sp = sp - 1
+							local cur = stk[sp]
+							if cur >= actx.*.sorts_len then
+								continue
+							end
+							local nd = sorts[cur]
+							if nd.kind == abi.SORT_DATATYPE then
+								local tj = first_tmpl
+								while tj < n_tot do
+									if (tmpls[tj].sym == nd.name) and (wf[tj - first_tmpl] == 0) then
+										ctor_ok = false
+										break
+									end
+									tj = tj + 1
+								end
+							end
+							if ctor_ok and (nd.args_len > 0) then
+								if (sp + nd.args_len) > stk_cap then
+									local ncap = stk_cap * 2
+									while ncap < (sp + nd.args_len) do
+										ncap = ncap * 2
+									end
+									local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+									if (np as u64) == 0 then
+										_err(p, ERR_INTERNAL)
+										return false
+									end
+									stk_ptr = np
+									stk_cap = ncap
+									stk = stk_ptr as *u32
+								end
+								local k: u32 = 0
+								while k < nd.args_len do
+									stk[sp] = sargs[nd.args_off + k]
+									sp = sp + 1
+									k = k + 1
+								end
+							end
+						end
+						si = si + 1
+					end
+					if ctor_ok then
+						wf[ti - first_tmpl] = 1
+						changed = true
+						break
+					end
+					ci = ci + 1
+				end
+			end
+			ti = ti + 1
+		end
+		if not changed then
+			break
+		end
+		rnd = rnd + 1
+	end
+	ti = first_tmpl
+	while ti < n_tot do
+		if wf[ti - first_tmpl] == 0 then
+			_err(p, ERR_NOT_WELL_FOUNDED)
+			return false
+		end
+		ti = ti + 1
+	end
+	return true
+end
+
+function _instantiate_param_dt(p: *PState, tmpl_idx: u32, arg_sorts: *const u32, arity: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local a = p.*.alloc as *seg.SegAlloc
+	local q: PdtQueue
+	local _z = smem.zero(&q as *u8, sizeof(PdtQueue) as usize)
+	local first_new = actx.*.dt_sorts_len
+	local cs = _pdt_enqueue_app(p, &q, tmpl_idx, arg_sorts, arity)
+	local ok = false
+	if cs ~= abi.ID_NONE then
+		ok = _pdt_process_queue(p, &q, first_new)
+	end
+	_pdt_queue_release(a, &q)
+	if not ok then
+		return abi.ID_NONE
+	end
+	return cs
+end
+
+function _pdt_ensure_sorted(p: *PState, root: u32): bool
+	local actx = p.*.actx as *abi.AstContext
+	local a = p.*.alloc as *seg.SegAlloc
+	local q: PdtQueue
+	local _z = smem.zero(&q as *u8, sizeof(PdtQueue) as usize)
+	local first_new = actx.*.dt_sorts_len
+	local ok = _pdt_scan_and_enqueue(p, &q, root)
+	if ok then
+		ok = _pdt_process_queue(p, &q, first_new)
+	end
+	_pdt_queue_release(a, &q)
+	return ok
+end
+
+function _pdt_match_sort(p: *PState, pat: u32, actual: u32, bound: *u32, arity: u32): bool
+	local actx = p.*.actx as *abi.AstContext
+	local a = p.*.alloc as *seg.SegAlloc
+	if (pat >= actx.*.sorts_len) or (actual >= actx.*.sorts_len) then
+		return false
+	end
+	local cap: u32 = 32
+	local ptr = seg.seg_alloc(a, (cap as usize) * 4)
+	if (ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return false
+	end
+	defer seg.seg_free(a, ptr)
+	local st = ptr as *u32
+	local len: u32 = 2
+	st[0] = pat
+	st[1] = actual
+	while len > 0 do
+		len = len - 2
+		st = ptr as *u32
+		local ps = st[len]
+		local as_s = st[len + 1]
+		if (ps >= actx.*.sorts_len) or (as_s >= actx.*.sorts_len) then
+			return false
+		end
+		local sorts = actx.*.sorts as *const abi.SortNode
+		local pnd = sorts[ps]
+		if pnd.kind == abi.SORT_PARAM then
+			local idx = pnd.param0
+			if idx >= arity then
+				return false
+			end
+			if bound[idx] == abi.ID_NONE then
+				bound[idx] = as_s
+			elseif bound[idx] ~= as_s then
+				return false
+			end
+		else
+			local and_n = sorts[as_s]
+			if (pnd.kind ~= and_n.kind) or (pnd.name ~= and_n.name) or (pnd.param0 ~= and_n.param0) or (pnd.param1 ~= and_n.param1) or (pnd.args_len ~= and_n.args_len) then
+				return false
+			end
+			local alen = pnd.args_len
+			if alen > 0 then
+				if (len >= MAX_ITEMS) or (alen > ((MAX_ITEMS - len) >> 1)) then
+					_err(p, ERR_INTERNAL)
+					return false
+				end
+				local need = len + alen * 2
+				if need > cap then
+					local ncap = cap
+					while ncap < need do
+						if ncap > (MAX_ITEMS >> 1) then
+							ncap = need
+							break
+						end
+						ncap = ncap * 2
+					end
+					local np = seg.seg_realloc(a, ptr, (ncap as usize) * 4)
+					if (np as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return false
+					end
+					ptr = np
+					cap = ncap
+				end
+				st = ptr as *u32
+				local sargs = actx.*.sort_args as *const u32
+				local k: u32 = 0
+				while k < alen do
+					st[len + k * 2] = sargs[pnd.args_off + k]
+					st[len + k * 2 + 1] = sargs[and_n.args_off + k]
+					k = k + 1
+				end
+				len = need
+			end
+		end
+	end
+	return true
+end
+
+function _pdt_resolve_ctor_by_args(p: *PState, csym: u32, arg_sorts: *const u32, n_args: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local a = p.*.alloc as *seg.SegAlloc
+	local ti = p.*.pdt_tmpls_len
+	while ti > 0 do
+		ti = ti - 1
+		local tmpls = p.*.pdt_tmpls as *const ParamDtTmpl
+		local tmpl = tmpls[ti]
+		local ci: u32 = 0
+		while ci < tmpl.ctors_len do
+			local pctors = p.*.pdt_ctors as *const ParamDtCtor
+			local pc = pctors[tmpl.ctors_off + ci]
+			if (pc.sym == csym) and (pc.sels_len == n_args) then
+				local bp = seg.seg_alloc(a, (tmpl.arity as usize) * 4)
+				if (bp as u64) == 0 then
+					_err(p, ERR_INTERNAL)
+					return abi.ID_NONE
+				end
+				local bound = bp as *u32
+				local bi: u32 = 0
+				while bi < tmpl.arity do
+					bound[bi] = abi.ID_NONE
+					bi = bi + 1
+				end
+				local ok = true
+				local sj: u32 = 0
+				while (sj < n_args) and ok do
+					local psels = p.*.pdt_sels as *const ParamDtSel
+					local ps = psels[pc.sels_off + sj]
+					if not _pdt_match_sort(p, ps.field_sort, arg_sorts[sj], bound, tmpl.arity) then
+						ok = false
+					end
+					sj = sj + 1
+				end
+				local all_bound = ok
+				bi = 0
+				while (bi < tmpl.arity) and all_bound do
+					if bound[bi] == abi.ID_NONE then
+						all_bound = false
+					end
+					bi = bi + 1
+				end
+				if all_bound then
+					local cs = _instantiate_param_dt(p, ti, bound, tmpl.arity)
+					seg.seg_free(a, bp)
+					if cs == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					return ast.find_dt_ctor_by_args(actx, csym, arg_sorts, n_args)
+				end
+				seg.seg_free(a, bp)
+				return abi.ID_NONE
+			end
+			ci = ci + 1
+		end
+	end
+	return abi.ID_NONE
+end
+
+// ============================================================================
 // Iterative Sort Parser (explicit heap-grown constructor stack)
 // ============================================================================
 
@@ -601,6 +1565,23 @@ function _parse_sort(p: *PState, sort_params: *const u32, n_params: u32): u32
 				if fk == SF_ARRAY then
 					local vals = vals_ptr as *const u32
 					res = ast.mk_sort_array(actx, vals[start], vals[start + 1])
+				elseif fk == SF_PDT then
+					local vals = vals_ptr as *const u32
+					local nargs = frames[fi].expected
+					local any_param = false
+					local ai: u32 = 0
+					while ai < nargs do
+						if _sort_contains_param(p, vals[start + ai]) then
+							any_param = true
+							break
+						end
+						ai = ai + 1
+					end
+					if any_param or (p.*.pdt_parsing ~= 0) then
+						res = ast.mk_dt_sort_app(actx, frames[fi].sym, &vals[start], nargs)
+					else
+						res = _instantiate_param_dt(p, frames[fi].body_sort, &vals[start], nargs)
+					end
 				else
 					local sym = frames[fi].sym
 					local is_alias = frames[fi].is_alias
@@ -609,6 +1590,11 @@ function _parse_sort(p: *PState, sort_params: *const u32, n_params: u32): u32
 					local vals = vals_ptr as *const u32
 					if is_alias ~= 0 then
 						res = ast.instantiate_sort(actx, body_sort, &vals[start], nargs)
+						if (res ~= abi.ID_NONE) and (p.*.pdt_parsing == 0) and (not _sort_contains_param(p, res)) then
+							if not _pdt_ensure_sorted(p, res) then
+								return abi.ID_NONE
+							end
+						end
 					else
 						res = ast.mk_sort_uninterp(actx, sym, &vals[start], nargs)
 					end
@@ -742,6 +1728,30 @@ function _parse_sort(p: *PState, sort_params: *const u32, n_params: u32): u32
 					return abi.ID_NONE
 				end
 				_consume_tok(p)
+				local tidx = _find_pdt_tmpl(p, sym)
+				local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(SortFrame))
+				if (fp as u64) == 0 then
+					_err(p, ERR_INTERNAL)
+					return abi.ID_NONE
+				end
+				frames_ptr = fp
+				frames_cap = fc
+				local frames = frames_ptr as *SortFrame
+				local idx = frames_len
+				if tidx ~= abi.ID_NONE then
+					local tmpls = p.*.pdt_tmpls as *const ParamDtTmpl
+					local tmpl = tmpls[tidx]
+					frames[idx].kind = SF_PDT
+					frames[idx].sym = sym
+					frames[idx].is_alias = 0
+					frames[idx].body_sort = tidx
+					frames[idx].expected = tmpl.arity
+					frames[idx].arg_start = vals_len
+					frames[idx].arg_count = 0
+					frames[idx].state = 0
+					frames_len = frames_len + 1
+					continue
+				end
 				local session = p.*.sess as *abi.SmtSession
 				local sd = sess.find_sort_decl(session, sym)
 				if (sd as u64) == 0 then
@@ -755,15 +1765,6 @@ function _parse_sort(p: *PState, sort_params: *const u32, n_params: u32): u32
 					_err(p, ERR_ARITY)
 					return abi.ID_NONE
 				end
-				local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(SortFrame))
-				if (fp as u64) == 0 then
-					_err(p, ERR_INTERNAL)
-					return abi.ID_NONE
-				end
-				frames_ptr = fp
-				frames_cap = fc
-				local frames = frames_ptr as *SortFrame
-				local idx = frames_len
 				frames[idx].kind = SF_USER
 				frames[idx].sym = sym
 				frames[idx].is_alias = is_alias
@@ -2367,11 +3368,31 @@ elseif op == OP_AS then
 		end
 		res = ast.mk_arr_apply(actx, abi.ARR_OP_CONST, f1, args_ptr, 1)
 	else
-		if n < 1 then
-			_err(p, ERR_ARITY)
-			return abi.ID_NONE
+		local cid_as = ast.find_dt_ctor_by_sort(actx, f0, f1)
+		if cid_as ~= abi.ID_NONE then
+			local ctors_as = actx.*.dt_ctors as *const abi.DtCtorDesc
+			local ctor_as = ctors_as[cid_as]
+			if n ~= ctor_as.sels_len then
+				_err(p, ERR_ARITY)
+				return abi.ID_NONE
+			end
+			local sels_as = actx.*.dt_sels as *const abi.DtSelDesc
+			local aj_as: u32 = 0
+			while aj_as < n do
+				if ast.sort_of(actx, vals[start + aj_as]) ~= sels_as[ctor_as.sels_off + aj_as].field_sort then
+					_err(p, ERR_SORT_MISMATCH)
+					return abi.ID_NONE
+				end
+				aj_as = aj_as + 1
+			end
+			res = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, f1, args_ptr, n, cid_as)
+		else
+			if n < 1 then
+				_err(p, ERR_ARITY)
+				return abi.ID_NONE
+			end
+			res = ast.mk_theory_apply(actx, f0, f1, args_ptr, n)
 		end
-		res = ast.mk_theory_apply(actx, f0, f1, args_ptr, n)
 	end
 elseif op == OP_INDEXED then
 	if f1 == QIDX_DIVISIBLE then
@@ -2887,83 +3908,87 @@ elseif op == OP_THEORY then
 		return abi.ID_NONE
 	end
 elseif op == OP_DT_CTOR then
-	if f0 >= actx.*.dt_ctors_len then
+	if n < 1 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	local as_ptr = seg.seg_alloc(a, (n as usize) * 4)
+	if (as_ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local as_arr = as_ptr as *u32
+	local ai: u32 = 0
+	while ai < n do
+		as_arr[ai] = ast.sort_of(actx, vals[start + ai])
+		ai = ai + 1
+	end
+	local cid = ast.find_dt_ctor_by_args(actx, f0, as_arr, n)
+	if cid == abi.ID_NONE then
+		cid = _pdt_resolve_ctor_by_args(p, f0, as_arr, n)
+	end
+	seg.seg_free(a, as_ptr)
+	if cid == abi.ID_NONE then
+		if p.*.err_code == ERR_NONE then
+			_err(p, ERR_SORT_MISMATCH)
+		end
+		return abi.ID_NONE
+	end
+	if cid >= actx.*.dt_ctors_len then
 		_err(p, ERR_INTERNAL)
 		return abi.ID_NONE
 	end
 	local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
-	local ctor = ctors[f0]
+	local ctor = ctors[cid]
 	if ctor.dt_id >= actx.*.dt_sorts_len then
 		_err(p, ERR_INTERNAL)
 		return abi.ID_NONE
 	end
-	if (n < 1) or (n ~= ctor.sels_len) then
+	if n ~= ctor.sels_len then
 		_err(p, ERR_ARITY)
 		return abi.ID_NONE
 	end
-	local sels = actx.*.dt_sels as *const abi.DtSelDesc
-	local aj: u32 = 0
-	while aj < n do
-		local want = sels[ctor.sels_off + aj].field_sort
-		if ast.sort_of(actx, vals[start + aj]) ~= want then
-			_err(p, ERR_SORT_MISMATCH)
-			return abi.ID_NONE
-		end
-		aj = aj + 1
-	end
 	local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
 	local dt_sort = sorts_desc[ctor.dt_id].sort_id
-	res = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, dt_sort, args_ptr, n, f0)
+	res = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, dt_sort, args_ptr, n, cid)
 elseif op == OP_DT_SEL then
-	if f0 >= actx.*.dt_sels_len then
+	if n ~= 1 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	local arg_sort_sel = ast.sort_of(actx, vals[start])
+	local sid = ast.find_dt_sel_by_sort(actx, f0, arg_sort_sel)
+	if sid == abi.ID_NONE then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	if sid >= actx.*.dt_sels_len then
 		_err(p, ERR_INTERNAL)
 		return abi.ID_NONE
 	end
 	local sels = actx.*.dt_sels as *const abi.DtSelDesc
-	local sel = sels[f0]
+	local sel = sels[sid]
 	if sel.ctor_id >= actx.*.dt_ctors_len then
 		_err(p, ERR_INTERNAL)
 		return abi.ID_NONE
 	end
-	local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
-	local sel_ctor = ctors[sel.ctor_id]
-	if sel_ctor.dt_id >= actx.*.dt_sorts_len then
-		_err(p, ERR_INTERNAL)
-		return abi.ID_NONE
-	end
-	local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
-	local want_sort = sorts_desc[sel_ctor.dt_id].sort_id
-	if n ~= 1 then
-		_err(p, ERR_ARITY)
-		return abi.ID_NONE
-	end
-	if ast.sort_of(actx, vals[start]) ~= want_sort then
-		_err(p, ERR_SORT_MISMATCH)
-		return abi.ID_NONE
-	end
-	res = ast.mk_dt_apply(actx, abi.DT_OP_SEL, sel.field_sort, args_ptr, 1, f0)
+	res = ast.mk_dt_apply(actx, abi.DT_OP_SEL, sel.field_sort, args_ptr, 1, sid)
 elseif op == OP_DT_TESTER then
-	if f0 >= actx.*.dt_ctors_len then
-		_err(p, ERR_INTERNAL)
-		return abi.ID_NONE
-	end
-	local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
-	local tctor = ctors[f0]
-	if tctor.dt_id >= actx.*.dt_sorts_len then
-		_err(p, ERR_INTERNAL)
-		return abi.ID_NONE
-	end
-	local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
-	local want_sort = sorts_desc[tctor.dt_id].sort_id
 	if n ~= 1 then
 		_err(p, ERR_ARITY)
 		return abi.ID_NONE
 	end
-	if ast.sort_of(actx, vals[start]) ~= want_sort then
+	local arg_sort_tst = ast.sort_of(actx, vals[start])
+	local tcid = ast.find_dt_tester_by_sort(actx, f0, arg_sort_tst)
+	if tcid == abi.ID_NONE then
 		_err(p, ERR_SORT_MISMATCH)
 		return abi.ID_NONE
 	end
-	res = ast.mk_dt_apply(actx, abi.DT_OP_TESTER, bs, args_ptr, 1, f0)
+	if tcid >= actx.*.dt_ctors_len then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	res = ast.mk_dt_apply(actx, abi.DT_OP_TESTER, bs, args_ptr, 1, tcid)
 else
 	_err(p, ERR_INTERNAL)
 	return abi.ID_NONE
@@ -3703,6 +4728,30 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					if not _expect_rparen(p) then
 						return abi.ID_NONE
 					end
+					local spq, slq = ast.sym_bytes(actx, qsym)
+					local is_const_q = (slq == 5) and (spq[0] == 99) and (spq[1] == 111) and (spq[2] == 110) and (spq[3] == 115) and (spq[4] == 116)
+					if not is_const_q then
+						local cid_q = ast.find_dt_ctor_by_sort(actx, qsym, as_sort)
+						if cid_q ~= abi.ID_NONE then
+							if cid_q >= actx.*.dt_ctors_len then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							local ctors_q = actx.*.dt_ctors as *const abi.DtCtorDesc
+							if ctors_q[cid_q].sels_len ~= 0 then
+								_err(p, ERR_ARITY)
+								return abi.ID_NONE
+							end
+							local qtid_dt = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, as_sort, 0 as *const u32, 0, cid_q)
+							if qtid_dt == abi.ID_NONE then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							val = qtid_dt
+							have_val = true
+							continue
+						end
+					end
 					local qtid = ast.mk_theory_apply(actx, qsym, as_sort, 0 as *const u32, 0)
 					if qtid == abi.ID_NONE then
 						_err(p, ERR_INTERNAL)
@@ -3841,32 +4890,28 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							f4 = fd.*.params_off
 							f5 = fd.*.arity
 						else
-							local cid = ast.find_dt_ctor(actx, hsym)
-							if cid ~= abi.ID_NONE then
+							local is_ctor = (ast.find_dt_ctor(actx, hsym) ~= abi.ID_NONE) or (_find_pdt_ctor_sym(p, hsym) ~= abi.ID_NONE)
+							local is_sel = (ast.find_dt_sel(actx, hsym) ~= abi.ID_NONE) or (_find_pdt_sel_sym(p, hsym) ~= abi.ID_NONE)
+							local is_tester = (ast.find_dt_tester(actx, hsym) ~= abi.ID_NONE) or (_find_pdt_tester_sym(p, hsym) ~= abi.ID_NONE)
+							if is_ctor then
 								op = OP_DT_CTOR
-								f0 = cid
+								f0 = hsym
+							elseif is_sel then
+								op = OP_DT_SEL
+								f0 = hsym
+							elseif is_tester then
+								op = OP_DT_TESTER
+								f0 = hsym
 							else
-								local sid = ast.find_dt_sel(actx, hsym)
-								if sid ~= abi.ID_NONE then
-									op = OP_DT_SEL
-									f0 = sid
+								local th, tbv = _theory_kind(p, hoff, hlen)
+								if th ~= 0 then
+									op = OP_THEORY
+									f0 = hsym
+									f1 = th
+									f2 = tbv
 								else
-									local tcid = ast.find_dt_tester(actx, hsym)
-									if tcid ~= abi.ID_NONE then
-										op = OP_DT_TESTER
-										f0 = tcid
-									else
-										local th, tbv = _theory_kind(p, hoff, hlen)
-										if th ~= 0 then
-											op = OP_THEORY
-											f0 = hsym
-											f1 = th
-											f2 = tbv
-										else
-											_err(p, ERR_UNKNOWN_SYMBOL)
-											return abi.ID_NONE
-										end
-									end
+									_err(p, ERR_UNKNOWN_SYMBOL)
+									return abi.ID_NONE
 								end
 							end
 						end
@@ -3969,9 +5014,13 @@ function _parse_term(p: *PState, top_assert: bool): u32
 						if not _expect_rparen(p) then
 							return abi.ID_NONE
 						end
-						local cid = ast.find_dt_ctor(actx, csym)
-						if cid == abi.ID_NONE then
+						local is_ctor_is = (ast.find_dt_ctor(actx, csym) ~= abi.ID_NONE) or (_find_pdt_ctor_sym(p, csym) ~= abi.ID_NONE)
+						if not is_ctor_is then
 							_err(p, ERR_UNKNOWN_SYMBOL)
+							return abi.ID_NONE
+						end
+						local tsym_is = _dt_tester_sym(p, csym)
+						if tsym_is == abi.ID_NONE then
 							return abi.ID_NONE
 						end
 						local tfp, tfc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
@@ -3985,7 +5034,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 						local tidx = frames_len
 						tfr[tidx].kind = FK_APP
 						tfr[tidx].op = OP_DT_TESTER
-						tfr[tidx].f0 = cid
+						tfr[tidx].f0 = tsym_is
 						tfr[tidx].f1 = 0
 						tfr[tidx].f2 = 0
 						tfr[tidx].f3 = 0
@@ -4236,6 +5285,19 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					local cid = ast.find_dt_ctor(actx, sym)
 					if cid ~= abi.ID_NONE then
 						local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+						// Reject ambiguous bare nullary parametric constructor when multiple instantiations share `sym`!
+						local match_cnt: u32 = 0
+						local mi: u32 = 0
+						while mi < actx.*.dt_ctors_len do
+							if ctors[mi].sym == sym then
+								match_cnt = match_cnt + 1
+							end
+							mi = mi + 1
+						end
+						if match_cnt > 1 then
+							_err(p, ERR_SYNTAX)
+							return abi.ID_NONE
+						end
 						if ctors[cid].sels_len == 0 then
 							local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
 							local dt_sort = sorts_desc[ctors[cid].dt_id].sort_id
@@ -4628,33 +5690,148 @@ function _cmd_echo(p: *PState): bool
 	return true
 end
 
-function _dt_tester_sym(p: *PState, ctor_sym: u32): u32
-	local actx = p.*.actx as *abi.AstContext
-	local sb, slen = ast.sym_bytes(actx, ctor_sym)
-	if slen > ((MAX_ITEMS as usize) - 3) then
-		_err(p, ERR_INTERNAL)
-		return abi.ID_NONE
-	end
-	local total = slen + 3
+// Caller has consumed '(' of par parameter list. Returns heap buffer of param symbols + count.
+function _read_par_params(p: *PState): (u64, u32)
 	local a = p.*.alloc as *seg.SegAlloc
-	local buf_ptr = seg.seg_alloc(a, total)
-	if (buf_ptr as u64) == 0 then
-		_err(p, ERR_INTERNAL)
-		return abi.ID_NONE
+	local ptr: *u8 = 0 as *u8
+	local cap: u32 = 0
+	local count: u32 = 0
+	while true do
+		if not _ensure_tok(p) then
+			if (ptr as u64) ~= 0 then
+				seg.seg_free(a, ptr)
+			end
+			return 0, 0
+		end
+		local k = p.*.tok.kind
+		if k == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		if k ~= abi.TOK_SYMBOL then
+			_err(p, ERR_SYNTAX)
+			if (ptr as u64) ~= 0 then
+				seg.seg_free(a, ptr)
+			end
+			return 0, 0
+		end
+		local off = p.*.tok.offset as usize
+		local len = p.*.tok.length as usize
+		_consume_tok(p)
+		local psym = _intern_span(p, off, len)
+		if psym == abi.ID_NONE then
+			if (ptr as u64) ~= 0 then
+				seg.seg_free(a, ptr)
+			end
+			return 0, 0
+		end
+		local arr = ptr as *const u32
+		local j: u32 = 0
+		while j < count do
+			if arr[j] == psym then
+				_err(p, ERR_DUPLICATE)
+				seg.seg_free(a, ptr)
+				return 0, 0
+			end
+			j = j + 1
+		end
+		local np, nc = _grow_bytes(a, ptr, cap, count + 1, 4)
+		if (np as u64) == 0 then
+			_err(p, ERR_INTERNAL)
+			if (ptr as u64) ~= 0 then
+				seg.seg_free(a, ptr)
+			end
+			return 0, 0
+		end
+		ptr = np
+		cap = nc
+		local arrw = ptr as *u32
+		arrw[count] = psym
+		count = count + 1
 	end
-	local buf = buf_ptr as *u8
-	buf[0] = 105
-	buf[1] = 115
-	buf[2] = 45
-	if slen > 0 then
-		local _ = smem.copy(&buf[3], sb, slen)
+	if count == 0 then
+		_err(p, ERR_SYNTAX)
+		if (ptr as u64) ~= 0 then
+			seg.seg_free(a, ptr)
+		end
+		return 0, 0
 	end
-	local sym = ast.intern_sym(actx, buf, total)
-	seg.seg_free(a, buf_ptr)
-	if sym == abi.ID_NONE then
-		_err(p, ERR_INTERNAL)
+	return ptr as u64, count
+end
+
+// Caller has consumed opening '(' of parametric ctor list; parses ctor_decls until ')'.
+function _parse_pdt_ctors(p: *PState, tmpl_idx: u32, param_syms: *const u32, n_params: u32): bool
+	local actx = p.*.actx as *abi.AstContext
+	local session = p.*.sess as *const abi.SmtSession
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		local k = p.*.tok.kind
+		if k == abi.TOK_RPAREN then
+			_consume_tok(p)
+			return true
+		end
+		if k ~= abi.TOK_LPAREN then
+			return _fail(p, ERR_SYNTAX)
+		end
+		_consume_tok(p)
+		local ct: abi.Token
+		if not _expect_kind(p, abi.TOK_SYMBOL, &ct) then
+			return false
+		end
+		local csym = _intern_span(p, ct.offset as usize, ct.length as usize)
+		if csym == abi.ID_NONE then
+			return false
+		end
+		if (ast.find_dt_ctor(actx, csym) ~= abi.ID_NONE) or (ast.find_dt_sel(actx, csym) ~= abi.ID_NONE) or (_find_pdt_ctor_sym(p, csym) ~= abi.ID_NONE) or (_find_pdt_sel_sym(p, csym) ~= abi.ID_NONE) or ((sess.find_fun_decl(session, csym) as u64) ~= 0) then
+			return _fail(p, ERR_ALREADY_DECLARED)
+		end
+		local tsym = _dt_tester_sym(p, csym)
+		if tsym == abi.ID_NONE then
+			return false
+		end
+		local cid = _pdt_add_ctor(p, tmpl_idx, csym, tsym)
+		if cid == abi.ID_NONE then
+			return false
+		end
+		while true do
+			if not _ensure_tok(p) then
+				return false
+			end
+			local sk = p.*.tok.kind
+			if sk == abi.TOK_RPAREN then
+				_consume_tok(p)
+				break
+			end
+			if sk ~= abi.TOK_LPAREN then
+				return _fail(p, ERR_SYNTAX)
+			end
+			_consume_tok(p)
+			local st: abi.Token
+			if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
+				return false
+			end
+			local ssym = _intern_span(p, st.offset as usize, st.length as usize)
+			if ssym == abi.ID_NONE then
+				return false
+			end
+			if (ast.find_dt_ctor(actx, ssym) ~= abi.ID_NONE) or (ast.find_dt_sel(actx, ssym) ~= abi.ID_NONE) or (_find_pdt_ctor_sym(p, ssym) ~= abi.ID_NONE) or (_find_pdt_sel_sym(p, ssym) ~= abi.ID_NONE) or ((sess.find_fun_decl(session, ssym) as u64) ~= 0) then
+				return _fail(p, ERR_ALREADY_DECLARED)
+			end
+			local fsort = _parse_sort(p, param_syms, n_params)
+			if fsort == abi.ID_NONE then
+				return false
+			end
+			if not _expect_rparen(p) then
+				return false
+			end
+			local sid = _pdt_add_sel(p, cid, ssym, fsort)
+			if sid == abi.ID_NONE then
+				return false
+			end
+		end
 	end
-	return sym
 end
 
 // Caller has consumed the opening '(' of datatype_dec; parses ctor_decls until ')'.
@@ -4682,7 +5859,7 @@ function _parse_dt_ctors(p: *PState, dt_id: u32): bool
 		if csym == abi.ID_NONE then
 			return false
 		end
-		if (ast.find_dt_ctor(actx, csym) ~= abi.ID_NONE) or (ast.find_dt_sel(actx, csym) ~= abi.ID_NONE) or ((sess.find_fun_decl(session, csym) as u64) ~= 0) then
+		if (ast.find_dt_ctor(actx, csym) ~= abi.ID_NONE) or (ast.find_dt_sel(actx, csym) ~= abi.ID_NONE) or (_find_pdt_ctor_sym(p, csym) ~= abi.ID_NONE) or (_find_pdt_sel_sym(p, csym) ~= abi.ID_NONE) or ((sess.find_fun_decl(session, csym) as u64) ~= 0) then
 			return _fail(p, ERR_ALREADY_DECLARED)
 		end
 		local tsym = _dt_tester_sym(p, csym)
@@ -4715,7 +5892,7 @@ function _parse_dt_ctors(p: *PState, dt_id: u32): bool
 			if ssym == abi.ID_NONE then
 				return false
 			end
-			if (ast.find_dt_ctor(actx, ssym) ~= abi.ID_NONE) or (ast.find_dt_sel(actx, ssym) ~= abi.ID_NONE) or ((sess.find_fun_decl(session, ssym) as u64) ~= 0) then
+			if (ast.find_dt_ctor(actx, ssym) ~= abi.ID_NONE) or (ast.find_dt_sel(actx, ssym) ~= abi.ID_NONE) or (_find_pdt_ctor_sym(p, ssym) ~= abi.ID_NONE) or (_find_pdt_sel_sym(p, ssym) ~= abi.ID_NONE) or ((sess.find_fun_decl(session, ssym) as u64) ~= 0) then
 				return _fail(p, ERR_ALREADY_DECLARED)
 			end
 			local fsort = _parse_sort(p, 0 as *const u32, 0)
@@ -4737,61 +5914,156 @@ end
 function _cmd_declare_datatype(p: *PState): bool
 	local actx = p.*.actx as *abi.AstContext
 	local session = p.*.sess as *abi.SmtSession
+	local a = p.*.alloc as *seg.SegAlloc
 	local st: abi.Token
 	if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
 		return false
+	end
+	if _is_builtin_sort_sym(p, st.offset as usize, st.length as usize) then
+		return _fail(p, ERR_ALREADY_DECLARED)
 	end
 	local sym = _intern_span(p, st.offset as usize, st.length as usize)
 	if sym == abi.ID_NONE then
 		return false
 	end
-	local s_mark = actx.*.dt_sorts_len
-	local c_mark = actx.*.dt_ctors_len
-	local sel_mark = actx.*.dt_sels_len
-	local sd_mark = session.*.sort_decls_len
+	local marks: [8]u32
+	marks[0] = actx.*.dt_sorts_len
+	marks[1] = actx.*.dt_ctors_len
+	marks[2] = actx.*.dt_sels_len
+	marks[3] = session.*.sort_decls_len
+	marks[4] = p.*.pdt_tmpls_len
+	marks[5] = p.*.pdt_ctors_len
+	marks[6] = p.*.pdt_sels_len
+	marks[7] = 0
 	local lpt: abi.Token
 	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
 		return false
 	end
 	if not _ensure_tok(p) then
+		_dt_cmd_rollback(p, &marks[0])
 		return false
 	end
+	local is_par = false
 	if p.*.tok.kind == abi.TOK_SYMBOL then
 		local po = p.*.tok.offset as usize
 		local pl = p.*.tok.length as usize
 		local s_par = "par"
 		if _tok_eq_cstr(p, po, pl, &s_par[0]) then
-			return _fail(p, ERR_PARAMETRIC)
+			is_par = true
 		end
+	end
+	if is_par then
+		_consume_tok(p)
+		local ppt: abi.Token
+		if not _expect_kind(p, abi.TOK_LPAREN, &ppt) then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		local pp64, nparams = _read_par_params(p)
+		if pp64 == 0 then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		local params_buf = pp64 as *u8
+		defer seg.seg_free(a, params_buf)
+		local psorts_ptr = seg.seg_alloc(a, (nparams as usize) * 4)
+		if (psorts_ptr as u64) == 0 then
+			_err(p, ERR_INTERNAL)
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		local psorts = psorts_ptr as *u32
+		local j: u32 = 0
+		local ps_ok = true
+		while j < nparams do
+			local psid = ast.mk_sort_param(actx, j)
+			if psid == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				ps_ok = false
+				break
+			end
+			psorts[j] = psid
+			j = j + 1
+		end
+		if not ps_ok then
+			seg.seg_free(a, psorts_ptr)
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		local self_sort = ast.mk_dt_sort_app(actx, sym, psorts, nparams)
+		seg.seg_free(a, psorts_ptr)
+		if self_sort == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		if not sess.define_sort(session, sym, nparams, self_sort) then
+			_dt_cmd_rollback(p, &marks[0])
+			return _fail(p, ERR_ALREADY_DECLARED)
+		end
+		local tidx = _pdt_add_tmpl(p, sym, nparams, self_sort)
+		if tidx == abi.ID_NONE then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		local clpt: abi.Token
+		if not _expect_kind(p, abi.TOK_LPAREN, &clpt) then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		p.*.pdt_parsing = 1
+		local ok_pc = _parse_pdt_ctors(p, tidx, params_buf as *const u32, nparams)
+		p.*.pdt_parsing = 0
+		if not ok_pc then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		local tmpls = p.*.pdt_tmpls as *const ParamDtTmpl
+		if tmpls[tidx].ctors_len < 1 then
+			_dt_cmd_rollback(p, &marks[0])
+			return _fail(p, ERR_NOT_WELL_FOUNDED)
+		end
+		if not _pdt_validate_block(p, tidx) then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		if not _expect_rparen(p) then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		if not _expect_rparen(p) then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		sess.emit_success(session)
+		return true
 	end
 	local dt_sort = ast.mk_dt_sort(actx, sym)
 	if dt_sort == abi.ID_NONE then
 		_err(p, ERR_INTERNAL)
+		_dt_cmd_rollback(p, &marks[0])
 		return false
 	end
 	if not sess.define_sort(session, sym, 0, dt_sort) then
+		_dt_cmd_rollback(p, &marks[0])
 		return _fail(p, ERR_ALREADY_DECLARED)
 	end
 	local dt_id = ast.dt_add_sort(actx, sym, dt_sort)
 	if dt_id == abi.ID_NONE then
 		_err(p, ERR_INTERNAL)
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
+		_dt_cmd_rollback(p, &marks[0])
 		return false
 	end
 	if not _parse_dt_ctors(p, dt_id) then
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
+		_dt_cmd_rollback(p, &marks[0])
 		return false
 	end
 	if not ast.dt_finalize_block(actx, dt_id) then
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
+		_dt_cmd_rollback(p, &marks[0])
 		return _fail(p, ERR_NOT_WELL_FOUNDED)
 	end
 	if not _expect_rparen(p) then
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
+		_dt_cmd_rollback(p, &marks[0])
 		return false
 	end
 	sess.emit_success(session)
@@ -4801,18 +6073,28 @@ end
 function _cmd_declare_datatypes(p: *PState): bool
 	local actx = p.*.actx as *abi.AstContext
 	local session = p.*.sess as *abi.SmtSession
-	local s_mark = actx.*.dt_sorts_len
-	local c_mark = actx.*.dt_ctors_len
-	local sel_mark = actx.*.dt_sels_len
-	local sd_mark = session.*.sort_decls_len
+	local a = p.*.alloc as *seg.SegAlloc
+	local s_par = "par"
+	local marks: [8]u32
+	marks[0] = actx.*.dt_sorts_len
+	marks[1] = actx.*.dt_ctors_len
+	marks[2] = actx.*.dt_sels_len
+	marks[3] = session.*.sort_decls_len
+	marks[4] = p.*.pdt_tmpls_len
+	marks[5] = p.*.pdt_ctors_len
+	marks[6] = p.*.pdt_sels_len
+	marks[7] = 0
+	local decls_ptr: *u8 = 0 as *u8
+	local decls_cap: u32 = 0
+	local decls_len: u32 = 0
+	defer seg.seg_free(a, decls_ptr)
 	local lpt: abi.Token
 	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
 		return false
 	end
 	while true do
 		if not _ensure_tok(p) then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return false
 		end
 		local k = p.*.tok.kind
@@ -4821,83 +6103,131 @@ function _cmd_declare_datatypes(p: *PState): bool
 			break
 		end
 		if k ~= abi.TOK_LPAREN then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return _fail(p, ERR_SYNTAX)
 		end
 		_consume_tok(p)
 		local nt: abi.Token
 		if not _expect_kind(p, abi.TOK_SYMBOL, &nt) then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return false
+		end
+		if _is_builtin_sort_sym(p, nt.offset as usize, nt.length as usize) then
+			_dt_cmd_rollback(p, &marks[0])
+			return _fail(p, ERR_ALREADY_DECLARED)
 		end
 		local nsym = _intern_span(p, nt.offset as usize, nt.length as usize)
 		if nsym == abi.ID_NONE then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return false
 		end
 		local art: abi.Token
 		if not _expect_kind(p, abi.TOK_NUMERAL, &art) then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return false
 		end
 		local av, aok = _num_from_tok(p, &art)
-		if not aok then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+		if (not aok) or (av > (MAX_ITEMS as u64)) then
+			if aok then
+				_err(p, ERR_ARITY)
+			end
+			_dt_cmd_rollback(p, &marks[0])
 			return false
-		end
-		if av ~= 0 then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
-			return _fail(p, ERR_PARAMETRIC)
 		end
 		if not _expect_rparen(p) then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return false
 		end
-		local dt_sort = ast.mk_dt_sort(actx, nsym)
-		if dt_sort == abi.ID_NONE then
+		local na = av as u32
+		local aux: u32 = abi.ID_NONE
+		if na == 0 then
+			local dt_sort = ast.mk_dt_sort(actx, nsym)
+			if dt_sort == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			if not sess.define_sort(session, nsym, 0, dt_sort) then
+				_dt_cmd_rollback(p, &marks[0])
+				return _fail(p, ERR_ALREADY_DECLARED)
+			end
+			local dt_id = ast.dt_add_sort(actx, nsym, dt_sort)
+			if dt_id == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			aux = dt_id
+		else
+			local psorts_ptr = seg.seg_alloc(a, (na as usize) * 4)
+			if (psorts_ptr as u64) == 0 then
+				_err(p, ERR_INTERNAL)
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			local psorts = psorts_ptr as *u32
+			local j: u32 = 0
+			local ps_ok = true
+			while j < na do
+				local psid = ast.mk_sort_param(actx, j)
+				if psid == abi.ID_NONE then
+					_err(p, ERR_INTERNAL)
+					ps_ok = false
+					break
+				end
+				psorts[j] = psid
+				j = j + 1
+			end
+			if not ps_ok then
+				seg.seg_free(a, psorts_ptr)
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			local self_sort = ast.mk_dt_sort_app(actx, nsym, psorts, na)
+			seg.seg_free(a, psorts_ptr)
+			if self_sort == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			if not sess.define_sort(session, nsym, na, self_sort) then
+				_dt_cmd_rollback(p, &marks[0])
+				return _fail(p, ERR_ALREADY_DECLARED)
+			end
+			local tidx = _pdt_add_tmpl(p, nsym, na, self_sort)
+			if tidx == abi.ID_NONE then
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			aux = tidx
+		end
+		local np, nc = _grow_bytes(a, decls_ptr, decls_cap, decls_len + 1, sizeof(PdtDeclInfo))
+		if (np as u64) == 0 then
 			_err(p, ERR_INTERNAL)
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return false
 		end
-		if not sess.define_sort(session, nsym, 0, dt_sort) then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
-			return _fail(p, ERR_ALREADY_DECLARED)
-		end
-		local dt_id = ast.dt_add_sort(actx, nsym, dt_sort)
-		if dt_id == abi.ID_NONE then
-			_err(p, ERR_INTERNAL)
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
-			return false
-		end
+		decls_ptr = np
+		decls_cap = nc
+		local infos_w = decls_ptr as *PdtDeclInfo
+		infos_w[decls_len].sym = nsym
+		infos_w[decls_len].arity = na
+		infos_w[decls_len].aux = aux
+		decls_len = decls_len + 1
 	end
-	local k_count = actx.*.dt_sorts_len - s_mark
-	if k_count == 0 then
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
+	if decls_len == 0 then
+		_dt_cmd_rollback(p, &marks[0])
 		return _fail(p, ERR_SYNTAX)
 	end
-	local first_dt_id = s_mark
 	local lpt2: abi.Token
 	if not _expect_kind(p, abi.TOK_LPAREN, &lpt2) then
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
+		_dt_cmd_rollback(p, &marks[0])
 		return false
 	end
 	local idx: u32 = 0
 	while true do
 		if not _ensure_tok(p) then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return false
 		end
 		local k2 = p.*.tok.kind
@@ -4906,52 +6236,130 @@ function _cmd_declare_datatypes(p: *PState): bool
 			break
 		end
 		if k2 ~= abi.TOK_LPAREN then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+			_dt_cmd_rollback(p, &marks[0])
 			return _fail(p, ERR_SYNTAX)
 		end
-		if idx >= k_count then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
+		if idx >= decls_len then
+			_dt_cmd_rollback(p, &marks[0])
 			return _fail(p, ERR_ARITY)
 		end
 		_consume_tok(p)
-		if not _ensure_tok(p) then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
-			return false
-		end
-		if p.*.tok.kind == abi.TOK_SYMBOL then
-			local po = p.*.tok.offset as usize
-			local pl = p.*.tok.length as usize
-			local s_par = "par"
-			if _tok_eq_cstr(p, po, pl, &s_par[0]) then
-				ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-				session.*.sort_decls_len = sd_mark
-				return _fail(p, ERR_PARAMETRIC)
+		local infos = decls_ptr as *const PdtDeclInfo
+		local info = infos[idx]
+		if info.arity == 0 then
+			if not _ensure_tok(p) then
+				p.*.pdt_parsing = 0
+				_dt_cmd_rollback(p, &marks[0])
+				return false
 			end
-		end
-		local dt_id_cur = first_dt_id + idx
-		if not _parse_dt_ctors(p, dt_id_cur) then
-			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-			session.*.sort_decls_len = sd_mark
-			return false
+			if p.*.tok.kind == abi.TOK_SYMBOL then
+				local po = p.*.tok.offset as usize
+				local pl = p.*.tok.length as usize
+				if _tok_eq_cstr(p, po, pl, &s_par[0]) then
+					p.*.pdt_parsing = 0
+					_dt_cmd_rollback(p, &marks[0])
+					return _fail(p, ERR_ARITY)
+				end
+			end
+			p.*.pdt_parsing = 1
+			local ok_dc = _parse_dt_ctors(p, info.aux)
+			p.*.pdt_parsing = 0
+			if not ok_dc then
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+		else
+			if not _ensure_tok(p) then
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			local is_par = false
+			if p.*.tok.kind == abi.TOK_SYMBOL then
+				local po = p.*.tok.offset as usize
+				local pl = p.*.tok.length as usize
+				if _tok_eq_cstr(p, po, pl, &s_par[0]) then
+					is_par = true
+				end
+			end
+			if not is_par then
+				_dt_cmd_rollback(p, &marks[0])
+				return _fail(p, ERR_SYNTAX)
+			end
+			_consume_tok(p)
+			local ppt: abi.Token
+			if not _expect_kind(p, abi.TOK_LPAREN, &ppt) then
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			local pp64, nparams = _read_par_params(p)
+			if pp64 == 0 then
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			local params_buf = pp64 as *u8
+			if nparams ~= info.arity then
+				seg.seg_free(a, params_buf)
+				_dt_cmd_rollback(p, &marks[0])
+				return _fail(p, ERR_ARITY)
+			end
+			local clpt: abi.Token
+			if not _expect_kind(p, abi.TOK_LPAREN, &clpt) then
+				seg.seg_free(a, params_buf)
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			p.*.pdt_parsing = 1
+			local ok_pc2 = _parse_pdt_ctors(p, info.aux, params_buf as *const u32, nparams)
+			p.*.pdt_parsing = 0
+			if not ok_pc2 then
+				seg.seg_free(a, params_buf)
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			local tmpls = p.*.pdt_tmpls as *const ParamDtTmpl
+			if tmpls[info.aux].ctors_len < 1 then
+				seg.seg_free(a, params_buf)
+				_dt_cmd_rollback(p, &marks[0])
+				return _fail(p, ERR_NOT_WELL_FOUNDED)
+			end
+			if not _expect_rparen(p) then
+				seg.seg_free(a, params_buf)
+				_dt_cmd_rollback(p, &marks[0])
+				return false
+			end
+			seg.seg_free(a, params_buf)
 		end
 		idx = idx + 1
 	end
-	if idx ~= k_count then
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
+	if idx ~= decls_len then
+		_dt_cmd_rollback(p, &marks[0])
 		return _fail(p, ERR_ARITY)
 	end
-	if not ast.dt_finalize_block(actx, first_dt_id) then
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
-		return _fail(p, ERR_NOT_WELL_FOUNDED)
+	if marks[4] < p.*.pdt_tmpls_len then
+		if not _pdt_validate_block(p, marks[4]) then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+	end
+	// Now monomorphize any concrete parametric DT sorts referenced by monomorphic DTs in this block!
+	local sel_end = actx.*.dt_sels_len
+	local si_m = marks[2]
+	while si_m < sel_end do
+		local fs_m = (actx.*.dt_sels as *const abi.DtSelDesc)[si_m].field_sort
+		if not _pdt_ensure_sorted(p, fs_m) then
+			_dt_cmd_rollback(p, &marks[0])
+			return false
+		end
+		si_m = si_m + 1
+	end
+	if marks[0] < actx.*.dt_sorts_len then
+		if not ast.dt_finalize_block(actx, marks[0]) then
+			_dt_cmd_rollback(p, &marks[0])
+			return _fail(p, ERR_NOT_WELL_FOUNDED)
+		end
 	end
 	if not _expect_rparen(p) then
-		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
-		session.*.sort_decls_len = sd_mark
+		_dt_cmd_rollback(p, &marks[0])
 		return false
 	end
 	sess.emit_success(session)
@@ -5317,6 +6725,10 @@ function _cmd_push(p: *PState): bool
 	if not sess.scope_push(session, n) then
 		return _fail(p, ERR_INTERNAL)
 	end
+	if not _pdt_scope_push(p, n) then
+		local _ = sess.scope_pop(session, n)
+		return false
+	end
 	sess.emit_success(session)
 	return true
 end
@@ -5347,6 +6759,15 @@ function _cmd_pop(p: *PState): bool
 	if not sess.scope_pop(session, n) then
 		return _fail(p, ERR_SCOPE)
 	end
+	if not _pdt_scope_pop(p, n) then
+		return _fail(p, ERR_SCOPE)
+	end
+	if (session.*.scopes_len == 0) and (session.*.asserts_len == 0) and (session.*.named_len == 0) and (session.*.objs_len == 0) and (session.*.softs_len == 0) and (session.*.chc_preds_len == 0) then
+		if not sess.reset_assertions(session) then
+			return _fail(p, ERR_INTERNAL)
+		end
+	end
+	_restore_bool_lit_map(p)
 	sess.emit_success(session)
 	return true
 end
@@ -5533,6 +6954,11 @@ function _cmd_reset(p: *PState): bool
 	p.*.actx = session.*.ast
 	p.*.env_len = 0
 	p.*.named_sym = abi.ID_NONE
+	p.*.pdt_tmpls_len = 0
+	p.*.pdt_ctors_len = 0
+	p.*.pdt_sels_len = 0
+	p.*.pdt_scopes_len = 0
+	_restore_bool_lit_map(p)
 	sess.emit_success(session)
 	return true
 end
@@ -5545,6 +6971,15 @@ function _cmd_reset_assertions(p: *PState): bool
 	if not sess.reset_assertions(session) then
 		return _fail(p, ERR_INTERNAL)
 	end
+	if p.*.pdt_scopes_len > 0 then
+		local scopes = p.*.pdt_scopes as *const PdtScope
+		local fr = scopes[0]
+		p.*.pdt_tmpls_len = fr.tmpls_len
+		p.*.pdt_ctors_len = fr.ctors_len
+		p.*.pdt_sels_len = fr.sels_len
+		p.*.pdt_scopes_len = 0
+	end
+	_restore_bool_lit_map(p)
 	sess.emit_success(session)
 	return true
 end
@@ -5860,6 +7295,26 @@ export function run_script(session: *abi.SmtSession, src: *const u8, len: usize)
 		local a = session.*.alloc as *seg.SegAlloc
 		seg.seg_free(a, p.env as *u8)
 		p.env = 0
+	end
+	if p.pdt_tmpls ~= 0 then
+		local a = session.*.alloc as *seg.SegAlloc
+		seg.seg_free(a, p.pdt_tmpls as *u8)
+		p.pdt_tmpls = 0
+	end
+	if p.pdt_ctors ~= 0 then
+		local a = session.*.alloc as *seg.SegAlloc
+		seg.seg_free(a, p.pdt_ctors as *u8)
+		p.pdt_ctors = 0
+	end
+	if p.pdt_sels ~= 0 then
+		local a = session.*.alloc as *seg.SegAlloc
+		seg.seg_free(a, p.pdt_sels as *u8)
+		p.pdt_sels = 0
+	end
+	if p.pdt_scopes ~= 0 then
+		local a = session.*.alloc as *seg.SegAlloc
+		seg.seg_free(a, p.pdt_scopes as *u8)
+		p.pdt_scopes = 0
 	end
 	return ok
 end
