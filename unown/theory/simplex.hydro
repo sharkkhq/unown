@@ -2755,65 +2755,133 @@ function _pivot_subst_rows(st: *abi.ArithState, rid: u32, j_var: u32): bool
 			local k: u32 = 0
 			while k < piv_len do
 				local pv_var = piv_es[k].var_id
-				local psgn = _br_unit_sign(&piv_es[k].coeff)
+				local pc = &piv_es[k].coeff
 				local dp: *const abi.BigRat = &c_rj
-				if psgn == -1 then
-					dp = &neg_c
-				elseif psgn ~= 1 then
-					if not bn.br_mul(a, &prod, &c_rj, &piv_es[k].coeff) then
+				if (pc.*.n_len == 0) and (pc.*.d_len == 0) and (pc.*.d_val == 1) and (pc.*.n_val == 1) and (pc.*.d_sign == 1) then
+					if pc.*.n_sign == -1 then
+						dp = &neg_c
+					elseif pc.*.n_sign ~= 1 then
+						if not bn.br_mul(a, &prod, &c_rj, pc) then
+							_pm_clear_row(pm, r_es, rs[r].len)
+							st.*.oom = 1
+							return false
+						end
+						dp = &prod
+					end
+				else
+					if not bn.br_mul(a, &prod, &c_rj, pc) then
 						_pm_clear_row(pm, r_es, rs[r].len)
 						st.*.oom = 1
 						return false
 					end
 					dp = &prod
 				end
-				local e_idx = pm[pv_var]
-				if e_idx == abi.ID_NONE then
-					if dp.*.n_sign ~= 0 then
-						local np, nc = _grow_bytes(a, rs[r].entries as *u8, rs[r].cap, rs[r].len + 1, sizeof(RowEntry))
-						if (np as u64) == 0 then
-							_pm_clear_row(pm, r_es, rs[r].len)
-							st.*.oom = 1
-							return false
-						end
-						rs[r].entries = np as u64
-						rs[r].cap = nc
-						r_es = np as *RowEntry
+				local ds = dp.*.n_sign
+				if ds ~= 0 then
+					local e_idx = pm[pv_var]
+					if e_idx == abi.ID_NONE then
 						local idx = rs[r].len
+						if (idx + 1) > rs[r].cap then
+							local np, nc = _grow_bytes(a, rs[r].entries as *u8, rs[r].cap, idx + 1, sizeof(RowEntry))
+							if (np as u64) == 0 then
+								_pm_clear_row(pm, r_es, idx)
+								st.*.oom = 1
+								return false
+							end
+							rs[r].entries = np as u64
+							rs[r].cap = nc
+							r_es = np as *RowEntry
+						end
 						r_es[idx].var_id = pv_var
 						r_es[idx]._pad = 0
-						_br_init_fast(&r_es[idx].coeff)
-						if not _br_copy_fast(a, &r_es[idx].coeff, dp) then
-							_br_free_fast(a, &r_es[idx].coeff)
-							_pm_clear_row(pm, r_es, rs[r].len)
-							st.*.oom = 1
-							return false
+						r_es[idx].coeff.n_limbs = 0
+						r_es[idx].coeff.n_cap = 0
+						r_es[idx].coeff.d_limbs = 0
+						r_es[idx].coeff.d_cap = 0
+						if (dp.*.n_len == 0) and (dp.*.d_len == 0) then
+							r_es[idx].coeff.n_val = dp.*.n_val
+							r_es[idx].coeff.n_len = 0
+							r_es[idx].coeff.n_sign = ds
+							r_es[idx].coeff.d_val = dp.*.d_val
+							r_es[idx].coeff.d_len = 0
+							r_es[idx].coeff.d_sign = dp.*.d_sign
+						else
+							r_es[idx].coeff.n_val = 0
+							r_es[idx].coeff.n_len = 0
+							r_es[idx].coeff.n_sign = 0
+							r_es[idx].coeff.d_val = 1
+							r_es[idx].coeff.d_len = 0
+							r_es[idx].coeff.d_sign = 1
+							if not bn.br_copy(a, &r_es[idx].coeff, dp) then
+								if (r_es[idx].coeff.n_limbs | r_es[idx].coeff.d_limbs) ~= 0 then
+									bn.br_free(a, &r_es[idx].coeff)
+								end
+								_pm_clear_row(pm, r_es, idx)
+								st.*.oom = 1
+								return false
+							end
 						end
 						if not _col_add(st, pv_var, r) then
-							_br_free_fast(a, &r_es[idx].coeff)
-							_pm_clear_row(pm, r_es, rs[r].len)
+							if (r_es[idx].coeff.n_limbs | r_es[idx].coeff.d_limbs) ~= 0 then
+								bn.br_free(a, &r_es[idx].coeff)
+							end
+							_pm_clear_row(pm, r_es, idx)
 							st.*.oom = 1
 							return false
 						end
 						rs[r].len = idx + 1
 						pm[pv_var] = idx
-					end
-				elseif dp.*.n_sign ~= 0 then
-					if not _br_add_fast(a, &r_es[e_idx].coeff, &r_es[e_idx].coeff, dp) then
-						_pm_clear_row(pm, r_es, rs[r].len)
-						st.*.oom = 1
-						return false
-					end
-					if r_es[e_idx].coeff.n_sign == 0 then
-						_br_free_fast(a, &r_es[e_idx].coeff)
-						local rnlen = rs[r].len - 1
-						if e_idx ~= rnlen then
-							r_es[e_idx] = r_es[rnlen]
-							pm[r_es[e_idx].var_id] = e_idx
+					else
+						local ec = &r_es[e_idx].coeff
+						local done_add = false
+						if (ec.*.n_len == 0) and (dp.*.n_len == 0) and (ec.*.d_len == 0) and (dp.*.d_len == 0) and (ec.*.d_val == 1) and (dp.*.d_val == 1) then
+							local es0 = ec.*.n_sign
+							local ev0 = ec.*.n_val
+							local dv0 = dp.*.n_val
+							if es0 == ds then
+								if ev0 <= (0xffffffffffffffff - dv0) then
+									ec.*.n_val = ev0 + dv0
+									done_add = true
+								end
+							elseif es0 == 0 then
+								ec.*.n_val = dv0
+								ec.*.n_sign = ds
+								done_add = true
+							else
+								if ev0 == dv0 then
+									ec.*.n_val = 0
+									ec.*.n_sign = 0
+									done_add = true
+								elseif ev0 > dv0 then
+									ec.*.n_val = ev0 - dv0
+									done_add = true
+								else
+									ec.*.n_val = dv0 - ev0
+									ec.*.n_sign = ds
+									done_add = true
+								end
+							end
 						end
-						rs[r].len = rnlen
-						pm[pv_var] = abi.ID_NONE
-						_col_del(st, pv_var, r)
+						if not done_add then
+							if not bn.br_add(a, ec, ec, dp) then
+								_pm_clear_row(pm, r_es, rs[r].len)
+								st.*.oom = 1
+								return false
+							end
+						end
+						if ec.*.n_sign == 0 then
+							if (ec.*.n_limbs | ec.*.d_limbs) ~= 0 then
+								bn.br_free(a, ec)
+							end
+							local rnlen = rs[r].len - 1
+							if e_idx ~= rnlen then
+								r_es[e_idx] = r_es[rnlen]
+								pm[r_es[e_idx].var_id] = e_idx
+							end
+							rs[r].len = rnlen
+							pm[pv_var] = abi.ID_NONE
+							_col_del(st, pv_var, r)
+						end
 					end
 				end
 				k = k + 1
