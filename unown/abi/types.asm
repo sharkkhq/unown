@@ -355,6 +355,7 @@ TERM_PURE_BV    = 4
 TERM_PURE_ABV   = 8
 TERM_PURE_ARITH = 16
 TERM_PURE_FP    = 32
+TERM_PURE_DT    = 64
 
 // Interned symbol span in AstContext.str_bytes (16 bytes)
 struct SymSpan, layout=c
@@ -431,8 +432,17 @@ struct AstContext, layout=c
 	true_term:     u32
 	false_term:    u32
 	oom:           u32
+	dt_sorts:      u64
+	dt_sorts_len:  u32
+	dt_sorts_cap:  u32
+	dt_ctors:      u64
+	dt_ctors_len:  u32
+	dt_ctors_cap:  u32
+	dt_sels:       u64
+	dt_sels_len:   u32
+	dt_sels_cap:   u32
 end
-assert AstContext.SIZE == 168
+assert AstContext.SIZE == 216
 
 // Read-only candidate model view for independent AST model_check (24 bytes)
 struct ModelView, layout=c
@@ -490,8 +500,12 @@ struct ScopeFrame, layout=c
 	non_abv_cnt:         u32
 	non_arith_cnt:       u32
 	non_fp_cnt:          u32
+	non_dt_cnt:          u32
+	dt_sorts_len:        u32
+	dt_ctors_len:        u32
+	dt_sels_len:         u32
 end
-assert ScopeFrame.SIZE == 48
+assert ScopeFrame.SIZE == 64
 
 // Freestanding incremental SMT-LIB 2.6 session (288 bytes)
 struct SmtSession, layout=c
@@ -547,8 +561,11 @@ struct SmtSession, layout=c
 	non_arith_cnt:       u32
 	non_fp_cnt:          u32
 	fp:                  u64
+	dt:                  u64
+	non_dt_cnt:          u32
+	_pad_dt:             u32
 end
-assert SmtSession.SIZE == 296
+assert SmtSession.SIZE == 312
 
 // ============================================================================
 // M3: Proof-Producing EUF Congruence Closure & CDCL(T) / Nelson-Oppen Bus
@@ -1294,3 +1311,156 @@ struct FpModelView, layout=c
 	_pad1:          u32
 end
 assert FpModelView.SIZE == 40
+
+// ============================================================================
+// M8B: Algebraic Datatypes (QF_DT / QF_UFDT)
+// ============================================================================
+
+DT_OP_MIN    = 500
+DT_OP_CTOR   = 500 // advise:ignore enum-opportunity
+DT_OP_SEL    = 501
+DT_OP_TESTER = 502
+DT_OP_MAX    = 502
+
+DT_SAT      = 0 // advise:ignore enum-opportunity
+DT_CONFLICT = 1
+DT_SPLIT    = 2
+DT_ERR      = 3
+
+// Datatype sort descriptor in AstContext (24 bytes)
+struct DtSortDesc, layout=c
+	sort_id:   u32
+	sym:       u32
+	ctors_off: u32
+	ctors_len: u32
+	is_finite: u32
+	base_ctor: u32
+end
+assert DtSortDesc.SIZE == 24
+
+// Datatype constructor descriptor in AstContext (24 bytes)
+struct DtCtorDesc, layout=c
+	sym:        u32
+	dt_id:      u32
+	sels_off:   u32
+	sels_len:   u32
+	tester_sym: u32
+	rank:       u32
+end
+assert DtCtorDesc.SIZE == 24
+
+// Datatype selector descriptor in AstContext (16 bytes)
+struct DtSelDesc, layout=c
+	sym:        u32
+	ctor_id:    u32
+	field_idx:  u32
+	field_sort: u32
+end
+assert DtSelDesc.SIZE == 16
+
+// Ground constructor value node in DtModelView (16 bytes)
+struct DtValNode, layout=c
+	ctor_id:  u32
+	args_off: u32
+	args_len: u32
+	sort_id:  u32
+end
+assert DtValNode.SIZE == 16
+
+// Incremental scope watermark for DtState (16 bytes)
+struct DtScope, layout=c
+	terms_len:   u32
+	splits_len:  u32
+	testers_len: u32
+	ctors_len:   u32
+end
+assert DtScope.SIZE == 16
+
+// Registered tester atom record in DtState (16 bytes)
+struct DtTesterRec, layout=c
+	term_id:   u32
+	arg_tid:   u32
+	ctor_id:   u32
+	sat_lit:   u32
+end
+assert DtTesterRec.SIZE == 16
+
+// Registered selector application record in DtState (16 bytes)
+struct DtSelRec, layout=c
+	term_id: u32
+	arg_tid: u32
+	sel_id:  u32
+	_pad:    u32
+end
+assert DtSelRec.SIZE == 16
+
+// Freestanding Algebraic Datatypes (QF_DT / QF_UFDT) solver state (256 bytes)
+struct DtState, layout=c
+	alloc:           u64
+	ast:             u64
+	sat:             u64
+	bus:             u64
+	dt_terms:        u64
+	dt_terms_len:    u32
+	dt_terms_cap:    u32
+	ctor_terms:      u64
+	ctor_terms_len:  u32
+	ctor_terms_cap:  u32
+	sel_recs:        u64
+	sel_recs_len:    u32
+	sel_recs_cap:    u32
+	tester_recs:     u64
+	tester_recs_len: u32
+	tester_recs_cap: u32
+	split_flags:     u64
+	split_flags_cap: u32
+	split_trail_len: u32
+	split_trail:     u64
+	split_trail_cap: u32
+	scopes_len:      u32
+	scopes:          u64
+	scopes_cap:      u32
+	sels_scopes_len: u32
+	sels_scopes:     u64
+	lemma:           u64
+	lemma_len:       u32
+	lemma_cap:       u32
+	model_valid:     u32
+	oom:             u32
+	val_nodes:       u64
+	val_nodes_len:   u32
+	val_nodes_cap:   u32
+	val_args:        u64
+	val_args_len:    u32
+	val_args_cap:    u32
+	term_val:        u64
+	term_val_cap:    u32
+	extra_apps_len:  u32
+	extra_apps:      u64
+	extra_apps_cap:  u32
+	extra_args_len:  u32
+	extra_args:      u64
+	extra_args_cap:  u32
+	_pad_end:        u32
+end
+assert DtState.SIZE == 256
+
+// Read-only QF_UFDT model view for independent AST model_check (80 bytes)
+struct DtModelView, layout=c
+	term_to_lit:  u64
+	sat_vals:     u64
+	term_val:     u64
+	val_nodes:    u64
+	val_args:     u64
+	apps:         u64
+	app_args:     u64
+	lit_map_len:  u32
+	term_val_len: u32
+	num_sat_vars: u32
+	val_nodes_len: u32
+	val_args_len: u32
+	apps_len:     u32
+	app_args_len: u32
+	_pad:         u32
+end
+assert DtModelView.SIZE == 88

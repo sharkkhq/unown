@@ -17,11 +17,13 @@ import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/smt2/lexer.asm" as lexer
 import "build/asm/unown/proof/drat.asm" as drat
 import "build/asm/unown/proof/fp_eval.asm" as fpeval
+import "build/asm/unown/proof/dt_eval.asm" as dteval
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/sat/cdcl.asm" as cdcl
 import "build/asm/unown/sat/dimacs.asm" as dimacs
 import "build/asm/unown/theory/euf.asm" as euf
 import "build/asm/unown/theory/bus.asm" as tbus
+import "build/asm/unown/theory/dt.asm" as tdt
 import "build/asm/unown/theory/bv_blast.asm" as bvb
 import "build/asm/unown/theory/fp_blast.asm" as fpb
 import "build/asm/unown/theory/array.asm" as tarr
@@ -58,11 +60,14 @@ emit ast.text
 emit lexer.text
 emit drat.text
 emit fpeval.text
+emit dteval.text
+emit dteval.rodata
 emit mchk.text
 emit cdcl.text
 emit dimacs.text
 emit euf.text
 emit tbus.text
+emit tdt.text
 emit bvb.text
 emit fpb.text
 emit tarr.text

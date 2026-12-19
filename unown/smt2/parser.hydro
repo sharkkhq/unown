@@ -70,7 +70,12 @@ const THY_FP_OP: u32 = 14
 const OP_INDEXED: u32 = 12
 const ERR_FUN_ARGS: u32 = 12
 const ERR_ALREADY_DECLARED: u32 = 13
+const OP_DT_CTOR: u32 = 13
 const ERR_UNKNOWN_CMD: u32 = 14
+const OP_DT_SEL: u32 = 14
+const ERR_PARAMETRIC: u32 = 15
+const OP_DT_TESTER: u32 = 15
+const ERR_NOT_WELL_FOUNDED: u32 = 16
 
 // Term frame kinds
 const FK_APP: u32 = 1
@@ -1458,6 +1463,7 @@ function _parse_term(p: *PState, top_assert: bool): u32
 	local s_bang = "!"
 	local s_as = "as"
 	local s_us = "_"
+	local s_is = "is"
 	local s_true = "true"
 	local s_false = "false"
 	local s_not = "not"
@@ -2247,6 +2253,84 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							_err(p, ERR_INTERNAL)
 							return abi.ID_NONE
 						end
+					elseif op == OP_DT_CTOR then
+						if f0 >= actx.*.dt_ctors_len then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+						local ctor = ctors[f0]
+						if ctor.dt_id >= actx.*.dt_sorts_len then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						if (n < 1) or (n ~= ctor.sels_len) then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						local sels = actx.*.dt_sels as *const abi.DtSelDesc
+						local aj: u32 = 0
+						while aj < n do
+							local want = sels[ctor.sels_off + aj].field_sort
+							if ast.sort_of(actx, vals[start + aj]) ~= want then
+								_err(p, ERR_SORT_MISMATCH)
+								return abi.ID_NONE
+							end
+							aj = aj + 1
+						end
+						local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
+						local dt_sort = sorts_desc[ctor.dt_id].sort_id
+						res = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, dt_sort, args_ptr, n, f0)
+					elseif op == OP_DT_SEL then
+						if f0 >= actx.*.dt_sels_len then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						local sels = actx.*.dt_sels as *const abi.DtSelDesc
+						local sel = sels[f0]
+						if sel.ctor_id >= actx.*.dt_ctors_len then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+						local sel_ctor = ctors[sel.ctor_id]
+						if sel_ctor.dt_id >= actx.*.dt_sorts_len then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
+						local want_sort = sorts_desc[sel_ctor.dt_id].sort_id
+						if n ~= 1 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if ast.sort_of(actx, vals[start]) ~= want_sort then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						res = ast.mk_dt_apply(actx, abi.DT_OP_SEL, sel.field_sort, args_ptr, 1, f0)
+					elseif op == OP_DT_TESTER then
+						if f0 >= actx.*.dt_ctors_len then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+						local tctor = ctors[f0]
+						if tctor.dt_id >= actx.*.dt_sorts_len then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
+						local want_sort = sorts_desc[tctor.dt_id].sort_id
+						if n ~= 1 then
+							_err(p, ERR_ARITY)
+							return abi.ID_NONE
+						end
+						if ast.sort_of(actx, vals[start]) ~= want_sort then
+							_err(p, ERR_SORT_MISMATCH)
+							return abi.ID_NONE
+						end
+						res = ast.mk_dt_apply(actx, abi.DT_OP_TESTER, bs, args_ptr, 1, f0)
 					else
 						_err(p, ERR_INTERNAL)
 						return abi.ID_NONE
@@ -2709,15 +2793,33 @@ function _parse_term(p: *PState, top_assert: bool): u32
 							f4 = fd.*.params_off
 							f5 = fd.*.arity
 						else
-							local th, tbv = _theory_kind(p, hoff, hlen)
-							if th ~= 0 then
-								op = OP_THEORY
-								f0 = hsym
-								f1 = th
-								f2 = tbv
+							local cid = ast.find_dt_ctor(actx, hsym)
+							if cid ~= abi.ID_NONE then
+								op = OP_DT_CTOR
+								f0 = cid
 							else
-								_err(p, ERR_UNKNOWN_SYMBOL)
-								return abi.ID_NONE
+								local sid = ast.find_dt_sel(actx, hsym)
+								if sid ~= abi.ID_NONE then
+									op = OP_DT_SEL
+									f0 = sid
+								else
+									local tcid = ast.find_dt_tester(actx, hsym)
+									if tcid ~= abi.ID_NONE then
+										op = OP_DT_TESTER
+										f0 = tcid
+									else
+										local th, tbv = _theory_kind(p, hoff, hlen)
+										if th ~= 0 then
+											op = OP_THEORY
+											f0 = hsym
+											f1 = th
+											f2 = tbv
+										else
+											_err(p, ERR_UNKNOWN_SYMBOL)
+											return abi.ID_NONE
+										end
+									end
+								end
 							end
 						end
 					end
@@ -2807,6 +2909,51 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					end
 					local ooff = opt.offset as usize
 					local olen = opt.length as usize
+					if _tok_eq_cstr(p, ooff, olen, &s_is[0]) then
+						local ct2: abi.Token
+						if not _expect_kind(p, abi.TOK_SYMBOL, &ct2) then
+							return abi.ID_NONE
+						end
+						local csym = _intern_span(p, ct2.offset as usize, ct2.length as usize)
+						if csym == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+						if not _expect_rparen(p) then
+							return abi.ID_NONE
+						end
+						local cid = ast.find_dt_ctor(actx, csym)
+						if cid == abi.ID_NONE then
+							_err(p, ERR_UNKNOWN_SYMBOL)
+							return abi.ID_NONE
+						end
+						local tfp, tfc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
+						if (tfp as u64) == 0 then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						frames_ptr = tfp
+						frames_cap = tfc
+						local tfr = frames_ptr as *TFrame
+						local tidx = frames_len
+						tfr[tidx].kind = FK_APP
+						tfr[tidx].op = OP_DT_TESTER
+						tfr[tidx].f0 = cid
+						tfr[tidx].f1 = 0
+						tfr[tidx].f2 = 0
+						tfr[tidx].f3 = 0
+						tfr[tidx].f4 = 0
+						tfr[tidx].f5 = 0
+						tfr[tidx].arg_start = vals_len
+						tfr[tidx].arg_count = 0
+						tfr[tidx].sym_start = 0
+						tfr[tidx].sym_count = 0
+						tfr[tidx].state = 0
+						tfr[tidx].env_mark = 0
+						tfr[tidx].root = 0
+						tfr[tidx]._pad = 0
+						frames_len = frames_len + 1
+						continue
+					end
 					local qidx, qbv = _indexed_kind(p, ooff, olen)
 					if qidx == 0 then
 						_err(p, ERR_UNKNOWN_SYMBOL)
@@ -2996,8 +3143,28 @@ function _parse_term(p: *PState, top_assert: bool): u32
 					have_val = true
 					continue
 				else
-					_err(p, ERR_UNKNOWN_SYMBOL)
-					return abi.ID_NONE
+					local cid = ast.find_dt_ctor(actx, sym)
+					if cid ~= abi.ID_NONE then
+						local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+						if ctors[cid].sels_len == 0 then
+							local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
+							local dt_sort = sorts_desc[ctors[cid].dt_id].sort_id
+							local ctid = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, dt_sort, 0 as *const u32, 0, cid)
+							if ctid == abi.ID_NONE then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							val = ctid
+							have_val = true
+							continue
+						else
+							_err(p, ERR_FUN_ARGS)
+							return abi.ID_NONE
+						end
+					else
+						_err(p, ERR_UNKNOWN_SYMBOL)
+						return abi.ID_NONE
+					end
 				end
 			end
 		elseif tk == abi.TOK_NUMERAL then
@@ -3163,6 +3330,7 @@ function _cmd_set_logic(p: *PState): bool
 	local s_qfs = "QF_S"
 	local s_qfslia = "QF_SLIA"
 	local s_qfdt = "QF_DT"
+	local s_qfufdt = "QF_UFDT"
 	local s_auflia = "AUFLIA"
 	local s_bv = "BV"
 	local s_qfl = "QF_UFBV"
@@ -3217,7 +3385,7 @@ function _cmd_set_logic(p: *PState): bool
 		lg = 16
 	elseif _tok_eq_cstr(p, lo, ll, &s_qfslia[0]) then
 		lg = 17
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfdt[0]) then
+	elseif _tok_eq_cstr(p, lo, ll, &s_qfdt[0]) or _tok_eq_cstr(p, lo, ll, &s_qfufdt[0]) then
 		lg = 18
 	elseif _tok_eq_cstr(p, lo, ll, &s_auflia[0]) then
 		lg = 19
@@ -3349,6 +3517,336 @@ function _cmd_echo(p: *PState): bool
 	if not hsh.out_byte(out, 10) then
 		return _fail(p, ERR_INTERNAL)
 	end
+	return true
+end
+
+function _dt_tester_sym(p: *PState, ctor_sym: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local sb, slen = ast.sym_bytes(actx, ctor_sym)
+	if slen > ((MAX_ITEMS as usize) - 3) then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local total = slen + 3
+	local a = p.*.alloc as *seg.SegAlloc
+	local buf_ptr = seg.seg_alloc(a, total)
+	if (buf_ptr as u64) == 0 then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local buf = buf_ptr as *u8
+	buf[0] = 105
+	buf[1] = 115
+	buf[2] = 45
+	if slen > 0 then
+		local _ = smem.copy(&buf[3], sb, slen)
+	end
+	local sym = ast.intern_sym(actx, buf, total)
+	seg.seg_free(a, buf_ptr)
+	if sym == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+	end
+	return sym
+end
+
+// Caller has consumed the opening '(' of datatype_dec; parses ctor_decls until ')'.
+function _parse_dt_ctors(p: *PState, dt_id: u32): bool
+	local actx = p.*.actx as *abi.AstContext
+	local session = p.*.sess as *const abi.SmtSession
+	while true do
+		if not _ensure_tok(p) then
+			return false
+		end
+		local k = p.*.tok.kind
+		if k == abi.TOK_RPAREN then
+			_consume_tok(p)
+			return true
+		end
+		if k ~= abi.TOK_LPAREN then
+			return _fail(p, ERR_SYNTAX)
+		end
+		_consume_tok(p)
+		local ct: abi.Token
+		if not _expect_kind(p, abi.TOK_SYMBOL, &ct) then
+			return false
+		end
+		local csym = _intern_span(p, ct.offset as usize, ct.length as usize)
+		if csym == abi.ID_NONE then
+			return false
+		end
+		if (ast.find_dt_ctor(actx, csym) ~= abi.ID_NONE) or (ast.find_dt_sel(actx, csym) ~= abi.ID_NONE) or ((sess.find_fun_decl(session, csym) as u64) ~= 0) then
+			return _fail(p, ERR_ALREADY_DECLARED)
+		end
+		local tsym = _dt_tester_sym(p, csym)
+		if tsym == abi.ID_NONE then
+			return false
+		end
+		local cid = ast.dt_add_ctor(actx, dt_id, csym, tsym)
+		if cid == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			return false
+		end
+		while true do
+			if not _ensure_tok(p) then
+				return false
+			end
+			local sk = p.*.tok.kind
+			if sk == abi.TOK_RPAREN then
+				_consume_tok(p)
+				break
+			end
+			if sk ~= abi.TOK_LPAREN then
+				return _fail(p, ERR_SYNTAX)
+			end
+			_consume_tok(p)
+			local st: abi.Token
+			if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
+				return false
+			end
+			local ssym = _intern_span(p, st.offset as usize, st.length as usize)
+			if ssym == abi.ID_NONE then
+				return false
+			end
+			if (ast.find_dt_ctor(actx, ssym) ~= abi.ID_NONE) or (ast.find_dt_sel(actx, ssym) ~= abi.ID_NONE) or ((sess.find_fun_decl(session, ssym) as u64) ~= 0) then
+				return _fail(p, ERR_ALREADY_DECLARED)
+			end
+			local fsort = _parse_sort(p, 0 as *const u32, 0)
+			if fsort == abi.ID_NONE then
+				return false
+			end
+			if not _expect_rparen(p) then
+				return false
+			end
+			local sid = ast.dt_add_sel(actx, cid, ssym, fsort)
+			if sid == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return false
+			end
+		end
+	end
+end
+
+function _cmd_declare_datatype(p: *PState): bool
+	local actx = p.*.actx as *abi.AstContext
+	local session = p.*.sess as *abi.SmtSession
+	local st: abi.Token
+	if not _expect_kind(p, abi.TOK_SYMBOL, &st) then
+		return false
+	end
+	local sym = _intern_span(p, st.offset as usize, st.length as usize)
+	if sym == abi.ID_NONE then
+		return false
+	end
+	local s_mark = actx.*.dt_sorts_len
+	local c_mark = actx.*.dt_ctors_len
+	local sel_mark = actx.*.dt_sels_len
+	local sd_mark = session.*.sort_decls_len
+	local lpt: abi.Token
+	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
+		return false
+	end
+	if not _ensure_tok(p) then
+		return false
+	end
+	if p.*.tok.kind == abi.TOK_SYMBOL then
+		local po = p.*.tok.offset as usize
+		local pl = p.*.tok.length as usize
+		local s_par = "par"
+		if _tok_eq_cstr(p, po, pl, &s_par[0]) then
+			return _fail(p, ERR_PARAMETRIC)
+		end
+	end
+	local dt_sort = ast.mk_dt_sort(actx, sym)
+	if dt_sort == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+		return false
+	end
+	if not sess.define_sort(session, sym, 0, dt_sort) then
+		return _fail(p, ERR_ALREADY_DECLARED)
+	end
+	local dt_id = ast.dt_add_sort(actx, sym, dt_sort)
+	if dt_id == abi.ID_NONE then
+		_err(p, ERR_INTERNAL)
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return false
+	end
+	if not _parse_dt_ctors(p, dt_id) then
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return false
+	end
+	if not ast.dt_finalize_block(actx, dt_id) then
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return _fail(p, ERR_NOT_WELL_FOUNDED)
+	end
+	if not _expect_rparen(p) then
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return false
+	end
+	sess.emit_success(session)
+	return true
+end
+
+function _cmd_declare_datatypes(p: *PState): bool
+	local actx = p.*.actx as *abi.AstContext
+	local session = p.*.sess as *abi.SmtSession
+	local s_mark = actx.*.dt_sorts_len
+	local c_mark = actx.*.dt_ctors_len
+	local sel_mark = actx.*.dt_sels_len
+	local sd_mark = session.*.sort_decls_len
+	local lpt: abi.Token
+	if not _expect_kind(p, abi.TOK_LPAREN, &lpt) then
+		return false
+	end
+	while true do
+		if not _ensure_tok(p) then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		local k = p.*.tok.kind
+		if k == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		if k ~= abi.TOK_LPAREN then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return _fail(p, ERR_SYNTAX)
+		end
+		_consume_tok(p)
+		local nt: abi.Token
+		if not _expect_kind(p, abi.TOK_SYMBOL, &nt) then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		local nsym = _intern_span(p, nt.offset as usize, nt.length as usize)
+		if nsym == abi.ID_NONE then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		local art: abi.Token
+		if not _expect_kind(p, abi.TOK_NUMERAL, &art) then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		local av, aok = _num_from_tok(p, &art)
+		if not aok then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		if av ~= 0 then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return _fail(p, ERR_PARAMETRIC)
+		end
+		if not _expect_rparen(p) then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		local dt_sort = ast.mk_dt_sort(actx, nsym)
+		if dt_sort == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		if not sess.define_sort(session, nsym, 0, dt_sort) then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return _fail(p, ERR_ALREADY_DECLARED)
+		end
+		local dt_id = ast.dt_add_sort(actx, nsym, dt_sort)
+		if dt_id == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+	end
+	local k_count = actx.*.dt_sorts_len - s_mark
+	if k_count == 0 then
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return _fail(p, ERR_SYNTAX)
+	end
+	local first_dt_id = s_mark
+	local lpt2: abi.Token
+	if not _expect_kind(p, abi.TOK_LPAREN, &lpt2) then
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return false
+	end
+	local idx: u32 = 0
+	while true do
+		if not _ensure_tok(p) then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		local k2 = p.*.tok.kind
+		if k2 == abi.TOK_RPAREN then
+			_consume_tok(p)
+			break
+		end
+		if k2 ~= abi.TOK_LPAREN then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return _fail(p, ERR_SYNTAX)
+		end
+		if idx >= k_count then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return _fail(p, ERR_ARITY)
+		end
+		_consume_tok(p)
+		if not _ensure_tok(p) then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		if p.*.tok.kind == abi.TOK_SYMBOL then
+			local po = p.*.tok.offset as usize
+			local pl = p.*.tok.length as usize
+			local s_par = "par"
+			if _tok_eq_cstr(p, po, pl, &s_par[0]) then
+				ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+				session.*.sort_decls_len = sd_mark
+				return _fail(p, ERR_PARAMETRIC)
+			end
+		end
+		local dt_id_cur = first_dt_id + idx
+		if not _parse_dt_ctors(p, dt_id_cur) then
+			ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+			session.*.sort_decls_len = sd_mark
+			return false
+		end
+		idx = idx + 1
+	end
+	if idx ~= k_count then
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return _fail(p, ERR_ARITY)
+	end
+	if not ast.dt_finalize_block(actx, first_dt_id) then
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return _fail(p, ERR_NOT_WELL_FOUNDED)
+	end
+	if not _expect_rparen(p) then
+		ast.dt_rollback(actx, s_mark, c_mark, sel_mark)
+		session.*.sort_decls_len = sd_mark
+		return false
+	end
+	sess.emit_success(session)
 	return true
 end
 
@@ -3951,6 +4449,8 @@ function _execute_script(p: *PState): bool
 	local s_set_info = "set-info"
 	local s_echo = "echo"
 	local s_declare_sort = "declare-sort"
+	local s_declare_datatype = "declare-datatype"
+	local s_declare_datatypes = "declare-datatypes"
 	local s_define_sort = "define-sort"
 	local s_declare_const = "declare-const"
 	local s_declare_fun = "declare-fun"
@@ -3999,6 +4499,10 @@ function _execute_script(p: *PState): bool
 			ok = _cmd_echo(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_declare_sort[0]) then
 			ok = _cmd_declare_sort(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_declare_datatype[0]) then
+			ok = _cmd_declare_datatype(p)
+		elseif _tok_eq_cstr(p, co, cl, &s_declare_datatypes[0]) then
+			ok = _cmd_declare_datatypes(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_define_sort[0]) then
 			ok = _cmd_define_sort(p)
 		elseif _tok_eq_cstr(p, co, cl, &s_declare_const[0]) then
@@ -4082,6 +4586,12 @@ function _emit_p_error(p: *PState)
 		sess.emit_error(session, &m[0])
 	elseif code == ERR_UNKNOWN_CMD then
 		local m = "unknown command"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_PARAMETRIC then
+		local m = "parametric datatypes are not supported"
+		sess.emit_error(session, &m[0])
+	elseif code == ERR_NOT_WELL_FOUNDED then
+		local m = "datatype is not well-founded"
 		sess.emit_error(session, &m[0])
 	else
 		local m = "syntax error"

@@ -18,8 +18,10 @@ import "build/asm/unown/core/bignum.asm" as bn
 import "build/asm/unown/core/ast.asm" as ast
 import "build/asm/unown/sat/cdcl.asm" as sat
 import "build/asm/unown/proof/drat.asm" as drat
+import "build/asm/unown/proof/dt_eval.asm" as dteval
 import "build/asm/unown/proof/model_check.asm" as mchk
 import "build/asm/unown/theory/bus.asm" as tbus
+import "build/asm/unown/theory/dt.asm" as tdt
 import "build/asm/unown/theory/bv_blast.asm" as bvb
 import "build/asm/unown/theory/fp_blast.asm" as fpb
 import "build/asm/unown/theory/array.asm" as tarr
@@ -201,6 +203,18 @@ export function init(sess: *abi.SmtSession, alloc: *seg.SegAlloc, out: *abi.OutB
 	end
 	sess.*.fp = fp_ptr as u64
 
+	local dt_ptr = seg.seg_alloc(alloc, sizeof(abi.DtState))
+	if (dt_ptr as u64) == 0 then
+		destroy(sess)
+		return false
+	end
+	if not tdt.init(dt_ptr as *abi.DtState, alloc, actx, sctx, bus_ptr as *abi.TheoryBus) then
+		seg.seg_free(alloc, dt_ptr)
+		destroy(sess)
+		return false
+	end
+	sess.*.dt = dt_ptr as u64
+
 	local arr_ptr = seg.seg_alloc(alloc, sizeof(abi.ArrState))
 	if (arr_ptr as u64) == 0 then
 		destroy(sess)
@@ -372,6 +386,10 @@ export function destroy(sess: *abi.SmtSession)
 		fpb.destroy(sess.*.fp as *abi.FpState)
 		seg.seg_free(a, sess.*.fp as *u8)
 	end
+	if sess.*.dt ~= 0 then
+		tdt.destroy(sess.*.dt as *abi.DtState)
+		seg.seg_free(a, sess.*.dt as *u8)
+	end
 	if sess.*.bv ~= 0 then
 		bvb.destroy(sess.*.bv as *abi.BvState)
 		seg.seg_free(a, sess.*.bv as *u8)
@@ -422,6 +440,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 		sess.*.sort_decls_len = sc[0].sort_decls_len
 		sess.*.fun_decls_len = sc[0].fun_decls_len
 		sess.*.fun_param_sorts_len = sc[0].fun_param_sorts_len
+		ast.dt_rollback(sess.*.ast as *abi.AstContext, sc[0].dt_sorts_len, sc[0].dt_ctors_len, sc[0].dt_sels_len)
 		sess.*.scopes_len = 0
 	end
 	if sess.*.fun_decls_len > 0 then
@@ -447,6 +466,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	sess.*.non_abv_cnt = 0
 	sess.*.non_arith_cnt = 0
 	sess.*.non_fp_cnt = 0
+	sess.*.non_dt_cnt = 0
 	sess.*.encoded_trail_len = 0
 	sess.*.last_assumps_len = 0
 	sess.*.last_status = abi.STATUS_UNKNOWN
@@ -481,6 +501,9 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 	end
 	if sess.*.fp ~= 0 then
 		fpb.reset(sess.*.fp as *abi.FpState)
+	end
+	if sess.*.dt ~= 0 then
+		tdt.reset(sess.*.dt as *abi.DtState)
 	end
 	if sess.*.arr ~= 0 then
 		tarr.reset(sess.*.arr as *abi.ArrState)
@@ -904,6 +927,7 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 	local bus = sess.*.bus as *abi.TheoryBus
 	local bv = sess.*.bv as *abi.BvState
 	local fp_st = sess.*.fp as *abi.FpState
+	local dt_st = sess.*.dt as *abi.DtState
 	local arr = sess.*.arr as *abi.ArrState
 	local arith_st = sess.*.arith as *abi.ArithState
 	if (sess.*.oom ~= 0) or (root >= actx.*.terms_len) then
@@ -1240,8 +1264,22 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 					sess.*.oom = 1
 					return abi.LIT_NONE
 				end
+				if not tdt.register_term(dt_st, tid, abi.LIT_NONE) then
+					sess.*.oom = 1
+					return abi.LIT_NONE
+				end
 				continue
-			elseif (kind == abi.EXPR_ITE) or ((kind == abi.EXPR_APPLY) and (nd.aux == 0)) then
+			elseif (kind == abi.EXPR_APPLY) and (nd.aux == abi.DT_OP_CTOR) and (nd.args_len == 0) then
+				if tbus.intern_term(bus, tid) == abi.ID_NONE then
+					sess.*.oom = 1
+					return abi.LIT_NONE
+				end
+				if not tdt.register_term(dt_st, tid, abi.LIT_NONE) then
+					sess.*.oom = 1
+					return abi.LIT_NONE
+				end
+				continue
+			elseif (kind == abi.EXPR_ITE) or ((kind == abi.EXPR_APPLY) and ((nd.aux == 0) or (nd.aux == abi.DT_OP_CTOR) or (nd.aux == abi.DT_OP_SEL))) then
 				local need_stk = stk_len + 1 + nd.args_len
 				if need_stk > stk_cap then
 					local ncap = stk_cap
@@ -1426,12 +1464,20 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				if not _add_c2(sess, lc, eq_e) then
 					return abi.LIT_NONE
 				end
+				if not tdt.register_term(dt_st, tid, abi.LIT_NONE) then
+					sess.*.oom = 1
+					return abi.LIT_NONE
+				end
 				continue
-			elseif (kind == abi.EXPR_APPLY) and (nd.aux == 0) then
+			elseif (kind == abi.EXPR_APPLY) and ((nd.aux == 0) or (nd.aux == abi.DT_OP_CTOR) or (nd.aux == abi.DT_OP_SEL)) then
 				if not _bridge_bool_args(sess, &nd) then
 					return abi.LIT_NONE
 				end
 				if tbus.intern_term(bus, tid) == abi.ID_NONE then
+					sess.*.oom = 1
+					return abi.LIT_NONE
+				end
+				if not tdt.register_term(dt_st, tid, abi.LIT_NONE) then
 					sess.*.oom = 1
 					return abi.LIT_NONE
 				end
@@ -2527,7 +2573,7 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				end
 				return abi.LIT_NONE
 			end
-		elseif (kind == abi.EXPR_APPLY) and (nd.aux == 0) then
+		elseif (kind == abi.EXPR_APPLY) and ((nd.aux == 0) or (nd.aux == abi.DT_OP_SEL) or (nd.aux == abi.DT_OP_TESTER)) then
 			if not _bridge_bool_args(sess, &nd) then
 				return abi.LIT_NONE
 			end
@@ -2547,6 +2593,12 @@ function _tseitin_encode(sess: *abi.SmtSession, root: u32): u32
 				end
 				lit_out = v << 1
 				if not tbus.register_bool_atom(bus, lit_out, tid, u_app) then
+					sess.*.oom = 1
+					return abi.LIT_NONE
+				end
+			end
+			if (nd.aux == abi.DT_OP_SEL) or (nd.aux == abi.DT_OP_TESTER) then
+				if not tdt.register_term(dt_st, tid, lit_out) then
 					sess.*.oom = 1
 					return abi.LIT_NONE
 				end
@@ -2589,8 +2641,10 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 	local bus = sess.*.bus as *abi.TheoryBus
 	local bv = sess.*.bv as *abi.BvState
 	local fp_st = sess.*.fp as *abi.FpState
+	local dt_st = sess.*.dt as *abi.DtState
 	local arr_st = sess.*.arr as *abi.ArrState
 	local arith_st = sess.*.arith as *abi.ArithState
+	local actx_p = sess.*.ast as *const abi.AstContext
 	local i: u32 = 0
 	while i < levels do
 		if not _grow_arr(a, &sess.*.scopes, &sess.*.scopes_cap, sess.*.scopes_len + 1, sizeof(abi.ScopeFrame)) then
@@ -2619,7 +2673,16 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 			sess.*.oom = 1
 			return false
 		end
+		if not tdt.push(dt_st) then
+			fpb.pop(fp_st)
+			local _ = bvb.scope_pop(bv)
+			local _2 = tbus.scope_pop(bus)
+			local _3 = sat.scope_pop(sctx)
+			sess.*.oom = 1
+			return false
+		end
 		if not tarr.push(arr_st) then
+			tdt.pop(dt_st)
 			fpb.pop(fp_st)
 			local _ = bvb.scope_pop(bv)
 			local _2 = tbus.scope_pop(bus)
@@ -2629,6 +2692,7 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 		end
 		if not tarith.push(arith_st) then
 			tarr.pop(arr_st)
+			tdt.pop(dt_st)
 			fpb.pop(fp_st)
 			local _ = bvb.scope_pop(bv)
 			local _2 = tbus.scope_pop(bus)
@@ -2650,6 +2714,10 @@ export function scope_push(sess: *abi.SmtSession, levels: u32): bool
 		arr[idx].non_abv_cnt = sess.*.non_abv_cnt
 		arr[idx].non_arith_cnt = sess.*.non_arith_cnt
 		arr[idx].non_fp_cnt = sess.*.non_fp_cnt
+		arr[idx].non_dt_cnt = sess.*.non_dt_cnt
+		arr[idx].dt_sorts_len = actx_p.*.dt_sorts_len
+		arr[idx].dt_ctors_len = actx_p.*.dt_ctors_len
+		arr[idx].dt_sels_len = actx_p.*.dt_sels_len
 		sess.*.scopes_len = idx + 1
 		i = i + 1
 	end
@@ -2668,8 +2736,10 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 	local bus = sess.*.bus as *abi.TheoryBus
 	local bv = sess.*.bv as *abi.BvState
 	local fp_st = sess.*.fp as *abi.FpState
+	local dt_st = sess.*.dt as *abi.DtState
 	local arr_st = sess.*.arr as *abi.ArrState
 	local arith_st = sess.*.arith as *abi.ArithState
+	local actx_m = sess.*.ast as *abi.AstContext
 	local arr = sess.*.scopes as *const abi.ScopeFrame
 	local i: u32 = 0
 	while i < levels do
@@ -2687,6 +2757,8 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		sess.*.non_abv_cnt = fr.non_abv_cnt
 		sess.*.non_arith_cnt = fr.non_arith_cnt
 		sess.*.non_fp_cnt = fr.non_fp_cnt
+		sess.*.non_dt_cnt = fr.non_dt_cnt
+		ast.dt_rollback(actx_m, fr.dt_sorts_len, fr.dt_ctors_len, fr.dt_sels_len)
 
 		// Unwind term_to_lit entries created inside the popped scope (prevents stale deactivated Tseitin vars!)
 		local ttl = sess.*.term_to_lit as *u32
@@ -2702,6 +2774,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 		_free_nla_alg(sess)
 		tarith.pop(arith_st)
 		tarr.pop(arr_st)
+		tdt.pop(dt_st)
 		fpb.pop(fp_st)
 		if not bvb.scope_pop(bv) then
 			sess.*.oom = 1
@@ -2736,6 +2809,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 			return false
 		end
 		fpb.reset(fp_st)
+		tdt.reset(dt_st)
 		tarr.reset(arr_st)
 		tarith.reset(arith_st)
 		if sess.*.term_to_lit ~= 0 then
@@ -2795,6 +2869,9 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	if sess.*.bus ~= 0 then
 		tbus.invalidate_model(sess.*.bus as *abi.TheoryBus)
 	end
+	if sess.*.dt ~= 0 then
+		tdt.invalidate_model(sess.*.dt as *abi.DtState)
+	end
 
 	if not ast.term_is_pure_bool(actx, tid) then
 		sess.*.non_bool_cnt = sess.*.non_bool_cnt + 1
@@ -2804,6 +2881,7 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	local is_abv = ast.term_is_pure_abv(actx, tid)
 	local is_arith = ast.term_is_pure_arith(actx, tid)
 	local is_fp = ast.term_is_pure_fp(actx, tid)
+	local is_dt = ast.term_is_pure_dt(actx, tid)
 	if not is_uf then
 		sess.*.non_uf_cnt = sess.*.non_uf_cnt + 1
 	end
@@ -2819,10 +2897,13 @@ export function add_assert(sess: *abi.SmtSession, tid: u32, name_sym: u32): bool
 	if not is_fp then
 		sess.*.non_fp_cnt = sess.*.non_fp_cnt + 1
 	end
-	if (not is_uf) and (not is_abv) and (not is_arith) and (not is_fp) then
+	if not is_dt then
+		sess.*.non_dt_cnt = sess.*.non_dt_cnt + 1
+	end
+	if (not is_uf) and (not is_abv) and (not is_arith) and (not is_fp) and (not is_dt) then
 		return true
 	end
-	if (sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) then
+	if (sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0) then
 		return true
 	end
 
@@ -2885,20 +2966,24 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 	local s_unk = "unknown\n"
 
 	tbus.invalidate_model(bus)
+	if sess.*.dt ~= 0 then
+		tdt.invalidate_model(sess.*.dt as *abi.DtState)
+	end
 
-	if (sess.*.oom ~= 0) or ((sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0)) then
+	if (sess.*.oom ~= 0) or ((sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0)) then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
 	end
 
-	// Check every assumption is Bool-sorted and fits pure Bool, QF_BV, QF_ABV, QF_FP/FPBV/ABVFP, QF_LRA/LIA/NRA/NIA, or QF_UF
+	// Check every assumption is Bool-sorted and fits pure Bool, QF_BV, QF_ABV, QF_FP/FPBV/ABVFP, QF_LRA/LIA/NRA/NIA, QF_DT/UFDT, or QF_UF
 	local all_bool = (sess.*.non_bool_cnt == 0)
 	local all_uf = (sess.*.non_uf_cnt == 0)
 	local all_bv = (sess.*.non_bv_cnt == 0)
 	local all_abv = (sess.*.non_abv_cnt == 0)
 	local all_arith = (sess.*.non_arith_cnt == 0)
 	local all_fp = (sess.*.non_fp_cnt == 0)
+	local all_dt = (sess.*.non_dt_cnt == 0)
 	local i: u32 = 0
 	while i < num_assumps do
 		local atid = assumps[i]
@@ -2925,9 +3010,12 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		if not ast.term_is_pure_fp(actx, atid) then
 			all_fp = false
 		end
+		if not ast.term_is_pure_dt(actx, atid) then
+			all_dt = false
+		end
 		i = i + 1
 	end
-	if (not all_bool) and (not all_bv) and (not all_abv) and (not all_arith) and (not all_fp) and (not all_uf) then
+	if (not all_bool) and (not all_bv) and (not all_abv) and (not all_arith) and (not all_fp) and (not all_dt) and (not all_uf) then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN
@@ -3313,6 +3401,88 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		end
 	end
 
+	// QF_DT / QF_UFDT CDCL(T) loop: SAT + proof-producing EUF + Algebraic Datatypes + independent ground-tree model_check!
+	if all_dt and (not all_uf) then
+		local dt_st = sess.*.dt as *abi.DtState
+		while true do
+			local status = sat.solve_with_assumptions(sctx, sat_a as *const u32, total_a)
+			if status == abi.STATUS_UNSAT then
+				sess.*.last_status = abi.STATUS_UNSAT
+				local _ = hsh.out_cstr(out, &s_unsat[0])
+				return abi.STATUS_UNSAT
+			elseif status ~= abi.STATUS_SAT then
+				sess.*.last_status = abi.STATUS_UNKNOWN
+				local _ = hsh.out_cstr(out, &s_unk[0])
+				return abi.STATUS_UNKNOWN
+			end
+
+			local svals = sat.model_ptr(sctx)
+			local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+			if tres == abi.BUS_CONFLICT then
+				local larr = bus.*.lemma as *const u32
+				local pos: u32 = 0
+				local llen = bus.*.lemma_len
+				while pos < llen do
+					local cl_len = larr[pos]
+					pos = pos + 1
+					if (pos + cl_len) > llen then
+						sess.*.last_status = abi.STATUS_UNKNOWN
+						local _ = hsh.out_cstr(out, &s_unk[0])
+						return abi.STATUS_UNKNOWN
+					end
+					if not _sat_add(sess, &larr[pos], cl_len) then
+						sess.*.last_status = abi.STATUS_UNKNOWN
+						local _ = hsh.out_cstr(out, &s_unk[0])
+						return abi.STATUS_UNKNOWN
+					end
+					pos = pos + cl_len
+				end
+				continue
+			elseif tres == abi.BUS_SAT then
+				if not _ensure_term_to_lit(sess, actx.*.terms_len) then
+					tbus.invalidate_model(bus)
+					sess.*.last_status = abi.STATUS_UNKNOWN
+					local _ = hsh.out_cstr(out, &s_unk[0])
+					return abi.STATUS_UNKNOWN
+				end
+				local dtres = tdt.check_and_propagate(dt_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+				if (dtres == abi.DT_CONFLICT) or (dtres == abi.DT_SPLIT) then
+					continue
+				elseif dtres == abi.DT_SAT then
+					local dmv: abi.DtModelView
+					tdt.fill_model_view(dt_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &dmv)
+					// Ruthless soundness invariant #1: ZERO unchecked QF_UFDT sat!
+					local ok_a = dteval.verify_dt_assertions(actx, &dmv, sess.*.asserts as *const u32, sess.*.asserts_len, a)
+					local ok_b = dteval.verify_dt_assertions(actx, &dmv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a)
+					if (not ok_a) or (not ok_b) then
+						tbus.invalidate_model(bus)
+						tdt.invalidate_model(dt_st)
+						sess.*.last_status = abi.STATUS_ERR
+						local em_dt = "internal soundness bug: QF_UFDT model failed direct AST verification"
+						emit_error(sess, &em_dt[0])
+						return abi.STATUS_ERR
+					end
+					sess.*.last_status = abi.STATUS_SAT
+					local _ = hsh.out_cstr(out, &s_sat[0])
+					return abi.STATUS_SAT
+				else
+					tbus.invalidate_model(bus)
+					tdt.invalidate_model(dt_st)
+					sess.*.oom = 1
+					sess.*.last_status = abi.STATUS_UNKNOWN
+					local _ = hsh.out_cstr(out, &s_unk[0])
+					return abi.STATUS_UNKNOWN
+				end
+			else
+				tbus.invalidate_model(bus)
+				sess.*.oom = 1
+				sess.*.last_status = abi.STATUS_UNKNOWN
+				local _ = hsh.out_cstr(out, &s_unk[0])
+				return abi.STATUS_UNKNOWN
+			end
+		end
+	end
+
 	// QF_UF CDCL(T) loop: SAT + proof-producing EUF + batch theory lemmas + independent QF_UF model_check
 	while true do
 		local status = sat.solve_with_assumptions(sctx, sat_a as *const u32, total_a)
@@ -3524,7 +3694,7 @@ function _out_sort(out: *abi.OutBuf, actx: *const abi.AstContext, root_sid: u32,
 			stk[stk_len * 2] = 0
 			stk[stk_len * 2 + 1] = 1
 			stk_len = stk_len + 1
-		elseif nd.kind == abi.SORT_UNINTERP then
+		elseif (nd.kind == abi.SORT_UNINTERP) or (nd.kind == abi.SORT_DATATYPE) then
 			local sptr, slen = ast.sym_bytes(actx, nd.name)
 			if nd.args_len == 0 then
 				if not hsh.out_smt_sym(out, sptr, slen) then
@@ -3931,6 +4101,18 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 	local actx = sess.*.ast as *const abi.AstContext
 	local sctx = sess.*.sat as *const abi.SatSolver
 	local bus = sess.*.bus as *const abi.TheoryBus
+	local dt_ro = sess.*.dt as *const abi.DtState
+	local dt_valid = ((dt_ro as u64) ~= 0) and (dt_ro.*.model_valid ~= 0)
+	local dmv_m: abi.DtModelView
+	_zero(&dmv_m as *u8, sizeof(abi.DtModelView))
+	if dt_valid then
+		tdt.fill_model_view(dt_ro, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &dmv_m)
+	else
+		dmv_m.term_to_lit = sess.*.term_to_lit
+		dmv_m.sat_vals = sat.model_ptr(sctx) as u64
+		dmv_m.lit_map_len = sess.*.term_to_lit_cap
+		dmv_m.num_sat_vars = sctx.*.num_vars
+	end
 	local ttl = sess.*.term_to_lit as *const u32
 	local ttl_cap = sess.*.term_to_lit_cap
 	local svals = sat.model_ptr(sctx)
@@ -3994,10 +4176,66 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 			end
 			i = i + 1
 		end
+		// Also mark any SORT_UNINTERP referenced inside declared datatype selector fields!
+		local dsels = actx.*.dt_sels as *const abi.DtSelDesc
+		local si_u: u32 = 0
+		while si_u < actx.*.dt_sels_len do
+			local fs = dsels[si_u].field_sort
+			if (fs < sorts_len) and (sorts[fs].kind == abi.SORT_UNINTERP) then
+				seen_ptr[fs] = 1
+			end
+			si_u = si_u + 1
+		end
 		local sid: u32 = 0
 		while sid < sorts_len do
 			if seen_ptr[sid] ~= 0 then
 				local card = tbus.sort_cardinality(bus, sid)
+				if dt_valid then
+					local max_u: u64 = 0
+					local terms_m = actx.*.terms as *const abi.TermNode
+					local tvals_m = dt_ro.*.term_val as *const u64
+					local tlim = actx.*.terms_len
+					if dt_ro.*.term_val_cap < tlim then
+						tlim = dt_ro.*.term_val_cap
+					end
+					local ti_u: u32 = 0
+					while ti_u < tlim do
+						if (terms_m[ti_u].sort == sid) and (tvals_m[ti_u] ~= 0xffffffffffffffff) then
+							if (tvals_m[ti_u] + 1) > max_u then
+								max_u = tvals_m[ti_u] + 1
+							end
+						end
+						ti_u = ti_u + 1
+					end
+					// Also scan ground DT val_nodes / val_args for fresh synthesized SORT_UNINTERP elements!
+					local vns_u = dt_ro.*.val_nodes as *const abi.DtValNode
+					local vargs_u = dt_ro.*.val_args as *const u64
+					local dctors_u = actx.*.dt_ctors as *const abi.DtCtorDesc
+					local vi_u: u32 = 0
+					while vi_u < dt_ro.*.val_nodes_len do
+						local vn = vns_u[vi_u]
+						if vn.ctor_id < actx.*.dt_ctors_len then
+							local cd_u = dctors_u[vn.ctor_id]
+							local fi_u: u32 = 0
+							while (fi_u < vn.args_len) and (fi_u < cd_u.sels_len) do
+								if dsels[cd_u.sels_off + fi_u].field_sort == sid then
+									local uv = vargs_u[vn.args_off + fi_u]
+									if (uv + 1) > max_u then
+										max_u = uv + 1
+									end
+								end
+								fi_u = fi_u + 1
+							end
+						end
+						vi_u = vi_u + 1
+					end
+					if max_u > (card as u64) then
+						card = max_u as u32
+					end
+				end
+				if card == 0 then
+					card = 1
+				end
 				local k: u32 = 0
 				while k < card do
 					local ok_u = hsh.out_cstr(out, &s_dcl[0]) and _out_model_val(out, actx, sid, k as u64) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, sid, a) and hsh.out_cstr(out, &s_end_nl[0])
@@ -4190,9 +4428,22 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					emit_error(sess, &eo_num[0])
 					return false
 				end
+			elseif (fd.arity == 0) and (fd.ret_sort < sorts_len) and (sorts[fd.ret_sort].kind == abi.SORT_DATATYPE) then
+				local ok_dt = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32) and dteval.eval_dt_format(actx, &dmv_m, fd.const_term, out, a) and hsh.out_cstr(out, &s_end_nl[0])
+				if not ok_dt then
+					sess.*.oom = 1
+					local eo_dt = "out of memory formatting model"
+					emit_error(sess, &eo_dt[0])
+					return false
+				end
 			elseif (fd.arity == 0) and (fd.ret_sort < sorts_len) and (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP) then
 				local cval: u64 = 0
-				if ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (fd.const_term < bus.*.model_term_cap) and (bus.*.model_term_val ~= 0) then
+				if dt_valid and (fd.const_term < dt_ro.*.term_val_cap) and (dt_ro.*.term_val ~= 0) then
+					local dv = (dt_ro.*.term_val as *const u64)[fd.const_term]
+					if dv ~= 0xffffffffffffffff then
+						cval = dv
+					end
+				elseif ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (fd.const_term < bus.*.model_term_cap) and (bus.*.model_term_val ~= 0) then
 					cval = (bus.*.model_term_val as *const u64)[fd.const_term]
 				end
 				local ok_c = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32) and _out_model_val(out, actx, fd.ret_sort, cval) and hsh.out_cstr(out, &s_end_nl[0])
@@ -4202,7 +4453,7 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					emit_error(sess, &eo_c[0])
 					return false
 				end
-			elseif (fd.arity >= 1) and (fd.ret_sort < sorts_len) and ((fd.ret_sort == actx.*.bool_sort) or (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP) or (sorts[fd.ret_sort].kind == abi.SORT_BITVEC) or (sorts[fd.ret_sort].kind == abi.SORT_FP) or (sorts[fd.ret_sort].kind == abi.SORT_RM) or (sorts[fd.ret_sort].kind == abi.SORT_INT) or (sorts[fd.ret_sort].kind == abi.SORT_REAL) or ast.sort_is_abv_array(actx, fd.ret_sort)) then
+			elseif (fd.arity >= 1) and (fd.ret_sort < sorts_len) and ((fd.ret_sort == actx.*.bool_sort) or (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP) or (sorts[fd.ret_sort].kind == abi.SORT_DATATYPE) or (sorts[fd.ret_sort].kind == abi.SORT_BITVEC) or (sorts[fd.ret_sort].kind == abi.SORT_FP) or (sorts[fd.ret_sort].kind == abi.SORT_RM) or (sorts[fd.ret_sort].kind == abi.SORT_INT) or (sorts[fd.ret_sort].kind == abi.SORT_REAL) or ast.sort_is_abv_array(actx, fd.ret_sort)) then
 				local ok_f = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_byte(out, 32) and hsh.out_byte(out, 40)
 				local p: u32 = 0
 				while ok_f and (p < fd.arity) do
@@ -4218,7 +4469,92 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					ok_f = hsh.out_byte(out, 41) and hsh.out_byte(out, 32) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32)
 				end
 				local open_ites: u32 = 0
-				if ok_f and (sorts[fd.ret_sort].kind ~= abi.SORT_BITVEC) and (sorts[fd.ret_sort].kind ~= abi.SORT_FP) and (sorts[fd.ret_sort].kind ~= abi.SORT_RM) and (sorts[fd.ret_sort].kind ~= abi.SORT_ARRAY) and (sorts[fd.ret_sort].kind ~= abi.SORT_INT) and (sorts[fd.ret_sort].kind ~= abi.SORT_REAL) and ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (bus.*.model_apps_len > 0) then
+				if ok_f and dt_valid and (dt_ro.*.extra_apps_len > 0) and ((fd.ret_sort == actx.*.bool_sort) or (sorts[fd.ret_sort].kind == abi.SORT_UNINTERP) or (sorts[fd.ret_sort].kind == abi.SORT_DATATYPE)) then
+					local mapps = dt_ro.*.extra_apps as *const abi.UfAppEntry
+					local margs = dt_ro.*.extra_args as *const u64
+					local ai: u32 = 0
+					while ok_f and (ai < dt_ro.*.extra_apps_len) do
+						local ent = mapps[ai]
+						if (ent.sym == fd.sym) and (ent.args_len == fd.arity) then
+							local dup_t = false
+							local bi: u32 = 0
+							while bi < ai do
+								local prev = mapps[bi]
+								if (prev.sym == fd.sym) and (prev.args_len == fd.arity) then
+									local eq_t = true
+									local qi: u32 = 0
+									while qi < fd.arity do
+										if margs[prev.args_off + qi] ~= margs[ent.args_off + qi] then
+											eq_t = false
+											break
+										end
+										qi = qi + 1
+									end
+									if eq_t then
+										dup_t = true
+										break
+									end
+								end
+								bi = bi + 1
+							end
+							if not dup_t then
+								ok_f = hsh.out_cstr(out, &s_ite[0])
+								if ok_f then
+									if fd.arity == 1 then
+										local ps0 = psorts[fd.params_off]
+										ok_f = hsh.out_cstr(out, &s_eqx[0]) and hsh.out_u64(out, 0) and hsh.out_byte(out, 32)
+										if ok_f then
+											if sorts[ps0].kind == abi.SORT_DATATYPE then
+												ok_f = dteval.fmt_model_dt_val(actx, &dmv_m, margs[ent.args_off], out, a)
+											else
+												ok_f = _out_model_val(out, actx, ps0, margs[ent.args_off])
+											end
+										end
+										if ok_f then
+											ok_f = hsh.out_byte(out, 41)
+										end
+									else
+										ok_f = hsh.out_cstr(out, &s_and[0])
+										local qi: u32 = 0
+										while ok_f and (qi < fd.arity) do
+											local psq = psorts[fd.params_off + qi]
+											ok_f = hsh.out_byte(out, 32) and hsh.out_cstr(out, &s_eqx[0]) and hsh.out_u64(out, qi as u64) and hsh.out_byte(out, 32)
+											if ok_f then
+												if sorts[psq].kind == abi.SORT_DATATYPE then
+													ok_f = dteval.fmt_model_dt_val(actx, &dmv_m, margs[ent.args_off + qi], out, a)
+												else
+													ok_f = _out_model_val(out, actx, psq, margs[ent.args_off + qi])
+												end
+											end
+											if ok_f then
+												ok_f = hsh.out_byte(out, 41)
+											end
+											qi = qi + 1
+										end
+										if ok_f then
+											ok_f = hsh.out_byte(out, 41)
+										end
+									end
+								end
+								if ok_f then
+									ok_f = hsh.out_byte(out, 32)
+									if ok_f then
+										if sorts[fd.ret_sort].kind == abi.SORT_DATATYPE then
+											ok_f = dteval.fmt_model_dt_val(actx, &dmv_m, ent.val, out, a)
+										else
+											ok_f = _out_model_val(out, actx, fd.ret_sort, ent.val)
+										end
+									end
+									if ok_f then
+										ok_f = hsh.out_byte(out, 32)
+									end
+								end
+								open_ites = open_ites + 1
+							end
+						end
+						ai = ai + 1
+					end
+				elseif ok_f and (sorts[fd.ret_sort].kind ~= abi.SORT_BITVEC) and (sorts[fd.ret_sort].kind ~= abi.SORT_FP) and (sorts[fd.ret_sort].kind ~= abi.SORT_RM) and (sorts[fd.ret_sort].kind ~= abi.SORT_ARRAY) and (sorts[fd.ret_sort].kind ~= abi.SORT_INT) and (sorts[fd.ret_sort].kind ~= abi.SORT_REAL) and (sorts[fd.ret_sort].kind ~= abi.SORT_DATATYPE) and ((bus as u64) ~= 0) and (bus.*.model_valid ~= 0) and (bus.*.model_apps_len > 0) then
 					local mapps = bus.*.model_apps as *const abi.UfAppEntry
 					local margs = bus.*.model_args as *const u64
 					local ai: u32 = 0
@@ -4288,6 +4624,8 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 					elseif sorts[fd.ret_sort].kind == abi.SORT_REAL then
 						local s_z0 = "0.0"
 						ok_f = hsh.out_cstr(out, &s_z0[0])
+					elseif sorts[fd.ret_sort].kind == abi.SORT_DATATYPE then
+						ok_f = dteval.fmt_base_dt_val(actx, fd.ret_sort, out, a)
 					else
 						ok_f = _out_model_val(out, actx, fd.ret_sort, 0)
 					end
@@ -4519,6 +4857,21 @@ export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *a
 			end
 		end
 		return false
+	end
+	local dt_ro_v = sess.*.dt as *const abi.DtState
+	if ast.term_is_pure_dt(actx, tid) and ((sk == abi.SORT_DATATYPE) or (((dt_ro_v as u64) ~= 0) and (dt_ro_v.*.model_valid ~= 0)) or (not ast.term_is_pure_uf(actx, tid))) then
+		local dmv_v: abi.DtModelView
+		_zero(&dmv_v as *u8, sizeof(abi.DtModelView))
+		if ((dt_ro_v as u64) ~= 0) and (dt_ro_v.*.model_valid ~= 0) then
+			tdt.fill_model_view(dt_ro_v, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &dmv_v)
+		else
+			local sctx_v = sess.*.sat as *const abi.SatSolver
+			dmv_v.term_to_lit = sess.*.term_to_lit
+			dmv_v.sat_vals = sat.model_ptr(sctx_v) as u64
+			dmv_v.lit_map_len = sess.*.term_to_lit_cap
+			dmv_v.num_sat_vars = sctx_v.*.num_vars
+		end
+		return dteval.eval_dt_format(actx, &dmv_v, tid, out, a)
 	end
 	if ast.term_is_pure_uf(actx, tid) then
 		local umv: abi.UfModelView

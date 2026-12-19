@@ -3469,6 +3469,311 @@ def run_fp_mode(args: argparse.Namespace, z3_path: str) -> int:
     return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
 
 
+def gen_dt_script(rng: random.Random, idx: int) -> Tuple[str, str, bool]:
+    """Generate randomized QF_DT / QF_UFDT scripts covering finite enums/records,
+    recursive lists/nats, mutually recursive trees/forests, occurs-check, wrong-ctor selectors,
+    testers, UF functions over ADTs & push/pop."""
+    fam = idx % 6
+    lines: List[str] = ["(set-logic QF_UFDT)"]
+
+    if fam == 0:
+        # Finite enum + nested finite Option/Pair cardinality & testers
+        lines.append("(declare-datatype Color ((Red) (Green) (Blue)))")
+        lines.append("(declare-datatype OptC ((noneC) (someC (cval Color))))")
+        c_vars = ["c0", "c1", "c2", "c3"]
+        o_vars = ["o0", "o1", "o2", "o3"]
+        for v in c_vars:
+            lines.append(f"(declare-const {v} Color)")
+        for v in o_vars:
+            lines.append(f"(declare-const {v} OptC)")
+
+        def g_col(d: int) -> str:
+            if d <= 0 or rng.random() < 0.55:
+                return rng.choice(c_vars + ["Red", "Green", "Blue"])
+            if rng.random() < 0.6:
+                return f"(cval {g_opt(d - 1)})"
+            return f"(ite {g_b(d - 1)} {g_col(d - 1)} {g_col(d - 1)})"
+
+        def g_opt(d: int) -> str:
+            if d <= 0 or rng.random() < 0.55:
+                return rng.choice(o_vars + ["noneC"])
+            if rng.random() < 0.7:
+                return f"(someC {g_col(d - 1)})"
+            return f"(ite {g_b(d - 1)} {g_opt(d - 1)} {g_opt(d - 1)})"
+
+        def g_b(d: int) -> str:
+            ch = rng.randrange(6)
+            if ch == 0:
+                return f"(= {g_col(d)} {g_col(d)})"
+            if ch == 1:
+                return f"(= {g_opt(d)} {g_opt(d)})"
+            if ch == 2:
+                ct = rng.choice(["Red", "Green", "Blue"])
+                return f"((_ is {ct}) {g_col(d)})" if rng.random() < 0.5 else f"(is-{ct} {g_col(d)})"
+            if ch == 3:
+                ct = rng.choice(["noneC", "someC"])
+                return f"((_ is {ct}) {g_opt(d)})"
+            if ch == 4:
+                k = rng.randint(2, 4)
+                return f"(distinct {' '.join(rng.sample(c_vars, k))})"
+            return f"(not {g_b(max(0, d - 1))})"
+
+        for _ in range(rng.randint(2, 5)):
+            lines.append(f"(assert {g_b(1)})")
+        lines.append("(check-sat)")
+        return f"dt_fin_{idx}", "\n".join(lines) + "\n", True
+
+    if fam in (1, 2):
+        # Recursive List(Bool) & Nat: injectivity, selectors, testers, occurs-check
+        lines.append("(declare-datatype Nat ((zero) (succ (pred Nat))))")
+        lines.append("(declare-datatype BList ((nil) (cons (hd Bool) (tl BList))))")
+        n_vars = ["n0", "n1", "n2"]
+        l_vars = ["l0", "l1", "l2"]
+        b_vars = ["b0", "b1"]
+        for v in n_vars:
+            lines.append(f"(declare-const {v} Nat)")
+        for v in l_vars:
+            lines.append(f"(declare-const {v} BList)")
+        for v in b_vars:
+            lines.append(f"(declare-const {v} Bool)")
+
+        def g_nat(d: int) -> str:
+            if d <= 0 or rng.random() < 0.45:
+                return rng.choice(n_vars + ["zero"])
+            pick = rng.randrange(3)
+            if pick == 0:
+                return f"(succ {g_nat(d - 1)})"
+            if pick == 1:
+                return f"(pred {g_nat(d - 1)})"
+            return f"(ite {rng.choice(b_vars)} {g_nat(d - 1)} {g_nat(d - 1)})"
+
+        def g_lst(d: int) -> str:
+            if d <= 0 or rng.random() < 0.45:
+                return rng.choice(l_vars + ["nil"])
+            pick = rng.randrange(3)
+            if pick == 0:
+                return f"(cons {g_bool(0)} {g_lst(d - 1)})"
+            if pick == 1:
+                return f"(tl {g_lst(d - 1)})"
+            return f"(ite {rng.choice(b_vars)} {g_lst(d - 1)} {g_lst(d - 1)})"
+
+        def g_bool(d: int) -> str:
+            pick = rng.randrange(6)
+            if pick == 0:
+                return rng.choice(b_vars + ["true", "false"])
+            if pick == 1:
+                return f"(hd {g_lst(d)})"
+            if pick == 2:
+                return f"(= {g_nat(d)} {g_nat(d)})"
+            if pick == 3:
+                return f"(= {g_lst(d)} {g_lst(d)})"
+            if pick == 4:
+                return f"((_ is {rng.choice(['zero', 'succ'])}) {g_nat(d)})"
+            return f"((_ is {rng.choice(['nil', 'cons'])}) {g_lst(d)})"
+
+        for _ in range(rng.randint(2, 5)):
+            p = g_bool(2 if fam == 1 else 1)
+            if rng.random() < 0.4:
+                p = f"(not {p})"
+            lines.append(f"(assert {p})")
+        lines.append("(check-sat)")
+        return f"dt_rec_{idx}", "\n".join(lines) + "\n", True
+
+    if fam == 3:
+        # Mutually recursive Tree <-> Forest
+        lines.append(
+            "(declare-datatypes ((Tree 0) (Forest 0)) "
+            "(((leaf (lv Bool)) (node (ch Forest))) "
+            "((fnil) (fcons (ft Tree) (fr Forest)))))"
+        )
+        t_vars = ["t0", "t1", "t2"]
+        f_vars = ["f0", "f1", "f2"]
+        for v in t_vars:
+            lines.append(f"(declare-const {v} Tree)")
+        for v in f_vars:
+            lines.append(f"(declare-const {v} Forest)")
+
+        def g_t(d: int) -> str:
+            if d <= 0 or rng.random() < 0.45:
+                return rng.choice(t_vars)
+            pick = rng.randrange(3)
+            if pick == 0:
+                return f"(leaf {rng.choice(['true', 'false'])})"
+            if pick == 1:
+                return f"(node {g_f(d - 1)})"
+            return f"(ft {g_f(d - 1)})"
+
+        def g_f(d: int) -> str:
+            if d <= 0 or rng.random() < 0.45:
+                return rng.choice(f_vars + ["fnil"])
+            pick = rng.randrange(3)
+            if pick == 0:
+                return f"(fcons {g_t(d - 1)} {g_f(d - 1)})"
+            if pick == 1:
+                return f"(fr {g_f(d - 1)})"
+            return f"(ch {g_t(d - 1)})"
+
+        for _ in range(rng.randint(2, 4)):
+            pick = rng.randrange(4)
+            if pick == 0:
+                e = f"(= {g_t(2)} {g_t(1)})"
+            elif pick == 1:
+                e = f"(= {g_f(2)} {g_f(1)})"
+            elif pick == 2:
+                e = f"((_ is {rng.choice(['leaf', 'node'])}) {g_t(1)})"
+            else:
+                e = f"((_ is {rng.choice(['fnil', 'fcons'])}) {g_f(1)})"
+            if rng.random() < 0.4:
+                e = f"(not {e})"
+            lines.append(f"(assert {e})")
+        lines.append("(check-sat)")
+        return f"dt_mut_{idx}", "\n".join(lines) + "\n", True
+
+    if fam == 4:
+        # QF_UFDT: Uninterpreted sort + non-recursive Box(U) + recursive UList + UF functions!
+        lines.append("(declare-sort U 0)")
+        lines.append("(declare-datatype Box ((box (bv U))))")
+        lines.append("(declare-datatype UList ((unil) (ucons (uhd U) (utl UList))))")
+        lines.append("(declare-fun fn (UList) Box)")
+        lines.append("(declare-fun pr (Box) Bool)")
+        lines.append("(declare-const u0 U) (declare-const u1 U)")
+        lines.append("(declare-const x0 Box) (declare-const x1 Box)")
+        lines.append("(declare-const s0 UList) (declare-const s1 UList)")
+
+        def g_u(d: int) -> str:
+            if d <= 0 or rng.random() < 0.5:
+                return rng.choice(["u0", "u1"])
+            return rng.choice([f"(bv {g_bx(d - 1)})", f"(uhd {g_ul(d - 1)})"])
+
+        def g_bx(d: int) -> str:
+            if d <= 0 or rng.random() < 0.45:
+                return rng.choice(["x0", "x1"])
+            return f"(box {g_u(d - 1)})" if rng.random() < 0.6 else f"(fn {g_ul(d - 1)})"
+
+        def g_ul(d: int) -> str:
+            if d <= 0 or rng.random() < 0.5:
+                return rng.choice(["s0", "s1", "unil"])
+            return f"(ucons {g_u(d - 1)} {g_ul(d - 1)})" if rng.random() < 0.6 else f"(utl {g_ul(d - 1)})"
+
+        for _ in range(rng.randint(2, 5)):
+            pick = rng.randrange(4)
+            if pick == 0:
+                e = f"(= {g_bx(1)} {g_bx(1)})"
+            elif pick == 1:
+                e = f"(= {g_ul(1)} {g_ul(1)})"
+            elif pick == 2:
+                e = f"(= {g_u(1)} {g_u(1)})"
+            else:
+                e = f"(pr {g_bx(1)})"
+            if rng.random() < 0.45:
+                e = f"(not {e})"
+            lines.append(f"(assert {e})")
+        lines.append("(check-sat)")
+        return f"dt_uf_{idx}", "\n".join(lines) + "\n", False
+
+    # fam == 5: incremental push/pop with DT assertions
+    lines.append("(declare-datatype Nat ((zero) (succ (pred Nat))))")
+    lines.append("(declare-const a Nat) (declare-const b Nat)")
+    lines.append(f"(assert {rng.choice(['(not (= a zero))', '(= (succ a) b)', '((_ is succ) b)'])})")
+    lines.append("(check-sat)")
+    lines.append("(push 1)")
+    lines.append(f"(assert {rng.choice(['(= a (succ a))', '(= b zero)', '(and (= a b) (not (= (pred a) (pred b))))'])})")
+    lines.append("(check-sat)")
+    lines.append("(pop 1)")
+    lines.append(f"(assert {rng.choice(['(= (pred b) a)', '((_ is zero) a)', '(distinct a b (succ zero))'])})")
+    lines.append("(check-sat)")
+    return f"dt_inc_{idx}", "\n".join(lines) + "\n", False
+
+
+def run_dt_mode(args: argparse.Namespace, z3_path: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_dt_script(rng, i) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    sat_cnt = 0
+    unsat_cnt = 0
+    unk_cnt = 0
+    soundness_bugs = 0
+    model_bugs = 0
+    errors = 0
+    total_u_ms = 0.0
+    total_z_ms = 0.0
+
+    def eval_one(item: Tuple[str, str, bool]):
+        name, script, check_model = item
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+        z_st, z_out, z_ms, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        if z_rc != 0 or "(error" in z_out:
+            return name, script, u_st, u_out, u_ms, u_rc, ["z3_err:" + z_out.strip()[:60]], z_ms, z_rc, False
+        model_ok = True
+        if check_model and u_rc == 0 and u_st == ["sat"]:
+            m_st, m_out, _, m_rc = run_smt_script(
+                unown_cmd, script + "(get-model)\n", args.timeout
+            )
+            if m_rc != 0 or m_st != ["sat"]:
+                model_ok = False
+            else:
+                model_ok = verify_bv_model_with_z3(z3_path, script, m_out, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, z_rc, model_ok
+
+    t_wall0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = [ex.submit(eval_one, item) for item in cases]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, _z_rc, model_ok = fut.result()
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+
+            if u_rc != 0 or len(u_st) != len(z_st) or any(s not in ("sat", "unsat", "unknown") for s in u_st):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[ERROR        ] {name}: unown={u_st} (rc={u_rc}, out={u_out.strip()[:80]!r}) "
+                    f"vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                errors += 1
+            elif any(
+                u in ("sat", "unsat") and z in ("sat", "unsat") and u != z
+                for u, z in zip(u_st, z_st)
+            ):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[SOUNDNESS-BUG] {name}: unown={u_st} vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                soundness_bugs += 1
+            elif not model_ok:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[MODEL-BUG    ] {name}: Z3 rejected Unown's QF_DT get-model -> saved {path}",
+                    flush=True,
+                )
+                model_bugs += 1
+            else:
+                sat_cnt += sum(1 for s in u_st if s == "sat")
+                unsat_cnt += sum(1 for s in u_st if s == "unsat")
+                unk_cnt += sum(1 for s in u_st if s == "unknown")
+
+            if args.verbose or (done % 500 == 0 and done < len(cases)):
+                print(
+                    f"# progress: {done}/{len(cases)} (sat={sat_cnt}, unsat={unsat_cnt}, unk={unk_cnt}, "
+                    f"bugs={soundness_bugs + model_bugs}, errs={errors})",
+                    flush=True,
+                )
+
+    wall_s = time.monotonic() - t_wall0
+    n = max(1, len(cases))
+    print(
+        f"# vapor QF_DT summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat, {unk_cnt} unk), "
+        f"{soundness_bugs} soundness_bugs, {model_bugs} model_bugs, {errors} errors | "
+        f"wall={wall_s:.2f}s | avg unown={total_u_ms / n:.2f}ms vs z3={total_z_ms / n:.2f}ms"
+    )
+    return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
+
+
 def run_sat_mode(args: argparse.Namespace, z3_path: str) -> int:
     cases = build_sat_corpus(args.count, args.seed)
     unown_cmd = [args.unown, "--dimacs", "-in"]
@@ -3592,7 +3897,7 @@ def run_smt_mode(args: argparse.Namespace, z3_path: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia", "fp"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia", "fp", "dt"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
@@ -3627,6 +3932,8 @@ def main() -> int:
         return run_nla_mode(args, z3_path, "nia")
     if args.mode == "fp":
         return run_fp_mode(args, z3_path)
+    if args.mode == "dt":
+        return run_dt_mode(args, z3_path)
     return run_smt_mode(args, z3_path)
 
 

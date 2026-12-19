@@ -143,11 +143,11 @@ L3 (Standalone CLI & portfolio)
 - **VAPOR Gate:** Randomized polynomial systems + SMT-COMP `QF_NRA`/`QF_NIA` subsets vs Z3 (`0` disagreements).
 
 ### M8 — Floating-Point (`QF_FP`), Strings/Regex (`QF_S`, `QF_SLIA`) & Datatypes (`QF_DT`)
-- **Modules:** `unown/theory/fp_blast.hydro` + `unown/proof/fp_eval.hydro` *(M8A Complete)*, `unown/theory/{str,dt}.hydro` *(M8B/M8C Next)*.
+- **Modules:** `unown/theory/fp_blast.hydro` + `unown/proof/fp_eval.hydro` *(M8A Complete)*, `unown/theory/dt.hydro` + `unown/proof/dt_eval.hydro` *(M8B Complete)*, `unown/theory/str.hydro` *(M8C Next)*.
 - **Features:**
   - *(M8A Complete)* Full IEEE-754 `QF_FP` / `QF_FPBV` / `QF_ABVFP` (all 5 rounding modes `RNE`/`RNA`/`RTP`/`RTN`/`RTZ`, arbitrary `(_ FloatingPoint eb sb)` with `eb <= 60`, subnormals, signed zeros, canonical NaNs, Inf, exact single-rounding `fp.fma`, restoring `fp.div`/`fp.sqrt`, `fp.roundToIntegral`, `to_fp`, Ackermann-congruent `fp.to_ubv/sbv`, `fp.to_ieee_bv`, scope-0 DRAT & independent `BigInt` dyadic `fp_eval.hydro` model verifier).
+  - *(M8B Complete)* Algebraic datatypes (`QF_DT` / `QF_UFDT`): `declare-datatype`, mutually recursive `declare-datatypes`, constructors, testers (`(_ is C)` & `is-C`), selectors (matching + wrong-constructor UF congruence), clash/injectivity/occurs-check acyclicity, finite cardinality/pigeonhole, canonical bottom-up ground-tree model builder & independent `dt_eval.hydro` verifier.
   - Strings & regular expressions (`QF_S`, `QF_SLIA`): word equation splitting, length reduction into `LIA`, Brzozowski regex derivatives & NFA emptiness.
-  - Algebraic datatypes (`declare-datatype`/`declare-datatypes`): constructors, testers (`is-C`), selectors, injectivity, distinctness, and acyclicity occurs-check.
 - **VAPOR Gate:** Differential fuzzing + SMT-COMP `QF_FP`/`QF_S`/`QF_DT` subsets vs Z3 (`0` disagreements).
 
 ### M9 — Quantifiers (`AUFLIA`, `BV`, `ALL`), Unsat Cores, Proofs & Optimization (`MaxSMT` / `OMT` / `CHC`)

@@ -1,0 +1,2404 @@
+// unown/proof/dt_eval.hydro — Layer 1: Independent Direct AST Model Evaluator for QF_DT / QF_UFDT
+// Ruthless Soundness Invariant #1: ZERO unchecked sat. Every candidate model is independently
+// validated and evaluated against the original unsimplified AST assertions.
+// Strictly iterative (zero recursion), zero OS syscalls, zero global mutable state, 0 bytes emitted on import.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+
+const MAX_DT_ITEMS: u32 = 0x1fffffff
+const DT_VAL_NONE: u64 = 0xffffffffffffffff
+
+// Explicit iterative DFS frame for term evaluation and model value import (24 bytes)
+struct DtWorkEntry
+	tid:      u32
+	phase:    u32
+	next:     u32
+	args_off: u32
+	args_len: u32
+	_pad:     u32
+end
+
+// Explicit iterative formatter frame (32 bytes)
+struct DtFmtFrame
+	val:      u64
+	sort_id:  u32
+	ctor_id:  u32
+	args_off: u32
+	args_len: u32
+	next:     u32
+	phase:    u32
+end
+
+// Independent DT evaluator state (caller-owned, zero globals)
+struct DtState
+	ast:           u64
+	model:         u64
+	alloc:         u64
+	terms:         u64
+	term_args:     u64
+	sorts:         u64
+	syms:          u64
+	str_bytes:     u64
+	str_len:       u64
+	dt_sorts:      u64
+	dt_ctors:      u64
+	dt_sels:       u64
+	loc_nodes:     u64
+	loc_args:      u64
+	loc_ht:        u64
+	mv_state:      u64
+	min_val:       u64
+	base_ctors:    u64
+	uf_ht:         u64
+	memo_state:    u64
+	memo_val:      u64
+	work:          u64
+	scratch:       u64
+	fmt_stk:       u64
+	terms_len:     u32
+	term_args_len: u32
+	sorts_len:     u32
+	syms_len:      u32
+	bool_sort:     u32
+	dt_sorts_len:  u32
+	dt_ctors_len:  u32
+	dt_sels_len:   u32
+	loc_nodes_len: u32
+	loc_nodes_cap: u32
+	loc_args_len:  u32
+	loc_args_cap:  u32
+	loc_ht_cap:    u32
+	uf_ht_cap:     u32
+	work_len:      u32
+	work_cap:      u32
+	scratch_cap:   u32
+	fmt_len:       u32
+	fmt_cap:       u32
+	_pad:          u32
+end
+
+region text
+
+// ============================================================================
+// State Lifecycle & Dynamic Capacity Helpers (grow-by-2x, zero globals)
+// ============================================================================
+
+function _dt_state_init(st: *DtState, ast: *const abi.AstContext, model: *const abi.DtModelView, alloc: *seg.SegAlloc)
+	local _ = smem.zero(st as *u8, sizeof(DtState) as usize)
+	st.*.ast = ast as u64
+	st.*.model = model as u64
+	st.*.alloc = alloc as u64
+	st.*.terms = ast.*.terms
+	st.*.term_args = ast.*.term_args
+	st.*.sorts = ast.*.sorts
+	st.*.syms = ast.*.syms
+	st.*.str_bytes = ast.*.str_bytes
+	st.*.str_len = ast.*.str_len
+	st.*.terms_len = ast.*.terms_len
+	st.*.term_args_len = ast.*.term_args_len
+	st.*.sorts_len = ast.*.sorts_len
+	st.*.syms_len = ast.*.syms_len
+	st.*.bool_sort = ast.*.bool_sort
+	st.*.dt_sorts = ast.*.dt_sorts
+	st.*.dt_sorts_len = ast.*.dt_sorts_len
+	st.*.dt_ctors = ast.*.dt_ctors
+	st.*.dt_ctors_len = ast.*.dt_ctors_len
+	st.*.dt_sels = ast.*.dt_sels
+	st.*.dt_sels_len = ast.*.dt_sels_len
+end
+
+function _dt_state_destroy(st: *DtState)
+	local alloc = st.*.alloc as *seg.SegAlloc
+	if (alloc as u64) == 0 then
+		return
+	end
+	if st.*.loc_nodes ~= 0 then
+		seg.seg_free(alloc, st.*.loc_nodes as *u8)
+		st.*.loc_nodes = 0
+	end
+	if st.*.loc_args ~= 0 then
+		seg.seg_free(alloc, st.*.loc_args as *u8)
+		st.*.loc_args = 0
+	end
+	if st.*.loc_ht ~= 0 then
+		seg.seg_free(alloc, st.*.loc_ht as *u8)
+		st.*.loc_ht = 0
+	end
+	if st.*.mv_state ~= 0 then
+		seg.seg_free(alloc, st.*.mv_state as *u8)
+		st.*.mv_state = 0
+	end
+	if st.*.min_val ~= 0 then
+		seg.seg_free(alloc, st.*.min_val as *u8)
+		st.*.min_val = 0
+	end
+	if st.*.base_ctors ~= 0 then
+		seg.seg_free(alloc, st.*.base_ctors as *u8)
+		st.*.base_ctors = 0
+	end
+	if st.*.uf_ht ~= 0 then
+		seg.seg_free(alloc, st.*.uf_ht as *u8)
+		st.*.uf_ht = 0
+	end
+	if st.*.memo_state ~= 0 then
+		seg.seg_free(alloc, st.*.memo_state as *u8)
+		st.*.memo_state = 0
+	end
+	if st.*.memo_val ~= 0 then
+		seg.seg_free(alloc, st.*.memo_val as *u8)
+		st.*.memo_val = 0
+	end
+	if st.*.work ~= 0 then
+		seg.seg_free(alloc, st.*.work as *u8)
+		st.*.work = 0
+	end
+	if st.*.scratch ~= 0 then
+		seg.seg_free(alloc, st.*.scratch as *u8)
+		st.*.scratch = 0
+	end
+	if st.*.fmt_stk ~= 0 then
+		seg.seg_free(alloc, st.*.fmt_stk as *u8)
+		st.*.fmt_stk = 0
+	end
+	st.*.loc_nodes_len = 0
+	st.*.loc_nodes_cap = 0
+	st.*.loc_args_len = 0
+	st.*.loc_args_cap = 0
+	st.*.loc_ht_cap = 0
+	st.*.uf_ht_cap = 0
+	st.*.work_len = 0
+	st.*.work_cap = 0
+	st.*.scratch_cap = 0
+	st.*.fmt_len = 0
+	st.*.fmt_cap = 0
+end
+
+function _dt_reserve_loc_nodes(st: *DtState, need: u64): bool
+	if need <= (st.*.loc_nodes_cap as u64) then
+		return true
+	end
+	if need > (MAX_DT_ITEMS as u64) then
+		return false
+	end
+	local cap: u64 = st.*.loc_nodes_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < need do
+		cap = cap * 2
+	end
+	if cap > (MAX_DT_ITEMS as u64) then
+		cap = need
+	end
+	local bytes = cap * (sizeof(abi.DtValNode) as u64)
+	local np = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.loc_nodes as *u8, bytes as usize)
+	if (np as u64) == 0 then
+		return false
+	end
+	st.*.loc_nodes = np as u64
+	st.*.loc_nodes_cap = cap as u32
+	return true
+end
+
+function _dt_reserve_loc_args(st: *DtState, need: u64): bool
+	if need <= (st.*.loc_args_cap as u64) then
+		return true
+	end
+	if need > (MAX_DT_ITEMS as u64) then
+		return false
+	end
+	local cap: u64 = st.*.loc_args_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < need do
+		cap = cap * 2
+	end
+	if cap > (MAX_DT_ITEMS as u64) then
+		cap = need
+	end
+	local bytes = cap * 8
+	local np = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.loc_args as *u8, bytes as usize)
+	if (np as u64) == 0 then
+		return false
+	end
+	st.*.loc_args = np as u64
+	st.*.loc_args_cap = cap as u32
+	return true
+end
+
+function _dt_reserve_work(st: *DtState, need: u64): bool
+	if need <= (st.*.work_cap as u64) then
+		return true
+	end
+	if need > (MAX_DT_ITEMS as u64) then
+		return false
+	end
+	local cap: u64 = st.*.work_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < need do
+		cap = cap * 2
+	end
+	if cap > (MAX_DT_ITEMS as u64) then
+		cap = need
+	end
+	local bytes = cap * (sizeof(DtWorkEntry) as u64)
+	local np = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.work as *u8, bytes as usize)
+	if (np as u64) == 0 then
+		return false
+	end
+	st.*.work = np as u64
+	st.*.work_cap = cap as u32
+	return true
+end
+
+function _dt_reserve_scratch(st: *DtState, need: u64): bool
+	if need <= (st.*.scratch_cap as u64) then
+		return true
+	end
+	if need > (MAX_DT_ITEMS as u64) then
+		return false
+	end
+	local cap: u64 = st.*.scratch_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < need do
+		cap = cap * 2
+	end
+	if cap > (MAX_DT_ITEMS as u64) then
+		cap = need
+	end
+	local bytes = cap * 8
+	local np = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.scratch as *u8, bytes as usize)
+	if (np as u64) == 0 then
+		return false
+	end
+	st.*.scratch = np as u64
+	st.*.scratch_cap = cap as u32
+	return true
+end
+
+function _dt_reserve_fmt(st: *DtState, need: u64): bool
+	if need <= (st.*.fmt_cap as u64) then
+		return true
+	end
+	if need > (MAX_DT_ITEMS as u64) then
+		return false
+	end
+	local cap: u64 = st.*.fmt_cap as u64
+	if cap == 0 then
+		cap = 64
+	end
+	while cap < need do
+		cap = cap * 2
+	end
+	if cap > (MAX_DT_ITEMS as u64) then
+		cap = need
+	end
+	local bytes = cap * (sizeof(DtFmtFrame) as u64)
+	local np = seg.seg_realloc(st.*.alloc as *seg.SegAlloc, st.*.fmt_stk as *u8, bytes as usize)
+	if (np as u64) == 0 then
+		return false
+	end
+	st.*.fmt_stk = np as u64
+	st.*.fmt_cap = cap as u32
+	return true
+end
+
+function _dt_push_frame(st: *DtState, tid: u32): bool
+	local need = (st.*.work_len as u64) + 1
+	if not _dt_reserve_work(st, need) then
+		return false
+	end
+	local entries = st.*.work as *DtWorkEntry
+	local idx = st.*.work_len as usize
+	entries[idx].tid = tid
+	entries[idx].phase = 0
+	entries[idx].next = 0
+	entries[idx].args_off = 0
+	entries[idx].args_len = 0
+	entries[idx]._pad = 0
+	st.*.work_len = st.*.work_len + 1
+	return true
+end
+
+// ============================================================================
+// Sort & Schema Validation Helpers
+// ============================================================================
+
+function _dt_sort_kind(st: *const DtState, sort_id: u32): (u32, bool)
+	if st.*.sorts == 0 then
+		return 0, false
+	end
+	if sort_id >= st.*.sorts_len then
+		return 0, false
+	end
+	local sorts = st.*.sorts as *const abi.SortNode
+	return sorts[sort_id as usize].kind, true
+end
+
+function _dt_sort_allowed(st: *const DtState, sort_id: u32): bool
+	local kind, ok = _dt_sort_kind(st, sort_id)
+	if not ok then
+		return false
+	end
+	return (kind == abi.SORT_BOOL) or (kind == abi.SORT_UNINTERP) or (kind == abi.SORT_DATATYPE)
+end
+
+function _dt_find_dt_id(st: *const DtState, sort_id: u32): u32
+	if st.*.dt_sorts == 0 then
+		return abi.ID_NONE
+	end
+	local arr = st.*.dt_sorts as *const abi.DtSortDesc
+	local i: u32 = 0
+	while i < st.*.dt_sorts_len do
+		if arr[i as usize].sort_id == sort_id then
+			return i
+		end
+		i = i + 1
+	end
+	return abi.ID_NONE
+end
+
+function _dt_find_dt(st: *const DtState, sort_id: u32): (u32, bool)
+	local id = _dt_find_dt_id(st, sort_id)
+	if id == abi.ID_NONE then
+		return 0, false
+	end
+	return id, true
+end
+
+function _dt_desc_ctor_sort(st: *const DtState, ctor_id: u32): (u32, bool)
+	if ctor_id >= st.*.dt_ctors_len then
+		return 0, false
+	end
+	if (st.*.dt_ctors == 0) or (st.*.dt_sorts == 0) then
+		return 0, false
+	end
+	local cd = (st.*.dt_ctors as *const abi.DtCtorDesc)[ctor_id as usize]
+	if cd.dt_id >= st.*.dt_sorts_len then
+		return 0, false
+	end
+	local sd = (st.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id as usize]
+	return sd.sort_id, true
+end
+
+function _dt_validate_schema(st: *DtState): bool
+	if st.*.sorts == 0 then
+		return false
+	end
+	if st.*.sorts_len == 0 then
+		return false
+	end
+	if st.*.bool_sort >= st.*.sorts_len then
+		return false
+	end
+	local bool_kind, bool_ok = _dt_sort_kind(st, st.*.bool_sort)
+	if (not bool_ok) or (bool_kind ~= abi.SORT_BOOL) then
+		return false
+	end
+	if (st.*.terms_len > 0) and (st.*.terms == 0) then
+		return false
+	end
+	if (st.*.term_args_len > 0) and (st.*.term_args == 0) then
+		return false
+	end
+	if (st.*.dt_sorts_len > 0) and (st.*.dt_sorts == 0) then
+		return false
+	end
+	if (st.*.dt_ctors_len > 0) and (st.*.dt_ctors == 0) then
+		return false
+	end
+	if (st.*.dt_sels_len > 0) and (st.*.dt_sels == 0) then
+		return false
+	end
+	local ctors = st.*.dt_ctors as *const abi.DtCtorDesc
+	local sels = st.*.dt_sels as *const abi.DtSelDesc
+	// Validate every constructor & selector descriptor globally.
+	local c: u32 = 0
+	while c < st.*.dt_ctors_len do
+		local cd = ctors[c as usize]
+		if cd.dt_id >= st.*.dt_sorts_len then
+			return false
+		end
+		if ((cd.sels_off as u64) + (cd.sels_len as u64)) > (st.*.dt_sels_len as u64) then
+			return false
+		end
+		local k: u32 = 0
+		while k < cd.sels_len do
+			local sel = sels[(cd.sels_off + k) as usize]
+			if sel.ctor_id ~= c then
+				return false
+			end
+			if sel.field_idx ~= k then
+				return false
+			end
+			local fk, fok = _dt_sort_kind(st, sel.field_sort)
+			if not fok then
+				return false
+			end
+			if (fk ~= abi.SORT_BOOL) and (fk ~= abi.SORT_UNINTERP) and (fk ~= abi.SORT_DATATYPE) then
+				return false
+			end
+			if fk == abi.SORT_DATATYPE then
+				if _dt_find_dt_id(st, sel.field_sort) == abi.ID_NONE then
+					return false
+				end
+			end
+			k = k + 1
+		end
+		c = c + 1
+	end
+	local si: u32 = 0
+	while si < st.*.dt_sels_len do
+		local sel2 = sels[si as usize]
+		if sel2.ctor_id >= st.*.dt_ctors_len then
+			return false
+		end
+		local cd2 = ctors[sel2.ctor_id as usize]
+		if sel2.field_idx >= cd2.sels_len then
+			return false
+		end
+		local fk2, fok2 = _dt_sort_kind(st, sel2.field_sort)
+		if not fok2 then
+			return false
+		end
+		if (fk2 ~= abi.SORT_BOOL) and (fk2 ~= abi.SORT_UNINTERP) and (fk2 ~= abi.SORT_DATATYPE) then
+			return false
+		end
+		if fk2 == abi.SORT_DATATYPE then
+			if _dt_find_dt_id(st, sel2.field_sort) == abi.ID_NONE then
+				return false
+			end
+		end
+		si = si + 1
+	end
+	if st.*.dt_sorts_len > 0 then
+		if st.*.base_ctors == 0 then
+			local bbytes = (st.*.dt_sorts_len as u64) * 4
+			local bp = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bbytes as usize)
+			if (bp as u64) == 0 then
+				return false
+			end
+			local _ = smem.zero(bp, bbytes as usize)
+			st.*.base_ctors = bp as u64
+		end
+	end
+	local dts = st.*.dt_sorts as *const abi.DtSortDesc
+	local bcp = st.*.base_ctors as *u32
+	local d: u32 = 0
+	while d < st.*.dt_sorts_len do
+		local sd = dts[d as usize]
+		if sd.sort_id >= st.*.sorts_len then
+			return false
+		end
+		local sk, sok = _dt_sort_kind(st, sd.sort_id)
+		if (not sok) or (sk ~= abi.SORT_DATATYPE) then
+			return false
+		end
+		local j: u32 = 0
+		while j < d do
+			if dts[j as usize].sort_id == sd.sort_id then
+				return false
+			end
+			j = j + 1
+		end
+		if sd.ctors_len < 1 then
+			return false
+		end
+		if ((sd.ctors_off as u64) + (sd.ctors_len as u64)) > (st.*.dt_ctors_len as u64) then
+			return false
+		end
+		local ci: u32 = 0
+		while ci < sd.ctors_len do
+			local cid = sd.ctors_off + ci
+			if ctors[cid as usize].dt_id ~= d then
+				return false
+			end
+			ci = ci + 1
+		end
+		local bc = sd.base_ctor
+		if bc >= st.*.dt_ctors_len then
+			return false
+		end
+		if ctors[bc as usize].dt_id ~= d then
+			return false
+		end
+		if (bc < sd.ctors_off) or ((bc as u64) >= ((sd.ctors_off as u64) + (sd.ctors_len as u64))) then
+			return false
+		end
+		bcp[d as usize] = bc
+		d = d + 1
+	end
+	return true
+end
+
+function _dt_value_fits(st: *const DtState, val: u64, sort_id: u32): bool
+	local kind, ok = _dt_sort_kind(st, sort_id)
+	if not ok then
+		return false
+	end
+	if kind == abi.SORT_BOOL then
+		return val <= 1
+	end
+	if kind == abi.SORT_UNINTERP then
+		return true
+	end
+	if kind == abi.SORT_DATATYPE then
+		if val >= (st.*.loc_nodes_len as u64) then
+			return false
+		end
+		local nodes = st.*.loc_nodes as *const abi.DtValNode
+		local vn = nodes[val as usize]
+		return vn.sort_id == sort_id
+	end
+	return false
+end
+
+// ============================================================================
+// Local Hash-Consed Ground-Tree Table (independent of mv.val_nodes)
+// ============================================================================
+
+function _dt_hash_key_off(ctor_id: u32, len: u32, vals: *const u64, vals_off: u32): u64
+	local h = hsh.mix_u64(((ctor_id as u64) << 32) | (len as u64))
+	local i: u32 = 0
+	while i < len do
+		h = hsh.combine(h, vals[(vals_off + i) as usize])
+		i = i + 1
+	end
+	return h
+end
+
+function _dt_loc_key_eq(st: *const DtState, loc_id: u32, ctor_id: u32, vals: *const u64, vals_off: u32, len: u32): bool
+	if loc_id >= st.*.loc_nodes_len then
+		return false
+	end
+	local nodes = st.*.loc_nodes as *const abi.DtValNode
+	local nd = nodes[loc_id as usize]
+	if nd.ctor_id ~= ctor_id then
+		return false
+	end
+	if nd.args_len ~= len then
+		return false
+	end
+	if len == 0 then
+		return true
+	end
+	local argp = st.*.loc_args as *const u64
+	local i: u32 = 0
+	while i < len do
+		if argp[(nd.args_off + i) as usize] ~= vals[(vals_off + i) as usize] then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _dt_loc_ht_init(st: *DtState): bool
+	local model = st.*.model as *const abi.DtModelView
+	local n = model.*.val_nodes_len
+	local cap: u64 = 8
+	local want = (n as u64) * 2
+	while cap < want do
+		cap = cap * 2
+		if cap > 0x40000000 then
+			return false
+		end
+	end
+	local bytes = cap * 4
+	local ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes as usize)
+	if (ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.set(ptr, 0xff, bytes as usize)
+	st.*.loc_ht = ptr as u64
+	st.*.loc_ht_cap = cap as u32
+	return true
+end
+
+function _dt_loc_ht_rehash(st: *DtState, new_cap: u32): bool
+	local bytes = (new_cap as u64) * 4
+	local ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes as usize)
+	if (ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.set(ptr, 0xff, bytes as usize)
+	local nt = ptr as *u32
+	local mask = new_cap - 1
+	local nodes = st.*.loc_nodes as *const abi.DtValNode
+	local argp = st.*.loc_args as *const u64
+	local i: u32 = 0
+	while i < st.*.loc_nodes_len do
+		local nd = nodes[i as usize]
+		local h = _dt_hash_key_off(nd.ctor_id, nd.args_len, argp, nd.args_off)
+		local slot = (h & (mask as u64)) as u32
+		local probing = true
+		while probing do
+			if nt[slot as usize] == abi.HEAP_NONE then
+				nt[slot as usize] = i
+				probing = false
+			else
+				slot = (slot + 1) & mask
+			end
+		end
+		i = i + 1
+	end
+	if st.*.loc_ht ~= 0 then
+		seg.seg_free(st.*.alloc as *seg.SegAlloc, st.*.loc_ht as *u8)
+	end
+	st.*.loc_ht = ptr as u64
+	st.*.loc_ht_cap = new_cap
+	return true
+end
+
+function _dt_loc_ht_ensure_room(st: *DtState): bool
+	local used = st.*.loc_nodes_len as u64
+	local cap = st.*.loc_ht_cap as u64
+	if ((used + 1) * 2) <= cap then
+		return true
+	end
+	local ncap = cap
+	if ncap < 8 then
+		ncap = 8
+	end
+	local want = (used + 1) * 2
+	while ncap < want do
+		ncap = ncap * 2
+		if ncap > 0x40000000 then
+			return false
+		end
+	end
+	return _dt_loc_ht_rehash(st, ncap as u32)
+end
+
+// Import one mv.val_nodes[idx] after its DT children are validated (cycle-checked by caller).
+function _dt_mv_intern_node(st: *DtState, idx: u32): bool
+	local model = st.*.model as *const abi.DtModelView
+	local nodes = model.*.val_nodes as *const abi.DtValNode
+	local vn = nodes[idx as usize]
+	local vals = model.*.val_args as *const u64
+	local cap = st.*.loc_ht_cap
+	if (st.*.loc_ht == 0) or (cap == 0) then
+		return false
+	end
+	local table = st.*.loc_ht as *u32
+	local mask = cap - 1
+	local h = _dt_hash_key_off(vn.ctor_id, vn.args_len, vals, vn.args_off)
+	local slot = (h & (mask as u64)) as u32
+	local probing = true
+	while probing do
+		local existing = table[slot as usize]
+		if existing == abi.HEAP_NONE then
+			local off: u32 = 0
+			if vn.args_len > 0 then
+				local need_args = (st.*.loc_args_len as u64) + (vn.args_len as u64)
+				if not _dt_reserve_loc_args(st, need_args) then
+					return false
+				end
+				off = st.*.loc_args_len
+				local argp = st.*.loc_args as *u64
+				local k: u32 = 0
+				while k < vn.args_len do
+					argp[(off + k) as usize] = vals[(vn.args_off + k) as usize]
+					k = k + 1
+				end
+				st.*.loc_args_len = need_args as u32
+			end
+			local locnodes = st.*.loc_nodes as *abi.DtValNode
+			locnodes[idx as usize].ctor_id = vn.ctor_id
+			locnodes[idx as usize].args_off = off
+			locnodes[idx as usize].args_len = vn.args_len
+			locnodes[idx as usize].sort_id = vn.sort_id
+			table[slot as usize] = idx
+			probing = false
+		else
+			if existing >= st.*.loc_nodes_len then
+				return false
+			end
+			if _dt_loc_key_eq(st, existing, vn.ctor_id, vals, vn.args_off, vn.args_len) then
+				// Duplicate ground tree in mv.val_nodes: reject candidate model.
+				return false
+			end
+			slot = (slot + 1) & mask
+		end
+	end
+	return true
+end
+
+function _dt_intern_vals(st: *DtState, ctor_id: u32, vals: *const u64, len: u32): (u64, bool)
+	if st.*.dt_ctors == 0 then
+		return 0, false
+	end
+	if ctor_id >= st.*.dt_ctors_len then
+		return 0, false
+	end
+	local cd = (st.*.dt_ctors as *const abi.DtCtorDesc)[ctor_id as usize]
+	if cd.dt_id >= st.*.dt_sorts_len then
+		return 0, false
+	end
+	if len ~= cd.sels_len then
+		return 0, false
+	end
+	// Validate every field value against its declared field sort.
+	local sels = st.*.dt_sels as *const abi.DtSelDesc
+	local k: u32 = 0
+	while k < len do
+		local sel = sels[(cd.sels_off + k) as usize]
+		if not _dt_value_fits(st, vals[k as usize], sel.field_sort) then
+			return 0, false
+		end
+		k = k + 1
+	end
+	if not _dt_loc_ht_ensure_room(st) then
+		return 0, false
+	end
+	local cap = st.*.loc_ht_cap
+	local table = st.*.loc_ht as *u32
+	local mask = cap - 1
+	local h = _dt_hash_key_off(ctor_id, len, vals, 0)
+	local slot = (h & (mask as u64)) as u32
+	local probing = true
+	while probing do
+		local existing = table[slot as usize]
+		if existing == abi.HEAP_NONE then
+			if st.*.loc_nodes_len >= MAX_DT_ITEMS then
+				return 0, false
+			end
+			local id = st.*.loc_nodes_len
+			if not _dt_reserve_loc_nodes(st, (id as u64) + 1) then
+				return 0, false
+			end
+			local off: u32 = 0
+			if len > 0 then
+				local need_args = (st.*.loc_args_len as u64) + (len as u64)
+				if not _dt_reserve_loc_args(st, need_args) then
+					return 0, false
+				end
+				off = st.*.loc_args_len
+				local argp = st.*.loc_args as *u64
+				local j: u32 = 0
+				while j < len do
+					argp[(off + j) as usize] = vals[j as usize]
+					j = j + 1
+				end
+				st.*.loc_args_len = need_args as u32
+			end
+			local sd = (st.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id as usize]
+			local locnodes = st.*.loc_nodes as *abi.DtValNode
+			locnodes[id as usize].ctor_id = ctor_id
+			locnodes[id as usize].args_off = off
+			locnodes[id as usize].args_len = len
+			locnodes[id as usize].sort_id = sd.sort_id
+			table[slot as usize] = id
+			st.*.loc_nodes_len = id + 1
+			return id as u64, true
+		end
+		if _dt_loc_key_eq(st, existing, ctor_id, vals, 0, len) then
+			return existing as u64, true
+		end
+		slot = (slot + 1) & mask
+	end
+	return 0, false
+end
+
+// ============================================================================
+// Model View Import: Cycle-Checked Ground Values & Minimal Base Witnesses
+// ============================================================================
+
+function _dt_import_mv(st: *DtState): bool
+	local model = st.*.model as *const abi.DtModelView
+	local n = model.*.val_nodes_len
+	if n == 0 then
+		return true
+	end
+	if model.*.val_nodes == 0 then
+		return false
+	end
+	if (model.*.val_args_len > 0) and (model.*.val_args == 0) then
+		return false
+	end
+	if n > MAX_DT_ITEMS then
+		return false
+	end
+	local state_ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, n as usize)
+	if (state_ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.zero(state_ptr, n as usize)
+	st.*.mv_state = state_ptr as u64
+	local mv_state = state_ptr as *u8
+	local nodes = model.*.val_nodes as *const abi.DtValNode
+	local vals = model.*.val_args as *const u64
+	local ctors = st.*.dt_ctors as *const abi.DtCtorDesc
+	local dts = st.*.dt_sorts as *const abi.DtSortDesc
+	local sels = st.*.dt_sels as *const abi.DtSelDesc
+	local i: u32 = 0
+	while i < n do
+		if mv_state[i as usize] == 2 then
+			i = i + 1
+			continue
+		end
+		st.*.work_len = 0
+		if not _dt_push_frame(st, i) then
+			return false
+		end
+		local failed = false
+		while (st.*.work_len > 0) and (not failed) do
+			local top_idx = st.*.work_len - 1
+			local entries = st.*.work as *DtWorkEntry
+			local idx = entries[top_idx as usize].tid
+			if entries[top_idx as usize].phase == 0 then
+				local cs = mv_state[idx as usize]
+				if cs == 2 then
+					st.*.work_len = top_idx
+					continue
+				end
+				if cs ~= 0 then
+					failed = true
+					break
+				end
+				local vn = nodes[idx as usize]
+				if vn.ctor_id >= st.*.dt_ctors_len then
+					failed = true
+					break
+				end
+				local cd = ctors[vn.ctor_id as usize]
+				if cd.dt_id >= st.*.dt_sorts_len then
+					failed = true
+					break
+				end
+				local sd = dts[cd.dt_id as usize]
+				if vn.sort_id ~= sd.sort_id then
+					failed = true
+					break
+				end
+				if (vn.ctor_id < sd.ctors_off) or ((vn.ctor_id as u64) >= ((sd.ctors_off as u64) + (sd.ctors_len as u64))) then
+					failed = true
+					break
+				end
+				if vn.args_len ~= cd.sels_len then
+					failed = true
+					break
+				end
+				if ((vn.args_off as u64) + (vn.args_len as u64)) > (model.*.val_args_len as u64) then
+					failed = true
+					break
+				end
+				if (vn.args_len > 0) and (model.*.val_args == 0) then
+					failed = true
+					break
+				end
+				mv_state[idx as usize] = 1
+				entries[top_idx as usize].phase = 1
+				entries[top_idx as usize].next = 0
+				continue
+			end
+			local vn2 = nodes[idx as usize]
+			local cd2 = ctors[vn2.ctor_id as usize]
+			local slen = vn2.args_len
+			local next_k = entries[top_idx as usize].next
+			if next_k < slen then
+				entries[top_idx as usize].next = next_k + 1
+				local sel = sels[(cd2.sels_off + next_k) as usize]
+				local fs = sel.field_sort
+				local fk, fok = _dt_sort_kind(st, fs)
+				if not fok then
+					failed = true
+					break
+				end
+				local child_val = vals[(vn2.args_off + next_k) as usize]
+				if fk == abi.SORT_BOOL then
+					if child_val > 1 then
+						failed = true
+						break
+					end
+				elseif fk == abi.SORT_UNINTERP then
+					// arbitrary u64 domain element
+				elseif fk == abi.SORT_DATATYPE then
+					if child_val >= (n as u64) then
+						failed = true
+						break
+					end
+					if nodes[child_val as usize].sort_id ~= fs then
+						failed = true
+						break
+					end
+					local cstate = mv_state[child_val as usize]
+					if cstate == 2 then
+						// already validated & interned
+					elseif cstate == 0 then
+						if not _dt_push_frame(st, child_val as u32) then
+							failed = true
+							break
+						end
+					else
+						// cycle: child currently visiting
+						failed = true
+						break
+					end
+				else
+					failed = true
+					break
+				end
+				if failed then
+					break
+				end
+				continue
+			end
+			if not _dt_mv_intern_node(st, idx) then
+				failed = true
+				break
+			end
+			mv_state[idx as usize] = 2
+			st.*.work_len = top_idx
+			continue
+		end
+		if failed then
+			st.*.work_len = 0
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _dt_build_min_vals(st: *DtState): bool
+	if st.*.dt_sorts_len == 0 then
+		return true
+	end
+	if st.*.min_val == 0 then
+		local bytes = (st.*.dt_sorts_len as u64) * 8
+		local mp = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes as usize)
+		if (mp as u64) == 0 then
+			return false
+		end
+		st.*.min_val = mp as u64
+	end
+	local mvp = st.*.min_val as *u64
+	local i: u32 = 0
+	while i < st.*.dt_sorts_len do
+		mvp[i as usize] = DT_VAL_NONE
+		i = i + 1
+	end
+	local bcp = st.*.base_ctors as *const u32
+	local ctors = st.*.dt_ctors as *const abi.DtCtorDesc
+	local dts = st.*.dt_sorts as *const abi.DtSortDesc
+	local sels = st.*.dt_sels as *const abi.DtSelDesc
+	local done: u32 = 0
+	while done < st.*.dt_sorts_len do
+		local progressed = false
+		local d: u32 = 0
+		while d < st.*.dt_sorts_len do
+			if mvp[d as usize] == DT_VAL_NONE then
+				local cid = bcp[d as usize]
+				local cd = ctors[cid as usize]
+				local slen = cd.sels_len
+				if not _dt_reserve_scratch(st, slen as u64) then
+					return false
+				end
+				local scratch = st.*.scratch as *u64
+				local ready = true
+				local k: u32 = 0
+				while (k < slen) and ready do
+					local sel = sels[(cd.sels_off + k) as usize]
+					local fs = sel.field_sort
+					local fk, fok = _dt_sort_kind(st, fs)
+					if not fok then
+						return false
+					end
+					if fk == abi.SORT_BOOL then
+						scratch[k as usize] = 0
+					elseif fk == abi.SORT_UNINTERP then
+						scratch[k as usize] = 0
+					elseif fk == abi.SORT_DATATYPE then
+						local fid = _dt_find_dt_id(st, fs)
+						if fid == abi.ID_NONE then
+							return false
+						end
+						local fv = mvp[fid as usize]
+						if fv == DT_VAL_NONE then
+							ready = false
+						else
+							scratch[k as usize] = fv
+						end
+					else
+						return false
+					end
+					k = k + 1
+				end
+				if ready then
+					local valp = st.*.scratch as *const u64
+					local loc_id, lok = _dt_intern_vals(st, cid, valp, slen)
+					if not lok then
+						return false
+					end
+					mvp[d as usize] = loc_id
+					done = done + 1
+					progressed = true
+				end
+			end
+			d = d + 1
+		end
+		if not progressed then
+			return false
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Consistent UF & Wrong-Constructor Selector Table
+// ============================================================================
+
+function _dt_uf_hash_off(sym: u32, len: u32, vals: *const u64, vals_off: u32): u64
+	local h = hsh.mix_u64(((sym as u64) << 32) | (len as u64))
+	local i: u32 = 0
+	while i < len do
+		h = hsh.combine(h, vals[(vals_off + i) as usize])
+		i = i + 1
+	end
+	return h
+end
+
+function _dt_uf_hash_term(st: *const DtState, sym: u32, args_len: u32, args_off: u32): u64
+	local h = hsh.mix_u64(((sym as u64) << 32) | (args_len as u64))
+	local argp = st.*.term_args as *const u32
+	local memo = st.*.memo_val as *const u64
+	local i: u32 = 0
+	while i < args_len do
+		local cid = argp[(args_off + i) as usize]
+		h = hsh.combine(h, memo[cid as usize])
+		i = i + 1
+	end
+	return h
+end
+
+function _dt_default_value(st: *const DtState, sort_id: u32): (u64, bool)
+	local kind, ok = _dt_sort_kind(st, sort_id)
+	if not ok then
+		return 0, false
+	end
+	if kind == abi.SORT_BOOL then
+		return 0, true
+	end
+	if kind == abi.SORT_UNINTERP then
+		return 0, true
+	end
+	if kind == abi.SORT_DATATYPE then
+		local dt_id = _dt_find_dt_id(st, sort_id)
+		if dt_id == abi.ID_NONE then
+			return 0, false
+		end
+		if st.*.min_val == 0 then
+			return 0, false
+		end
+		local mv = (st.*.min_val as *const u64)[dt_id as usize]
+		if mv == DT_VAL_NONE then
+			return 0, false
+		end
+		if mv >= (st.*.loc_nodes_len as u64) then
+			return 0, false
+		end
+		local vn = (st.*.loc_nodes as *const abi.DtValNode)[mv as usize]
+		if vn.sort_id ~= sort_id then
+			return 0, false
+		end
+		return mv, true
+	end
+	return 0, false
+end
+
+function _dt_validate_app_entry(st: *const DtState, i: u32): bool
+	local model = st.*.model as *const abi.DtModelView
+	if model.*.apps == 0 then
+		return false
+	end
+	if i >= model.*.apps_len then
+		return false
+	end
+	local ent = (model.*.apps as *const abi.UfAppEntry)[i as usize]
+	if ((ent.args_off as u64) + (ent.args_len as u64)) > (model.*.app_args_len as u64) then
+		return false
+	end
+	if (ent.args_len > 0) and (model.*.app_args == 0) then
+		return false
+	end
+	if ent.ret_is_bool == 0 then
+		return true
+	end
+	if ent.ret_is_bool == 1 then
+		return ent.val <= 1
+	end
+	local sid = ent.ret_is_bool - 2
+	if _dt_find_dt_id(st, sid) == abi.ID_NONE then
+		return false
+	end
+	if ent.val >= (model.*.val_nodes_len as u64) then
+		return false
+	end
+	if model.*.val_nodes == 0 then
+		return false
+	end
+	local vn = (model.*.val_nodes as *const abi.DtValNode)[ent.val as usize]
+	return vn.sort_id == sid
+end
+
+function _dt_build_uf_table(st: *DtState): bool
+	local model = st.*.model as *const abi.DtModelView
+	local n = model.*.apps_len
+	if (model.*.apps_len > 0) and (model.*.apps == 0) then
+		return false
+	end
+	if (model.*.app_args_len > 0) and (model.*.app_args == 0) then
+		return false
+	end
+	if n == 0 then
+		return true
+	end
+	local cap: u64 = 8
+	local want = (n as u64) * 2
+	while cap < want do
+		cap = cap * 2
+		if cap > 0x40000000 then
+			return false
+		end
+	end
+	local bytes = cap * 4
+	local ptr = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes as usize)
+	if (ptr as u64) == 0 then
+		return false
+	end
+	local _ = smem.set(ptr, 0xff, bytes as usize)
+	st.*.uf_ht = ptr as u64
+	st.*.uf_ht_cap = cap as u32
+	local table = ptr as *u32
+	local mask = (cap as u32) - 1
+	local entries = model.*.apps as *const abi.UfAppEntry
+	local argp = model.*.app_args as *const u64
+	local i: u32 = 0
+	while i < n do
+		if not _dt_validate_app_entry(st, i) then
+			return false
+		end
+		local ent = entries[i as usize]
+		local h = _dt_uf_hash_off(ent.sym, ent.args_len, argp, ent.args_off)
+		local slot = (h & (mask as u64)) as u32
+		local probing = true
+		while probing do
+			local existing = table[slot as usize]
+			if existing == abi.HEAP_NONE then
+				table[slot as usize] = i
+				probing = false
+			else
+				if existing >= n then
+					return false
+				end
+				local other = entries[existing as usize]
+				local handled = false
+				if (other.sym == ent.sym) and (other.args_len == ent.args_len) then
+					local same = true
+					local j: u32 = 0
+					while j < ent.args_len do
+						if argp[(other.args_off + j) as usize] ~= argp[(ent.args_off + j) as usize] then
+							same = false
+							break
+						end
+						j = j + 1
+					end
+					if same then
+						if (other.ret_is_bool ~= ent.ret_is_bool) or (other.val ~= ent.val) then
+							// Functional inconsistency in candidate model.
+							return false
+						end
+						handled = true
+					end
+				end
+				if handled then
+					probing = false
+				else
+					slot = (slot + 1) & mask
+				end
+			end
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _dt_check_app_ret(st: *const DtState, app_idx: u32, expected_sort: u32): (u64, bool)
+	local model = st.*.model as *const abi.DtModelView
+	if (model.*.apps == 0) or (app_idx >= model.*.apps_len) then
+		return 0, false
+	end
+	local ent = (model.*.apps as *const abi.UfAppEntry)[app_idx as usize]
+	local kind, ok = _dt_sort_kind(st, expected_sort)
+	if not ok then
+		return 0, false
+	end
+	if kind == abi.SORT_BOOL then
+		if ent.ret_is_bool ~= 1 then
+			return 0, false
+		end
+		if ent.val > 1 then
+			return 0, false
+		end
+		return ent.val, true
+	end
+	if kind == abi.SORT_UNINTERP then
+		if ent.ret_is_bool ~= 0 then
+			return 0, false
+		end
+		return ent.val, true
+	end
+	if kind == abi.SORT_DATATYPE then
+		if ent.ret_is_bool < 2 then
+			return 0, false
+		end
+		if (ent.ret_is_bool - 2) ~= expected_sort then
+			return 0, false
+		end
+		if ent.val >= (model.*.val_nodes_len as u64) then
+			return 0, false
+		end
+		if model.*.val_nodes == 0 then
+			return 0, false
+		end
+		local vn = (model.*.val_nodes as *const abi.DtValNode)[ent.val as usize]
+		if vn.sort_id ~= expected_sort then
+			return 0, false
+		end
+		return ent.val, true
+	end
+	return 0, false
+end
+
+function _dt_lookup_uf_term(st: *const DtState, sym: u32, args_len: u32, args_off: u32, expected_sort: u32): (u64, bool)
+	local model = st.*.model as *const abi.DtModelView
+	if (st.*.uf_ht_cap == 0) or (model.*.apps_len == 0) then
+		local dv, dok = _dt_default_value(st, expected_sort)
+		return dv, dok
+	end
+	if (st.*.uf_ht == 0) or (model.*.apps == 0) then
+		return 0, false
+	end
+	local cap = st.*.uf_ht_cap
+	local mask = cap - 1
+	local table = st.*.uf_ht as *const u32
+	local entries = model.*.apps as *const abi.UfAppEntry
+	local argp = model.*.app_args as *const u64
+	if (args_len > 0) and ((argp as u64) == 0) then
+		return 0, false
+	end
+	local h = _dt_uf_hash_term(st, sym, args_len, args_off)
+	local slot = (h & (mask as u64)) as u32
+	local term_argp = st.*.term_args as *const u32
+	local memo = st.*.memo_val as *const u64
+	local probes: u64 = 0
+	while probes < (cap as u64) do
+		local idx = table[slot as usize]
+		if idx == abi.HEAP_NONE then
+			local dv, dok = _dt_default_value(st, expected_sort)
+			return dv, dok
+		end
+		if idx >= model.*.apps_len then
+			return 0, false
+		end
+		local ent = entries[idx as usize]
+		if (ent.sym == sym) and (ent.args_len == args_len) then
+			local is_match = true
+			local i: u32 = 0
+			while i < args_len do
+				local cid = term_argp[(args_off + i) as usize]
+				if argp[(ent.args_off + i) as usize] ~= memo[cid as usize] then
+					is_match = false
+					break
+				end
+				i = i + 1
+			end
+			if is_match then
+				local rv, rok = _dt_check_app_ret(st, idx, expected_sort)
+				return rv, rok
+			end
+		end
+		slot = (slot + 1) & mask
+		probes = probes + 1
+	end
+	return 0, false
+end
+
+function _dt_lookup_uf_arg1(st: *const DtState, sym: u32, argval: u64, expected_sort: u32): (u64, bool)
+	local model = st.*.model as *const abi.DtModelView
+	if (st.*.uf_ht_cap == 0) or (model.*.apps_len == 0) then
+		local dv, dok = _dt_default_value(st, expected_sort)
+		return dv, dok
+	end
+	if (st.*.uf_ht == 0) or (model.*.apps == 0) then
+		return 0, false
+	end
+	local cap = st.*.uf_ht_cap
+	local mask = cap - 1
+	local table = st.*.uf_ht as *const u32
+	local entries = model.*.apps as *const abi.UfAppEntry
+	local argp = model.*.app_args as *const u64
+	if (argp as u64) == 0 then
+		return 0, false
+	end
+	local h = hsh.mix_u64(((sym as u64) << 32) | 1)
+	h = hsh.combine(h, argval)
+	local slot = (h & (mask as u64)) as u32
+	local probes: u64 = 0
+	while probes < (cap as u64) do
+		local idx = table[slot as usize]
+		if idx == abi.HEAP_NONE then
+			local dv, dok = _dt_default_value(st, expected_sort)
+			return dv, dok
+		end
+		if idx >= model.*.apps_len then
+			return 0, false
+		end
+		local ent = entries[idx as usize]
+		if (ent.sym == sym) and (ent.args_len == 1) then
+			if argp[ent.args_off as usize] == argval then
+				local rv, rok = _dt_check_app_ret(st, idx, expected_sort)
+				return rv, rok
+			end
+		end
+		slot = (slot + 1) & mask
+		probes = probes + 1
+	end
+	return 0, false
+end
+
+// ============================================================================
+// Model Loading, Constant Evaluation & Iterative Term Evaluation
+// ============================================================================
+
+function _dt_eval_bool_const(st: *const DtState, tid: u32): (u64, bool)
+	local model = st.*.model as *const abi.DtModelView
+	if tid >= model.*.lit_map_len then
+		return 0, true
+	end
+	if model.*.term_to_lit == 0 then
+		return 0, false
+	end
+	local map = model.*.term_to_lit as *const u32
+	local lit = map[tid as usize]
+	if lit == abi.LIT_NONE then
+		return 0, true
+	end
+	local var = lit >> 1
+	if var >= model.*.num_sat_vars then
+		return 0, true
+	end
+	local sat_vals = model.*.sat_vals as *const u8
+	if (sat_vals as u64) == 0 then
+		return 0, false
+	end
+	if sat_vals[var as usize] == ((1 + (lit & 1)) as u8) then
+		return 1, true
+	end
+	return 0, true
+end
+
+function _dt_eval_const_node(st: *const DtState, tid: u32, sort_id: u32): (u64, bool)
+	local kind, ok = _dt_sort_kind(st, sort_id)
+	if not ok then
+		return 0, false
+	end
+	local model = st.*.model as *const abi.DtModelView
+	if kind == abi.SORT_BOOL then
+		local bv, bok = _dt_eval_bool_const(st, tid)
+		return bv, bok
+	end
+	if kind == abi.SORT_UNINTERP then
+		if tid >= model.*.term_val_len then
+			return 0, true
+		end
+		if model.*.term_val == 0 then
+			return 0, false
+		end
+		local vals = model.*.term_val as *const u64
+		local uval = vals[tid as usize]
+		if uval == DT_VAL_NONE then
+			return 0, true
+		end
+		return uval, true
+	end
+	if kind == abi.SORT_DATATYPE then
+		if tid < model.*.term_val_len then
+			if model.*.term_val == 0 then
+				return 0, false
+			end
+			local tvals = model.*.term_val as *const u64
+			local v = tvals[tid as usize]
+			if (v ~= DT_VAL_NONE) and (v ~= 0xffffffff) then
+				if v >= (model.*.val_nodes_len as u64) then
+					return 0, false
+				end
+				if model.*.val_nodes == 0 then
+					return 0, false
+				end
+				local vn = (model.*.val_nodes as *const abi.DtValNode)[v as usize]
+				if vn.sort_id ~= sort_id then
+					return 0, false
+				end
+				return v, true
+			end
+		end
+		local dt_id = _dt_find_dt_id(st, sort_id)
+		if dt_id == abi.ID_NONE then
+			return 0, false
+		end
+		if st.*.min_val == 0 then
+			return 0, false
+		end
+		local mv = (st.*.min_val as *const u64)[dt_id as usize]
+		if mv == DT_VAL_NONE then
+			return 0, false
+		end
+		return mv, true
+	end
+	return 0, false
+end
+
+function _dt_load_model(st: *DtState, with_apps: bool): bool
+	local model = st.*.model as *const abi.DtModelView
+	if not _dt_validate_schema(st) then
+		return false
+	end
+	if (model.*.val_nodes_len > 0) and (model.*.val_nodes == 0) then
+		return false
+	end
+	if (model.*.val_args_len > 0) and (model.*.val_args == 0) then
+		return false
+	end
+	if (model.*.apps_len > 0) and (model.*.apps == 0) then
+		return false
+	end
+	if (model.*.app_args_len > 0) and (model.*.app_args == 0) then
+		return false
+	end
+	if (model.*.lit_map_len > 0) and (model.*.term_to_lit == 0) then
+		return false
+	end
+	if (model.*.term_val_len > 0) and (model.*.term_val == 0) then
+		return false
+	end
+	if (model.*.num_sat_vars > 0) and (model.*.sat_vals == 0) then
+		return false
+	end
+	local n = model.*.val_nodes_len
+	if n > MAX_DT_ITEMS then
+		return false
+	end
+	if n > 0 then
+		if not _dt_reserve_loc_nodes(st, n as u64) then
+			return false
+		end
+		local bytes = (n as u64) * (sizeof(abi.DtValNode) as u64)
+		local _ = smem.zero(st.*.loc_nodes as *u8, bytes as usize)
+	end
+	st.*.loc_nodes_len = n
+	if not _dt_loc_ht_init(st) then
+		return false
+	end
+	if not _dt_import_mv(st) then
+		return false
+	end
+	if not _dt_build_min_vals(st) then
+		return false
+	end
+	if with_apps then
+		if not _dt_build_uf_table(st) then
+			return false
+		end
+	end
+	return true
+end
+
+function _dt_ensure_eval_buffers(st: *DtState): bool
+	if (st.*.terms == 0) or (st.*.terms_len == 0) then
+		return false
+	end
+	local n = st.*.terms_len
+	if st.*.memo_state == 0 then
+		local sp = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, n as usize)
+		if (sp as u64) == 0 then
+			return false
+		end
+		local _ = smem.zero(sp, n as usize)
+		st.*.memo_state = sp as u64
+	end
+	if st.*.memo_val == 0 then
+		local bytes = (n as u64) * 8
+		local vp = seg.seg_alloc(st.*.alloc as *seg.SegAlloc, bytes as usize)
+		if (vp as u64) == 0 then
+			return false
+		end
+		local _ = smem.zero(vp, bytes as usize)
+		st.*.memo_val = vp as u64
+	end
+	return true
+end
+
+function _dt_eval_root(st: *DtState, root: u32): (u64, bool)
+	if (st.*.memo_state == 0) or (st.*.memo_val == 0) then
+		return 0, false
+	end
+	if st.*.terms == 0 then
+		return 0, false
+	end
+	if root >= st.*.terms_len then
+		return 0, false
+	end
+	st.*.work_len = 0
+	if not _dt_push_frame(st, root) then
+		return 0, false
+	end
+	local nodes = st.*.terms as *const abi.TermNode
+	local memo_state = st.*.memo_state as *u8
+	local memo_val = st.*.memo_val as *u64
+	while st.*.work_len > 0 do
+		local top_idx = st.*.work_len - 1
+		local entries = st.*.work as *DtWorkEntry
+		local tid = entries[top_idx as usize].tid
+		if entries[top_idx as usize].phase == 0 then
+			local cached = memo_state[tid as usize]
+			if cached == 2 then
+				st.*.work_len = top_idx
+				continue
+			end
+			if cached ~= 0 then
+				st.*.work_len = 0
+				return 0, false
+			end
+			local node = nodes[tid as usize]
+			local kind = node.kind
+			if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) then
+				if node.sort ~= st.*.bool_sort then
+					st.*.work_len = 0
+					return 0, false
+				end
+				local lv: u64 = 0
+				if kind == abi.EXPR_TRUE then
+					lv = 1
+				end
+				memo_val[tid as usize] = lv
+				memo_state[tid as usize] = 2
+				st.*.work_len = top_idx
+				continue
+			end
+			if kind == abi.EXPR_CONST then
+				local cv, cok = _dt_eval_const_node(st, tid, node.sort)
+				if not cok then
+					st.*.work_len = 0
+					return 0, false
+				end
+				memo_val[tid as usize] = cv
+				memo_state[tid as usize] = 2
+				st.*.work_len = top_idx
+				continue
+			end
+			local args_len = node.args_len
+			local args_off = node.args_off
+			local shape_ok = true
+			if kind == abi.EXPR_NOT then
+				if (args_len ~= 1) or (node.sort ~= st.*.bool_sort) then
+					shape_ok = false
+				end
+			elseif (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) then
+				if (args_len < 1) or (node.sort ~= st.*.bool_sort) then
+					shape_ok = false
+				end
+			elseif (kind == abi.EXPR_IMPLIES) or (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+				if (args_len < 2) or (node.sort ~= st.*.bool_sort) then
+					shape_ok = false
+				end
+			elseif kind == abi.EXPR_ITE then
+				if (args_len ~= 3) or (not _dt_sort_allowed(st, node.sort)) then
+					shape_ok = false
+				end
+			elseif kind == abi.EXPR_APPLY then
+				if node.aux == 0 then
+					if (args_len < 1) or (not _dt_sort_allowed(st, node.sort)) then
+						shape_ok = false
+					end
+				elseif node.aux == abi.DT_OP_CTOR then
+					if node.aux2 >= st.*.dt_ctors_len then
+						shape_ok = false
+					else
+						local cd = (st.*.dt_ctors as *const abi.DtCtorDesc)[node.aux2 as usize]
+						if cd.dt_id >= st.*.dt_sorts_len then
+							shape_ok = false
+						else
+							local sd = (st.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id as usize]
+							if (node.sort ~= sd.sort_id) or (args_len ~= cd.sels_len) then
+								shape_ok = false
+							end
+						end
+					end
+				elseif node.aux == abi.DT_OP_TESTER then
+					if (args_len ~= 1) or (node.sort ~= st.*.bool_sort) then
+						shape_ok = false
+					else
+						local cs, cok = _dt_desc_ctor_sort(st, node.aux2)
+						if not cok then
+							shape_ok = false
+						end
+					end
+				elseif node.aux == abi.DT_OP_SEL then
+					if (args_len ~= 1) or (node.aux2 >= st.*.dt_sels_len) then
+						shape_ok = false
+					else
+						local sel = (st.*.dt_sels as *const abi.DtSelDesc)[node.aux2 as usize]
+						if node.sort ~= sel.field_sort then
+							shape_ok = false
+						elseif not _dt_sort_allowed(st, sel.field_sort) then
+							shape_ok = false
+						end
+					end
+				else
+					shape_ok = false
+				end
+			else
+				shape_ok = false
+			end
+			if not shape_ok then
+				st.*.work_len = 0
+				return 0, false
+			end
+			if ((args_off as u64) + (args_len as u64)) > (st.*.term_args_len as u64) then
+				st.*.work_len = 0
+				return 0, false
+			end
+			if (args_len > 0) and (st.*.term_args == 0) then
+				st.*.work_len = 0
+				return 0, false
+			end
+			local argp = st.*.term_args as *const u32
+			local eq_sort: u32 = 0
+			if ((kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT)) and (args_len > 0) then
+				local first_tid = argp[args_off as usize]
+				if first_tid >= st.*.terms_len then
+					st.*.work_len = 0
+					return 0, false
+				end
+				eq_sort = nodes[first_tid as usize].sort
+			end
+			local j: u32 = 0
+			while j < args_len do
+				local cid = argp[(args_off + j) as usize]
+				if cid >= st.*.terms_len then
+					st.*.work_len = 0
+					return 0, false
+				end
+				local csort = nodes[cid as usize].sort
+				if (kind == abi.EXPR_NOT) or (kind == abi.EXPR_AND) or (kind == abi.EXPR_OR) or (kind == abi.EXPR_XOR) or (kind == abi.EXPR_IMPLIES) then
+					if csort ~= st.*.bool_sort then
+						st.*.work_len = 0
+						return 0, false
+					end
+				elseif kind == abi.EXPR_ITE then
+					if j == 0 then
+						if csort ~= st.*.bool_sort then
+							st.*.work_len = 0
+							return 0, false
+						end
+					else
+						if (not _dt_sort_allowed(st, csort)) or (csort ~= node.sort) then
+							st.*.work_len = 0
+							return 0, false
+						end
+					end
+				elseif (kind == abi.EXPR_EQ) or (kind == abi.EXPR_DISTINCT) then
+					if (not _dt_sort_allowed(st, csort)) or (csort ~= eq_sort) then
+						st.*.work_len = 0
+						return 0, false
+					end
+				elseif kind == abi.EXPR_APPLY then
+					if node.aux == 0 then
+						if not _dt_sort_allowed(st, csort) then
+							st.*.work_len = 0
+							return 0, false
+						end
+					elseif node.aux == abi.DT_OP_CTOR then
+						local cd = (st.*.dt_ctors as *const abi.DtCtorDesc)[node.aux2 as usize]
+						local sel = (st.*.dt_sels as *const abi.DtSelDesc)[(cd.sels_off + j) as usize]
+						if csort ~= sel.field_sort then
+							st.*.work_len = 0
+							return 0, false
+						end
+					elseif node.aux == abi.DT_OP_TESTER then
+						local cs, cok = _dt_desc_ctor_sort(st, node.aux2)
+						if (not cok) or (csort ~= cs) then
+							st.*.work_len = 0
+							return 0, false
+						end
+					elseif node.aux == abi.DT_OP_SEL then
+						local sel = (st.*.dt_sels as *const abi.DtSelDesc)[node.aux2 as usize]
+						local cs, cok = _dt_desc_ctor_sort(st, sel.ctor_id)
+						if (not cok) or (csort ~= cs) then
+							st.*.work_len = 0
+							return 0, false
+						end
+					else
+						st.*.work_len = 0
+						return 0, false
+					end
+				end
+				j = j + 1
+			end
+			memo_state[tid as usize] = 1
+			entries[top_idx as usize].phase = 1
+			entries[top_idx as usize].next = 0
+			entries[top_idx as usize].args_off = args_off
+			entries[top_idx as usize].args_len = args_len
+			continue
+		end
+		// phase == 1: waiting for / processing children
+		local args_len = entries[top_idx as usize].args_len
+		local args_off = entries[top_idx as usize].args_off
+		local next_idx = entries[top_idx as usize].next
+		if next_idx < args_len then
+			local argp = st.*.term_args as *const u32
+			local cid = argp[(args_off + next_idx) as usize]
+			entries[top_idx as usize].next = next_idx + 1
+			local cs = memo_state[cid as usize]
+			if cs == 2 then
+				continue
+			end
+			if cs ~= 0 then
+				st.*.work_len = 0
+				return 0, false
+			end
+			if not _dt_push_frame(st, cid) then
+				st.*.work_len = 0
+				return 0, false
+			end
+			continue
+		end
+		local node2 = nodes[tid as usize]
+		local kind2 = node2.kind
+		local res: u64 = 0
+		local rok = true
+		local argp2 = st.*.term_args as *const u32
+		if kind2 == abi.EXPR_NOT then
+			local v0 = memo_val[argp2[args_off as usize] as usize]
+			if v0 == 0 then
+				res = 1
+			else
+				res = 0
+			end
+		elseif kind2 == abi.EXPR_AND then
+			res = 1
+			local i: u32 = 0
+			while i < args_len do
+				if memo_val[argp2[(args_off + i) as usize] as usize] == 0 then
+					res = 0
+					break
+				end
+				i = i + 1
+			end
+		elseif kind2 == abi.EXPR_OR then
+			res = 0
+			local i: u32 = 0
+			while i < args_len do
+				if memo_val[argp2[(args_off + i) as usize] as usize] ~= 0 then
+					res = 1
+					break
+				end
+				i = i + 1
+			end
+		elseif kind2 == abi.EXPR_XOR then
+			res = 0
+			local i: u32 = 0
+			while i < args_len do
+				if memo_val[argp2[(args_off + i) as usize] as usize] ~= 0 then
+					res = res ^ 1
+				end
+				i = i + 1
+			end
+		elseif kind2 == abi.EXPR_IMPLIES then
+			res = 0
+			local i: u32 = 0
+			while i < (args_len - 1) do
+				if memo_val[argp2[(args_off + i) as usize] as usize] == 0 then
+					res = 1
+					break
+				end
+				i = i + 1
+			end
+			if memo_val[argp2[(args_off + (args_len - 1)) as usize] as usize] ~= 0 then
+				res = 1
+			end
+		elseif kind2 == abi.EXPR_EQ then
+			res = 1
+			local first = memo_val[argp2[args_off as usize] as usize]
+			local i: u32 = 1
+			while i < args_len do
+				if memo_val[argp2[(args_off + i) as usize] as usize] ~= first then
+					res = 0
+					break
+				end
+				i = i + 1
+			end
+		elseif kind2 == abi.EXPR_DISTINCT then
+			res = 1
+			local i: u32 = 0
+			while i < args_len do
+				local vi = memo_val[argp2[(args_off + i) as usize] as usize]
+				local k: u32 = i + 1
+				while k < args_len do
+					if memo_val[argp2[(args_off + k) as usize] as usize] == vi then
+						res = 0
+						break
+					end
+					k = k + 1
+				end
+				if res == 0 then
+					break
+				end
+				i = i + 1
+			end
+		elseif kind2 == abi.EXPR_ITE then
+			local cval = memo_val[argp2[args_off as usize] as usize]
+			if cval ~= 0 then
+				res = memo_val[argp2[(args_off + 1) as usize] as usize]
+			else
+				res = memo_val[argp2[(args_off + 2) as usize] as usize]
+			end
+		elseif kind2 == abi.EXPR_APPLY then
+			if node2.aux == 0 then
+				local lv, lok = _dt_lookup_uf_term(st, node2.sym, args_len, args_off, node2.sort)
+				if not lok then
+					rok = false
+				else
+					res = lv
+				end
+			elseif node2.aux == abi.DT_OP_CTOR then
+				if not _dt_reserve_scratch(st, args_len as u64) then
+					rok = false
+				else
+					local scratch = st.*.scratch as *u64
+					local k: u32 = 0
+					while k < args_len do
+						local ctid = argp2[(args_off + k) as usize]
+						scratch[k as usize] = memo_val[ctid as usize]
+						k = k + 1
+					end
+					local valp = st.*.scratch as *const u64
+					local loc_id, iok = _dt_intern_vals(st, node2.aux2, valp, args_len)
+					if not iok then
+						rok = false
+					elseif loc_id >= (st.*.loc_nodes_len as u64) then
+						rok = false
+					else
+						local lnodes = st.*.loc_nodes as *const abi.DtValNode
+						if lnodes[loc_id as usize].sort_id ~= node2.sort then
+							rok = false
+						else
+							res = loc_id
+						end
+					end
+				end
+			elseif node2.aux == abi.DT_OP_TESTER then
+				local child_val = memo_val[argp2[args_off as usize] as usize]
+				if child_val >= (st.*.loc_nodes_len as u64) then
+					rok = false
+				else
+					local vn = (st.*.loc_nodes as *const abi.DtValNode)[child_val as usize]
+					local cs, cok = _dt_desc_ctor_sort(st, node2.aux2)
+					if not cok then
+						rok = false
+					elseif vn.sort_id ~= cs then
+						rok = false
+					elseif vn.ctor_id == node2.aux2 then
+						res = 1
+					else
+						res = 0
+					end
+				end
+			elseif node2.aux == abi.DT_OP_SEL then
+				local child_val = memo_val[argp2[args_off as usize] as usize]
+				if child_val >= (st.*.loc_nodes_len as u64) then
+					rok = false
+				elseif node2.aux2 >= st.*.dt_sels_len then
+					rok = false
+				else
+					local vn = (st.*.loc_nodes as *const abi.DtValNode)[child_val as usize]
+					local sel = (st.*.dt_sels as *const abi.DtSelDesc)[node2.aux2 as usize]
+					local cs, cok = _dt_desc_ctor_sort(st, sel.ctor_id)
+					if (not cok) or (vn.sort_id ~= cs) then
+						rok = false
+					elseif vn.ctor_id == sel.ctor_id then
+						if sel.field_idx >= vn.args_len then
+							rok = false
+						else
+							local fval = (st.*.loc_args as *const u64)[(vn.args_off + sel.field_idx) as usize]
+							if not _dt_value_fits(st, fval, sel.field_sort) then
+								rok = false
+							else
+								res = fval
+							end
+						end
+					else
+						local lv, lok = _dt_lookup_uf_arg1(st, sel.sym, child_val, sel.field_sort)
+						if not lok then
+							rok = false
+						else
+							res = lv
+						end
+					end
+				end
+			else
+				rok = false
+			end
+		else
+			rok = false
+		end
+		if not rok then
+			st.*.work_len = 0
+			return 0, false
+		end
+		memo_val[tid as usize] = res
+		memo_state[tid as usize] = 2
+		st.*.work_len = top_idx
+		continue
+	end
+	if memo_state[root as usize] ~= 2 then
+		return 0, false
+	end
+	return memo_val[root as usize], true
+end
+
+// ============================================================================
+// Iterative SMT-LIB 2.6 Formatter (symbols, !val!, ctor trees)
+// ============================================================================
+
+function _dt_sym_ptr(st: *const DtState, sym: u32): (*const u8, usize)
+	if st.*.syms == 0 then
+		return 0 as *const u8, 0
+	end
+	if sym >= st.*.syms_len then
+		return 0 as *const u8, 0
+	end
+	if st.*.str_bytes == 0 then
+		return 0 as *const u8, 0
+	end
+	local syms = st.*.syms as *const abi.SymSpan
+	local span = syms[sym as usize]
+	if span.len == 0 then
+		return 0 as *const u8, 0
+	end
+	if span.off > st.*.str_len then
+		return 0 as *const u8, 0
+	end
+	if (span.len as u64) > (st.*.str_len - span.off) then
+		return 0 as *const u8, 0
+	end
+	local sbuf = st.*.str_bytes as *const u8
+	return &sbuf[span.off as usize], span.len as usize
+end
+
+function _dt_simple_prefix(ptr: *const u8, len: usize): bool
+	if len == 0 then
+		return false
+	end
+	local b0 = ptr[0]
+	if (b0 >= 48) and (b0 <= 57) then
+		return false
+	end
+	local i: usize = 0
+	while i < len do
+		local c = ptr[i]
+		local ok = ((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122)) or ((c >= 48) and (c <= 57)) or (c == 95) or (c == 45)
+		if not ok then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _dt_out_sym(st: *const DtState, sym: u32, out: *abi.OutBuf): bool
+	local p, n = _dt_sym_ptr(st, sym)
+	if (p as u64) == 0 then
+		return false
+	end
+	if n == 0 then
+		return false
+	end
+	return hsh.out_smt_sym(out, p, n)
+end
+
+function _dt_out_uninterp_val(st: *const DtState, sort_id: u32, val: u64, out: *abi.OutBuf): bool
+	if st.*.sorts == 0 then
+		return false
+	end
+	if sort_id >= st.*.sorts_len then
+		return false
+	end
+	local nd = (st.*.sorts as *const abi.SortNode)[sort_id as usize]
+	if nd.kind ~= abi.SORT_UNINTERP then
+		return false
+	end
+	local s_bang = "!val!"
+	if nd.args_len == 0 then
+		local p, n = _dt_sym_ptr(st, nd.name)
+		if ((p as u64) ~= 0) and (n > 0) and _dt_simple_prefix(p, n) then
+			if not hsh.out_bytes(out, p, n) then
+				return false
+			end
+			if not hsh.out_cstr(out, &s_bang[0]) then
+				return false
+			end
+			return hsh.out_u64(out, val)
+		end
+	end
+	local s_sp = "unown!S"
+	if not hsh.out_cstr(out, &s_sp[0]) then
+		return false
+	end
+	if not hsh.out_u64(out, sort_id as u64) then
+		return false
+	end
+	if not hsh.out_cstr(out, &s_bang[0]) then
+		return false
+	end
+	return hsh.out_u64(out, val)
+end
+
+function _dt_fmt_push(st: *DtState, val: u64, sort_id: u32): bool
+	local need = (st.*.fmt_len as u64) + 1
+	if not _dt_reserve_fmt(st, need) then
+		return false
+	end
+	local frames = st.*.fmt_stk as *DtFmtFrame
+	local idx = st.*.fmt_len as usize
+	frames[idx].val = val
+	frames[idx].sort_id = sort_id
+	frames[idx].ctor_id = 0
+	frames[idx].args_off = 0
+	frames[idx].args_len = 0
+	frames[idx].next = 0
+	frames[idx].phase = 0
+	st.*.fmt_len = st.*.fmt_len + 1
+	return true
+end
+
+function _dt_format_value(st: *DtState, root_val: u64, root_sort: u32, out: *abi.OutBuf): bool
+	if (out as u64) == 0 then
+		return false
+	end
+	local root_kind, root_ok = _dt_sort_kind(st, root_sort)
+	if not root_ok then
+		return false
+	end
+	local s_true = "true"
+	local s_false = "false"
+	if root_kind == abi.SORT_BOOL then
+		if root_val > 1 then
+			return false
+		end
+		if root_val ~= 0 then
+			return hsh.out_cstr(out, &s_true[0])
+		end
+		return hsh.out_cstr(out, &s_false[0])
+	end
+	if root_kind == abi.SORT_UNINTERP then
+		return _dt_out_uninterp_val(st, root_sort, root_val, out)
+	end
+	if root_kind ~= abi.SORT_DATATYPE then
+		return false
+	end
+	local s_lp = "("
+	local s_rp = ")"
+	st.*.fmt_len = 0
+	if not _dt_fmt_push(st, root_val, root_sort) then
+		return false
+	end
+	while st.*.fmt_len > 0 do
+		local top_idx = st.*.fmt_len - 1
+		local frames = st.*.fmt_stk as *DtFmtFrame
+		if frames[top_idx as usize].phase == 0 then
+			local val = frames[top_idx as usize].val
+			local sort_id = frames[top_idx as usize].sort_id
+			if val >= (st.*.loc_nodes_len as u64) then
+				return false
+			end
+			local vn = (st.*.loc_nodes as *const abi.DtValNode)[val as usize]
+			if vn.sort_id ~= sort_id then
+				return false
+			end
+			local ctor_id = vn.ctor_id
+			if ctor_id >= st.*.dt_ctors_len then
+				return false
+			end
+			local cd = (st.*.dt_ctors as *const abi.DtCtorDesc)[ctor_id as usize]
+			if cd.dt_id >= st.*.dt_sorts_len then
+				return false
+			end
+			local sd = (st.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id as usize]
+			if sd.sort_id ~= sort_id then
+				return false
+			end
+			if (ctor_id < sd.ctors_off) or ((ctor_id as u64) >= ((sd.ctors_off as u64) + (sd.ctors_len as u64))) then
+				return false
+			end
+			if vn.args_len ~= cd.sels_len then
+				return false
+			end
+			if ((vn.args_off as u64) + (vn.args_len as u64)) > (st.*.loc_args_len as u64) then
+				return false
+			end
+			if vn.args_len == 0 then
+				if not _dt_out_sym(st, cd.sym, out) then
+					return false
+				end
+				st.*.fmt_len = top_idx
+				continue
+			end
+			if not hsh.out_cstr(out, &s_lp[0]) then
+				return false
+			end
+			if not _dt_out_sym(st, cd.sym, out) then
+				return false
+			end
+			frames[top_idx as usize].ctor_id = ctor_id
+			frames[top_idx as usize].args_off = vn.args_off
+			frames[top_idx as usize].args_len = vn.args_len
+			frames[top_idx as usize].next = 0
+			frames[top_idx as usize].phase = 1
+			continue
+		end
+		local ctor_id2 = frames[top_idx as usize].ctor_id
+		local cd2 = (st.*.dt_ctors as *const abi.DtCtorDesc)[ctor_id2 as usize]
+		local args_len2 = frames[top_idx as usize].args_len
+		local next_idx = frames[top_idx as usize].next
+		if next_idx < args_len2 then
+			frames[top_idx as usize].next = next_idx + 1
+			if not hsh.out_byte(out, 32) then
+				return false
+			end
+			local sel_idx = cd2.sels_off + next_idx
+			if sel_idx >= st.*.dt_sels_len then
+				return false
+			end
+			local sel = (st.*.dt_sels as *const abi.DtSelDesc)[sel_idx as usize]
+			if (sel.ctor_id ~= ctor_id2) or (sel.field_idx ~= next_idx) then
+				return false
+			end
+			local fs = sel.field_sort
+			local fk, fok = _dt_sort_kind(st, fs)
+			if not fok then
+				return false
+			end
+			local child_val = (st.*.loc_args as *const u64)[(frames[top_idx as usize].args_off + next_idx) as usize]
+			if fk == abi.SORT_BOOL then
+				if child_val > 1 then
+					return false
+				end
+				if child_val ~= 0 then
+					if not hsh.out_cstr(out, &s_true[0]) then
+						return false
+					end
+				else
+					if not hsh.out_cstr(out, &s_false[0]) then
+						return false
+					end
+				end
+				continue
+			end
+			if fk == abi.SORT_UNINTERP then
+				if not _dt_out_uninterp_val(st, fs, child_val, out) then
+					return false
+				end
+				continue
+			end
+			if fk == abi.SORT_DATATYPE then
+				if not _dt_fmt_push(st, child_val, fs) then
+					return false
+				end
+				continue
+			end
+			return false
+		end
+		if not hsh.out_cstr(out, &s_rp[0]) then
+			return false
+		end
+		st.*.fmt_len = top_idx
+		continue
+	end
+	return true
+end
+
+// ============================================================================
+// Public Exports
+// ============================================================================
+
+function _dt_eval_term_run(st: *DtState, root: u32): (u64, bool)
+	if not _dt_load_model(st, true) then
+		return 0, false
+	end
+	if not _dt_ensure_eval_buffers(st) then
+		return 0, false
+	end
+	local val, ok = _dt_eval_root(st, root)
+	if not ok then
+		return 0, false
+	end
+	return val, true
+end
+
+function _dt_verify_run(st: *DtState, asserts: *const u32, asserts_len: u32): bool
+	if not _dt_load_model(st, true) then
+		return false
+	end
+	if asserts_len == 0 then
+		return true
+	end
+	if (asserts as u64) == 0 then
+		return false
+	end
+	if (st.*.terms_len == 0) or (st.*.terms == 0) then
+		return false
+	end
+	if not _dt_ensure_eval_buffers(st) then
+		return false
+	end
+	local nodes = st.*.terms as *const abi.TermNode
+	local i: u32 = 0
+	while i < asserts_len do
+		local root = asserts[i as usize]
+		if root >= st.*.terms_len then
+			return false
+		end
+		if nodes[root as usize].sort ~= st.*.bool_sort then
+			return false
+		end
+		local val, ok = _dt_eval_root(st, root)
+		if (not ok) or (val ~= 1) then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _dt_format_term_run(st: *DtState, root: u32, out: *abi.OutBuf): bool
+	if not _dt_load_model(st, true) then
+		return false
+	end
+	if not _dt_ensure_eval_buffers(st) then
+		return false
+	end
+	local val, ok = _dt_eval_root(st, root)
+	if not ok then
+		return false
+	end
+	local nodes = st.*.terms as *const abi.TermNode
+	local root_sort = nodes[root as usize].sort
+	return _dt_format_value(st, val, root_sort, out)
+end
+
+function _dt_format_model_val_run(st: *DtState, val_id: u64, out: *abi.OutBuf): bool
+	if not _dt_load_model(st, false) then
+		return false
+	end
+	local m = st.*.model as *const abi.DtModelView
+	if val_id >= (m.*.val_nodes_len as u64) then
+		return false
+	end
+	if m.*.val_nodes == 0 then
+		return false
+	end
+	local vn = (m.*.val_nodes as *const abi.DtValNode)[val_id as usize]
+	local kind, ok = _dt_sort_kind(st, vn.sort_id)
+	if (not ok) or (kind ~= abi.SORT_DATATYPE) then
+		return false
+	end
+	return _dt_format_value(st, val_id, vn.sort_id, out)
+end
+
+export function eval_dt_term(actx: *const abi.AstContext, mv: *const abi.DtModelView, root: u32, alloc: *seg.SegAlloc): (u64, bool)
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((alloc as u64) == 0) then
+		return 0, false
+	end
+	if root >= actx.*.terms_len then
+		return 0, false
+	end
+	local st: DtState
+	_dt_state_init(&st, actx, mv, alloc)
+	local val, ok = _dt_eval_term_run(&st, root)
+	_dt_state_destroy(&st)
+	if not ok then
+		return 0, false
+	end
+	return val, true
+end
+
+export function verify_dt_assertions(actx: *const abi.AstContext, mv: *const abi.DtModelView, asserts: *const u32, asserts_len: u32, alloc: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	local st: DtState
+	_dt_state_init(&st, actx, mv, alloc)
+	local result = _dt_verify_run(&st, asserts, asserts_len)
+	_dt_state_destroy(&st)
+	return result
+end
+
+export function eval_dt_format(actx: *const abi.AstContext, mv: *const abi.DtModelView, root: u32, out: *abi.OutBuf, alloc: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((out as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	if root >= actx.*.terms_len then
+		return false
+	end
+	local st: DtState
+	_dt_state_init(&st, actx, mv, alloc)
+	local result = _dt_format_term_run(&st, root, out)
+	_dt_state_destroy(&st)
+	return result
+end
+
+export function fmt_model_dt_val(actx: *const abi.AstContext, mv: *const abi.DtModelView, val_id: u64, out: *abi.OutBuf, alloc: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((mv as u64) == 0) or ((out as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	local st: DtState
+	_dt_state_init(&st, actx, mv, alloc)
+	local result = _dt_format_model_val_run(&st, val_id, out)
+	_dt_state_destroy(&st)
+	return result
+end
+
+export function fmt_base_dt_val(actx: *const abi.AstContext, sort_id: u32, out: *abi.OutBuf, alloc: *seg.SegAlloc): bool
+	if ((actx as u64) == 0) or ((out as u64) == 0) or ((alloc as u64) == 0) then
+		return false
+	end
+	local empty_mv: abi.DtModelView
+	local _ = smem.zero(&empty_mv as *u8, sizeof(abi.DtModelView) as usize)
+	local st: DtState
+	_dt_state_init(&st, actx, &empty_mv, alloc)
+	local ok = false
+	if _dt_load_model(&st, false) then
+		local val, dok = _dt_default_value(&st, sort_id)
+		if dok then
+			ok = _dt_format_value(&st, val, sort_id, out)
+		end
+	end
+	_dt_state_destroy(&st)
+	return ok
+end
+
+end

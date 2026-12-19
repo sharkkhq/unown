@@ -1,0 +1,1997 @@
+// unown/theory/dt.hydro — Layer 1: Algebraic Datatypes Theory Solver (QF_DT / QF_UFDT)
+// Barrett-Shikanian-Tinelli CDCL(T) decision procedure over EUF:
+//   - Constructor distinctness (clash) with minimal EUF explanations
+//   - Constructor injectivity propagation & conflict generation
+//   - Selector projection (matching constructor) + UF congruence (wrong constructor)
+//   - Tester consistency + lazy exhaustiveness splitting & finite-sort expansion
+//   - Iterative DFS acyclicity (occurs-check) with minimal EUF cycle conflict clauses
+//   - Bottom-up topological ground-tree model builder (finite, recursive, mutually recursive & uninterp-bearing ADTs)
+// Zero OS syscalls, zero global mutable state, zero artificial limits or caps.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/ast.asm" as ast
+import "build/asm/unown/sat/cdcl.asm" as sat
+import "build/asm/unown/theory/euf.asm" as euf
+import "build/asm/unown/theory/bus.asm" as tbus
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const VAL_NONE: u64 = 0xffffffffffffffff
+const SAT_TRUE_LIT: u32 = 0
+const SAT_FALSE_LIT: u32 = 1
+
+struct LitMap
+	ptr: u64 // *const u32
+	cap: u32
+	_p:  u32
+end
+
+// Local transient hash-consing table for ground DT model construction
+struct ValPool
+	alloc:     u64
+	nodes:     u64 // *abi.DtValNode (mirrors dt.*.val_nodes)
+	nodes_len: u32
+	nodes_cap: u32
+	args:      u64 // *u64 (mirrors dt.*.val_args)
+	args_len:  u32
+	args_cap:  u32
+	ht:        u64 // *u32 (node index + 1, 0 = empty)
+	ht_cap:    u32
+	oom:       u32
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_arr(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return false
+	end
+	ptr_p.* = np as u64
+	cap_p.* = ncap
+	return true
+end
+
+function _lit_is_true(svals: *const u8, nsv: u32, lit: u32): bool
+	if lit == SAT_TRUE_LIT then
+		return true
+	end
+	if lit == SAT_FALSE_LIT then
+		return false
+	end
+	local v = lit >> 1
+	if v >= nsv then
+		return false
+	end
+	local av = svals[v]
+	if (lit & 1) == 0 then
+		return av == 1
+	end
+	return av == 2
+end
+
+// ============================================================================
+// Lifecycle, Scopes & Term Registration
+// ============================================================================
+
+export function init(dt: *abi.DtState, alloc: *seg.SegAlloc, actx: *const abi.AstContext, sctx: *abi.SatSolver, bus: *abi.TheoryBus): bool
+	_zero(dt as *u8, sizeof(abi.DtState))
+	dt.*.alloc = alloc as u64
+	dt.*.ast = actx as u64
+	dt.*.sat = sctx as u64
+	dt.*.bus = bus as u64
+	return true
+end
+
+export function destroy(dt: *abi.DtState)
+	if (dt as u64) == 0 then
+		return
+	end
+	local a = dt.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	seg.seg_free(a, dt.*.dt_terms as *u8)
+	seg.seg_free(a, dt.*.ctor_terms as *u8)
+	seg.seg_free(a, dt.*.sel_recs as *u8)
+	seg.seg_free(a, dt.*.tester_recs as *u8)
+	seg.seg_free(a, dt.*.split_flags as *u8)
+	seg.seg_free(a, dt.*.split_trail as *u8)
+	seg.seg_free(a, dt.*.scopes as *u8)
+	seg.seg_free(a, dt.*.sels_scopes as *u8)
+	seg.seg_free(a, dt.*.lemma as *u8)
+	seg.seg_free(a, dt.*.val_nodes as *u8)
+	seg.seg_free(a, dt.*.val_args as *u8)
+	seg.seg_free(a, dt.*.term_val as *u8)
+	seg.seg_free(a, dt.*.extra_apps as *u8)
+	seg.seg_free(a, dt.*.extra_args as *u8)
+	_zero(dt as *u8, sizeof(abi.DtState))
+end
+
+export function invalidate_model(dt: *abi.DtState)
+	if (dt as u64) == 0 then
+		return
+	end
+	dt.*.model_valid = 0
+	dt.*.val_nodes_len = 0
+	dt.*.val_args_len = 0
+	dt.*.extra_apps_len = 0
+	dt.*.extra_args_len = 0
+end
+
+export function reset(dt: *abi.DtState)
+	if (dt as u64) == 0 then
+		return
+	end
+	dt.*.dt_terms_len = 0
+	dt.*.ctor_terms_len = 0
+	dt.*.sel_recs_len = 0
+	dt.*.tester_recs_len = 0
+	if dt.*.split_flags ~= 0 then
+		_zero(dt.*.split_flags as *u8, dt.*.split_flags_cap as usize)
+	end
+	dt.*.split_trail_len = 0
+	dt.*.scopes_len = 0
+	dt.*.sels_scopes_len = 0
+	dt.*.lemma_len = 0
+	dt.*.oom = 0
+	invalidate_model(dt)
+end
+
+export function push(dt: *abi.DtState): bool
+	if dt.*.oom ~= 0 then
+		return false
+	end
+	local a = dt.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &dt.*.scopes, &dt.*.scopes_cap, dt.*.scopes_len + 1, sizeof(abi.DtScope)) then
+		dt.*.oom = 1
+		return false
+	end
+	local s_cap = dt.*.sels_scopes_len
+	if dt.*.scopes_cap > s_cap then
+		local np = seg.seg_realloc(a, dt.*.sels_scopes as *u8, (dt.*.scopes_cap as usize) * 4)
+		if (np as u64) == 0 then
+			dt.*.oom = 1
+			return false
+		end
+		dt.*.sels_scopes = np as u64
+		dt.*.sels_scopes_len = dt.*.scopes_cap
+	end
+	local idx = dt.*.scopes_len
+	local sc = dt.*.scopes as *abi.DtScope
+	sc[idx].terms_len = dt.*.dt_terms_len
+	sc[idx].splits_len = dt.*.split_trail_len
+	sc[idx].testers_len = dt.*.tester_recs_len
+	sc[idx].ctors_len = dt.*.ctor_terms_len
+	local ss = dt.*.sels_scopes as *u32
+	ss[idx] = dt.*.sel_recs_len
+	dt.*.scopes_len = idx + 1
+	return true
+end
+
+export function pop(dt: *abi.DtState)
+	invalidate_model(dt)
+	if dt.*.scopes_len == 0 then
+		return
+	end
+	dt.*.scopes_len = dt.*.scopes_len - 1
+	local idx = dt.*.scopes_len
+	local sc = (dt.*.scopes as *const abi.DtScope)[idx]
+	local ss = (dt.*.sels_scopes as *const u32)[idx]
+	dt.*.dt_terms_len = sc.terms_len
+	dt.*.ctor_terms_len = sc.ctors_len
+	dt.*.tester_recs_len = sc.testers_len
+	dt.*.sel_recs_len = ss
+	local sf = dt.*.split_flags as *u8
+	local st = dt.*.split_trail as *const u32
+	while dt.*.split_trail_len > sc.splits_len do
+		dt.*.split_trail_len = dt.*.split_trail_len - 1
+		local tid = st[dt.*.split_trail_len]
+		if tid < dt.*.split_flags_cap then
+			sf[tid] = 0
+		end
+	end
+end
+
+function _ensure_split_flags(dt: *abi.DtState, need: u32): bool
+	if need <= dt.*.split_flags_cap then
+		return true
+	end
+	local old_cap = dt.*.split_flags_cap
+	local a = dt.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &dt.*.split_flags, &dt.*.split_flags_cap, need, 1) then
+		dt.*.oom = 1
+		return false
+	end
+	local sf = dt.*.split_flags as *u8
+	_zero(&sf[old_cap], (dt.*.split_flags_cap - old_cap) as usize)
+	return true
+end
+
+function _add_dt_term(dt: *abi.DtState, tid: u32): bool
+	local arr = dt.*.dt_terms as *const u32
+	local i: u32 = 0
+	while i < dt.*.dt_terms_len do
+		if arr[i] == tid then
+			return true
+		end
+		i = i + 1
+	end
+	local a = dt.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &dt.*.dt_terms, &dt.*.dt_terms_cap, dt.*.dt_terms_len + 1, 4) then
+		dt.*.oom = 1
+		return false
+	end
+	local arrw = dt.*.dt_terms as *u32
+	arrw[dt.*.dt_terms_len] = tid
+	dt.*.dt_terms_len = dt.*.dt_terms_len + 1
+	return true
+end
+
+function _add_ctor_term(dt: *abi.DtState, tid: u32): bool
+	local arr = dt.*.ctor_terms as *const u32
+	local i: u32 = 0
+	while i < dt.*.ctor_terms_len do
+		if arr[i] == tid then
+			return true
+		end
+		i = i + 1
+	end
+	local a = dt.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &dt.*.ctor_terms, &dt.*.ctor_terms_cap, dt.*.ctor_terms_len + 1, 4) then
+		dt.*.oom = 1
+		return false
+	end
+	local arrw = dt.*.ctor_terms as *u32
+	arrw[dt.*.ctor_terms_len] = tid
+	dt.*.ctor_terms_len = dt.*.ctor_terms_len + 1
+	return true
+end
+
+function _add_sel_rec(dt: *abi.DtState, tid: u32, arg_tid: u32, sel_id: u32): bool
+	local arr = dt.*.sel_recs as *const abi.DtSelRec
+	local i: u32 = 0
+	while i < dt.*.sel_recs_len do
+		if arr[i].term_id == tid then
+			return true
+		end
+		i = i + 1
+	end
+	local a = dt.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &dt.*.sel_recs, &dt.*.sel_recs_cap, dt.*.sel_recs_len + 1, sizeof(abi.DtSelRec)) then
+		dt.*.oom = 1
+		return false
+	end
+	local arrw = dt.*.sel_recs as *abi.DtSelRec
+	local idx = dt.*.sel_recs_len
+	arrw[idx].term_id = tid
+	arrw[idx].arg_tid = arg_tid
+	arrw[idx].sel_id = sel_id
+	arrw[idx]._pad = 0
+	dt.*.sel_recs_len = idx + 1
+	return true
+end
+
+function _add_tester_rec(dt: *abi.DtState, tid: u32, arg_tid: u32, ctor_id: u32, sat_lit: u32): bool
+	local arr = dt.*.tester_recs as *const abi.DtTesterRec
+	local i: u32 = 0
+	while i < dt.*.tester_recs_len do
+		if (arr[i].arg_tid == arg_tid) and (arr[i].ctor_id == ctor_id) and (arr[i].sat_lit == sat_lit) then
+			return true
+		end
+		i = i + 1
+	end
+	local a = dt.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &dt.*.tester_recs, &dt.*.tester_recs_cap, dt.*.tester_recs_len + 1, sizeof(abi.DtTesterRec)) then
+		dt.*.oom = 1
+		return false
+	end
+	local arrw = dt.*.tester_recs as *abi.DtTesterRec
+	local idx = dt.*.tester_recs_len
+	arrw[idx].term_id = tid
+	arrw[idx].arg_tid = arg_tid
+	arrw[idx].ctor_id = ctor_id
+	arrw[idx].sat_lit = sat_lit
+	dt.*.tester_recs_len = idx + 1
+	return true
+end
+
+// Register any lowered DT-sorted term, constructor, selector, or tester atom.
+export function register_term(dt: *abi.DtState, tid: u32, sat_lit: u32): bool
+	if dt.*.oom ~= 0 then
+		return false
+	end
+	local actx = dt.*.ast as *const abi.AstContext
+	if tid >= actx.*.terms_len then
+		return false
+	end
+	local nd = (actx.*.terms as *const abi.TermNode)[tid]
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local targs = actx.*.term_args as *const u32
+	if (nd.sort < actx.*.sorts_len) and (sorts[nd.sort].kind == abi.SORT_DATATYPE) then
+		if not _add_dt_term(dt, tid) then
+			return false
+		end
+	end
+	if nd.kind == abi.EXPR_APPLY then
+		if nd.aux == abi.DT_OP_CTOR then
+			return _add_ctor_term(dt, tid)
+		elseif (nd.aux == abi.DT_OP_SEL) and (nd.args_len == 1) then
+			return _add_sel_rec(dt, tid, targs[nd.args_off], nd.aux2)
+		elseif (nd.aux == abi.DT_OP_TESTER) and (nd.args_len == 1) and (sat_lit ~= abi.LIT_NONE) then
+			return _add_tester_rec(dt, tid, targs[nd.args_off], nd.aux2, sat_lit)
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Clause / Lemma & Theory Atom Helpers
+// ============================================================================
+
+function _lemma_push(dt: *abi.DtState, val: u32): bool
+	local a = dt.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &dt.*.lemma, &dt.*.lemma_cap, dt.*.lemma_len + 1, 4) then
+		dt.*.oom = 1
+		return false
+	end
+	local l = dt.*.lemma as *u32
+	l[dt.*.lemma_len] = val
+	dt.*.lemma_len = dt.*.lemma_len + 1
+	return true
+end
+
+function _add_sat_clause(dt: *abi.DtState, lits: *const u32, len: u32): bool
+	local sctx = dt.*.sat as *abi.SatSolver
+	local _ = sat.add_clause(sctx, lits, len)
+	if sctx.*.oom ~= 0 then
+		dt.*.oom = 1
+		return false
+	end
+	return true
+end
+
+function _get_or_mk_eq_lit(dt: *abi.DtState, u: u32, v: u32, a_tid: u32, b_tid: u32): u32
+	if u == v then
+		return SAT_TRUE_LIT
+	end
+	local bus = dt.*.bus as *abi.TheoryBus
+	local existing = tbus.find_eq_atom(bus, u, v)
+	if existing ~= abi.LIT_NONE then
+		return existing
+	end
+	local sctx = dt.*.sat as *abi.SatSolver
+	local sv = sat.new_var(sctx)
+	if sv == abi.LIT_NONE then
+		dt.*.oom = 1
+		return abi.LIT_NONE
+	end
+	local lit = sv << 1
+	local actx = dt.*.ast as *abi.AstContext
+	local eq_tid = ast.mk_eq(actx, a_tid, b_tid)
+	if eq_tid == abi.ID_NONE then
+		dt.*.oom = 1
+		return abi.LIT_NONE
+	end
+	if not tbus.register_eq_atom(bus, lit, eq_tid, u, v) then
+		dt.*.oom = 1
+		return abi.LIT_NONE
+	end
+	return lit
+end
+
+// Emit `explain(ec, u0, v0) => (lhs_tid == rhs_tid)` as SAT clause(s)!
+// Caller must pass EUF node IDs u0, v0 that are currently equal in `ec`.
+function _emit_eq_implication(dt: *abi.DtState, u0: u32, v0: u32, lhs_tid: u32, rhs_tid: u32, lm: *const LitMap): bool
+	local bus = dt.*.bus as *abi.TheoryBus
+	local ec = bus.*.euf as *abi.EufSolver
+	local actx = dt.*.ast as *const abi.AstContext
+	local term_to_lit = lm.*.ptr as *const u32
+	local ttl_cap = lm.*.cap
+	dt.*.lemma_len = 0
+	if u0 ~= v0 then
+		if not euf.explain(ec, u0, v0, &dt.*.lemma, &dt.*.lemma_len, &dt.*.lemma_cap) then
+			dt.*.oom = 1
+			return false
+		end
+	end
+	local expl_len = dt.*.lemma_len
+	local larr = dt.*.lemma as *u32
+	local k: u32 = 0
+	while k < expl_len do
+		larr[k] = larr[k] ^ 1
+		k = k + 1
+	end
+
+	local lsort = (actx.*.terms as *const abi.TermNode)[lhs_tid].sort
+	if lsort == actx.*.bool_sort then
+		local la: u32 = abi.LIT_NONE
+		local lb: u32 = abi.LIT_NONE
+		if lhs_tid < ttl_cap then
+			la = term_to_lit[lhs_tid]
+		end
+		if rhs_tid < ttl_cap then
+			lb = term_to_lit[rhs_tid]
+		end
+		// If a fresh Bool selector wasn't in term_to_lit, look up its ATOM_BOOL_UF in bus!
+		if la == abi.LIT_NONE then
+			local ul = euf.lookup_term(ec, lhs_tid)
+			if ul ~= abi.ID_NONE then
+				la = tbus.find_bool_atom(bus, ul)
+			end
+		end
+		if lb == abi.LIT_NONE then
+			local ur = euf.lookup_term(ec, rhs_tid)
+			if ur ~= abi.ID_NONE then
+				lb = tbus.find_bool_atom(bus, ur)
+			end
+		end
+		if (la == abi.LIT_NONE) or (lb == abi.LIT_NONE) then
+			dt.*.oom = 1
+			return false
+		end
+		// Clause 1: [~expl, ~la, lb]
+		if (not _lemma_push(dt, la ^ 1)) or (not _lemma_push(dt, lb)) then
+			return false
+		end
+		if not _add_sat_clause(dt, dt.*.lemma as *const u32, dt.*.lemma_len) then
+			return false
+		end
+		// Clause 2: [~expl, la, ~lb]
+		dt.*.lemma_len = expl_len
+		if (not _lemma_push(dt, la)) or (not _lemma_push(dt, lb ^ 1)) then
+			return false
+		end
+		return _add_sat_clause(dt, dt.*.lemma as *const u32, dt.*.lemma_len)
+	end
+
+	local ul = euf.lookup_term(ec, lhs_tid)
+	local ur = euf.lookup_term(ec, rhs_tid)
+	if (ul == abi.ID_NONE) or (ur == abi.ID_NONE) then
+		dt.*.oom = 1
+		return false
+	end
+	local eq_lit = _get_or_mk_eq_lit(dt, ul, ur, lhs_tid, rhs_tid)
+	if eq_lit == abi.LIT_NONE then
+		return false
+	end
+	if not _lemma_push(dt, eq_lit) then
+		return false
+	end
+	return _add_sat_clause(dt, dt.*.lemma as *const u32, dt.*.lemma_len)
+end
+
+// Expand `arg_tid` with constructor `ctor_id`: emit `tester_lit => (arg_tid == C(s_0(arg_tid), ...))`!
+// NOTE: `ec` is popped before calling this helper so newly interned terms live at the permanent SAT scope!
+function _expand_ctor(dt: *abi.DtState, arg_tid: u32, ctor_id: u32, tester_lit: u32): bool
+	local actx = dt.*.ast as *abi.AstContext
+	local bus = dt.*.bus as *abi.TheoryBus
+	local sctx = dt.*.sat as *abi.SatSolver
+	local cd = (actx.*.dt_ctors as *const abi.DtCtorDesc)[ctor_id]
+	local sd = (actx.*.dt_sorts as *const abi.DtSortDesc)[cd.dt_id]
+	local dt_sort = sd.sort_id
+	local sels = actx.*.dt_sels as *const abi.DtSelDesc
+	local k = cd.sels_len
+
+	local a = dt.*.alloc as *seg.SegAlloc
+	local args_ptr: *u8 = 0 as *u8
+	if k > 0 then
+		args_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		if (args_ptr as u64) == 0 then
+			dt.*.oom = 1
+			return false
+		end
+	end
+	defer seg.seg_free(a, args_ptr)
+	local args = args_ptr as *u32
+
+	local i: u32 = 0
+	while i < k do
+		local sel_id = cd.sels_off + i
+		local sel = sels[sel_id]
+		local one_arg: [1]u32
+		one_arg[0] = arg_tid
+		local stid = ast.mk_dt_apply(actx, abi.DT_OP_SEL, sel.field_sort, &one_arg[0], 1, sel_id)
+		if stid == abi.ID_NONE then
+			dt.*.oom = 1
+			return false
+		end
+		args[i] = stid
+		local u_sel = tbus.intern_term(bus, stid)
+		if u_sel == abi.ID_NONE then
+			dt.*.oom = 1
+			return false
+		end
+		if not _add_sel_rec(dt, stid, arg_tid, sel_id) then
+			return false
+		end
+		// Bridge Bool-sorted fresh selector into bus so SAT assigns it a truth value!
+		if sel.field_sort == actx.*.bool_sort then
+			if tbus.find_bool_atom(bus, u_sel) == abi.LIT_NONE then
+				local sv = sat.new_var(sctx)
+				if sv == abi.LIT_NONE then
+					dt.*.oom = 1
+					return false
+				end
+				if not tbus.register_bool_atom(bus, sv << 1, stid, u_sel) then
+					dt.*.oom = 1
+					return false
+				end
+			end
+		elseif (sel.field_sort < actx.*.sorts_len) and ((actx.*.sorts as *const abi.SortNode)[sel.field_sort].kind == abi.SORT_DATATYPE) then
+			// Only enqueue fresh selector term for splitting if its datatype sort is FINITE!
+			local f_dt = ast.find_dt_by_sort(actx, sel.field_sort)
+			if (f_dt ~= abi.ID_NONE) and ((actx.*.dt_sorts as *const abi.DtSortDesc)[f_dt].is_finite ~= 0) then
+				if not _add_dt_term(dt, stid) then
+					return false
+				end
+			end
+		end
+		i = i + 1
+	end
+
+	local c_tid = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, dt_sort, args as *const u32, k, ctor_id)
+	if c_tid == abi.ID_NONE then
+		dt.*.oom = 1
+		return false
+	end
+	local u_c = tbus.intern_term(bus, c_tid)
+	local u_arg = tbus.intern_term(bus, arg_tid)
+	if (u_c == abi.ID_NONE) or (u_arg == abi.ID_NONE) then
+		dt.*.oom = 1
+		return false
+	end
+	if not _add_ctor_term(dt, c_tid) then
+		return false
+	end
+	local eq_lit = _get_or_mk_eq_lit(dt, u_arg, u_c, arg_tid, c_tid)
+	if eq_lit == abi.LIT_NONE then
+		return false
+	end
+	local c2: [2]u32
+	c2[0] = tester_lit ^ 1
+	c2[1] = eq_lit
+	return _add_sat_clause(dt, &c2[0], 2)
+end
+
+// Emit exhaustiveness splitting clause `is-C0(tid) \/ ... \/ is-Cm(tid)` + pairwise mutex for `tid`!
+function _emit_split_for_term(dt: *abi.DtState, tid: u32): bool
+	local actx = dt.*.ast as *abi.AstContext
+	local sctx = dt.*.sat as *abi.SatSolver
+	local sid = (actx.*.terms as *const abi.TermNode)[tid].sort
+	local dt_id = ast.find_dt_by_sort(actx, sid)
+	if dt_id == abi.ID_NONE then
+		dt.*.oom = 1
+		return false
+	end
+	local sd = (actx.*.dt_sorts as *const abi.DtSortDesc)[dt_id]
+	local m = sd.ctors_len
+	if m == 0 then
+		dt.*.oom = 1
+		return false
+	end
+	if not _ensure_split_flags(dt, tid + 1) then
+		return false
+	end
+	local a = dt.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &dt.*.split_trail, &dt.*.split_trail_cap, dt.*.split_trail_len + 1, 4) then
+		dt.*.oom = 1
+		return false
+	end
+	local sf = dt.*.split_flags as *u8
+	sf[tid] = 1
+	local st = dt.*.split_trail as *u32
+	st[dt.*.split_trail_len] = tid
+	dt.*.split_trail_len = dt.*.split_trail_len + 1
+
+	local lits_ptr = seg.seg_alloc(a, (m as usize) * 4)
+	if (lits_ptr as u64) == 0 then
+		dt.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, lits_ptr)
+	local lits = lits_ptr as *u32
+
+	local bus = dt.*.bus as *abi.TheoryBus
+	local i: u32 = 0
+	while i < m do
+		local cid = sd.ctors_off + i
+		// Reuse existing tester lit for (tid, cid) if already registered in dt or bus!
+		local found_lit: u32 = abi.LIT_NONE
+		local trecs = dt.*.tester_recs as *const abi.DtTesterRec
+		local ti: u32 = 0
+		while ti < dt.*.tester_recs_len do
+			if (trecs[ti].arg_tid == tid) and (trecs[ti].ctor_id == cid) then
+				found_lit = trecs[ti].sat_lit
+				break
+			end
+			ti = ti + 1
+		end
+		if found_lit == abi.LIT_NONE then
+			local one_arg: [1]u32
+			one_arg[0] = tid
+			local t_tid = ast.mk_dt_apply(actx, abi.DT_OP_TESTER, actx.*.bool_sort, &one_arg[0], 1, cid)
+			if t_tid == abi.ID_NONE then
+				dt.*.oom = 1
+				return false
+			end
+			local u_t = tbus.intern_term(bus, t_tid)
+			if u_t == abi.ID_NONE then
+				dt.*.oom = 1
+				return false
+			end
+			found_lit = tbus.find_bool_atom(bus, u_t)
+			if found_lit == abi.LIT_NONE then
+				local sv = sat.new_var(sctx)
+				if sv == abi.LIT_NONE then
+					dt.*.oom = 1
+					return false
+				end
+				found_lit = sv << 1
+				if not tbus.register_bool_atom(bus, found_lit, t_tid, u_t) then
+					dt.*.oom = 1
+					return false
+				end
+			end
+			if not _add_tester_rec(dt, t_tid, tid, cid, found_lit) then
+				return false
+			end
+		end
+		lits[i] = found_lit
+		i = i + 1
+	end
+
+	// Exhaustiveness clause: lits[0] \/ ... \/ lits[m-1]
+	if not _add_sat_clause(dt, lits as *const u32, m) then
+		return false
+	end
+	// Pairwise mutual exclusion: ~lits[i] \/ ~lits[j]
+	local c2: [2]u32
+	i = 0
+	while i < m do
+		local j = i + 1
+		while j < m do
+			c2[0] = lits[i] ^ 1
+			c2[1] = lits[j] ^ 1
+			if not _add_sat_clause(dt, &c2[0], 2) then
+				return false
+			end
+			j = j + 1
+		end
+		i = i + 1
+	end
+	return true
+end
+
+// ============================================================================
+// Iterative DFS Acyclicity (Occurs-Check) with Minimal EUF Cycle Explanation
+// ============================================================================
+
+function _check_acyclicity(dt: *abi.DtState, rep_ctor: *const u32, n_nodes: u32): u32
+	local a = dt.*.alloc as *seg.SegAlloc
+	local actx = dt.*.ast as *const abi.AstContext
+	local bus = dt.*.bus as *abi.TheoryBus
+	local ec = bus.*.euf as *abi.EufSolver
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local sorts = actx.*.sorts as *const abi.SortNode
+
+	local col_ptr = seg.seg_alloc(a, n_nodes as usize)
+	local p_root_ptr = seg.seg_alloc(a, (n_nodes as usize) * 4)
+	local p_arg_ptr = seg.seg_alloc(a, (n_nodes as usize) * 4)
+	if ((col_ptr as u64) == 0) or ((p_root_ptr as u64) == 0) or ((p_arg_ptr as u64) == 0) then
+		seg.seg_free(a, col_ptr)
+		seg.seg_free(a, p_root_ptr)
+		seg.seg_free(a, p_arg_ptr)
+		dt.*.oom = 1
+		return abi.DT_ERR
+	end
+	_zero(col_ptr, n_nodes as usize)
+	defer seg.seg_free(a, col_ptr)
+	defer seg.seg_free(a, p_root_ptr)
+	defer seg.seg_free(a, p_arg_ptr)
+	local col = col_ptr as *u8
+	local p_root = p_root_ptr as *u32
+	local p_arg = p_arg_ptr as *u32
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		dt.*.oom = 1
+		return abi.DT_ERR
+	end
+	defer seg.seg_free(a, stk_ptr)
+
+	local start: u32 = 0
+	while start < n_nodes do
+		if (rep_ctor[start] == abi.ID_NONE) or (col[start] ~= 0) then
+			start = start + 1
+			continue
+		end
+		local stk = stk_ptr as *u32
+		stk[0] = start
+		stk[1] = 0
+		local stk_len: u32 = 1
+		col[start] = 1
+		p_root[start] = abi.ID_NONE
+		p_arg[start] = abi.ID_NONE
+
+		while stk_len > 0 do
+			stk = stk_ptr as *u32
+			local top = stk_len - 1
+			local u_r = stk[top * 2]
+			local k = stk[top * 2 + 1]
+			local c_tid = rep_ctor[u_r]
+			local c_nd = terms[c_tid]
+			if k >= c_nd.args_len then
+				col[u_r] = 2
+				stk_len = top
+				continue
+			end
+			stk[top * 2 + 1] = k + 1
+			local child_tid = targs[c_nd.args_off + k]
+			local csort = terms[child_tid].sort
+			if (csort >= actx.*.sorts_len) or (sorts[csort].kind ~= abi.SORT_DATATYPE) then
+				continue
+			end
+			local uc = euf.lookup_term(ec, child_tid)
+			if uc == abi.ID_NONE then
+				continue
+			end
+			local v_r = euf.find(ec, uc)
+			if rep_ctor[v_r] == abi.ID_NONE then
+				continue
+			end
+			if col[v_r] == 1 then
+				// CYCLE DETECTED: v_r ->* u_r -> v_r!
+				// Explain every equality `child_tid == rep_ctor[target]` around the cycle!
+				dt.*.lemma_len = 0
+				local u_rep_v = euf.lookup_term(ec, rep_ctor[v_r])
+				if uc ~= u_rep_v then
+					if not euf.explain(ec, uc, u_rep_v, &dt.*.lemma, &dt.*.lemma_len, &dt.*.lemma_cap) then
+						dt.*.oom = 1
+						return abi.DT_ERR
+					end
+				end
+				local cur = u_r
+				while cur ~= v_r do
+					local pr = p_root[cur]
+					local pa = p_arg[cur]
+					local u_pa = euf.lookup_term(ec, pa)
+					local u_rc = euf.lookup_term(ec, rep_ctor[cur])
+					if u_pa ~= u_rc then
+						if not euf.explain(ec, u_pa, u_rc, &dt.*.lemma, &dt.*.lemma_len, &dt.*.lemma_cap) then
+							dt.*.oom = 1
+							return abi.DT_ERR
+						end
+					end
+					cur = pr
+				end
+				local larr = dt.*.lemma as *u32
+				local li: u32 = 0
+				while li < dt.*.lemma_len do
+					larr[li] = larr[li] ^ 1
+					li = li + 1
+				end
+				if not _add_sat_clause(dt, larr as *const u32, dt.*.lemma_len) then
+					return abi.DT_ERR
+				end
+				return abi.DT_CONFLICT
+			elseif col[v_r] == 0 then
+				if (stk_len + 1) > stk_cap then
+					local ncap = stk_cap * 2
+					local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+					if (np as u64) == 0 then
+						dt.*.oom = 1
+						return abi.DT_ERR
+					end
+					stk_ptr = np
+					stk_cap = ncap
+					stk = stk_ptr as *u32
+				end
+				col[v_r] = 1
+				p_root[v_r] = u_r
+				p_arg[v_r] = child_tid
+				stk[stk_len * 2] = v_r
+				stk[stk_len * 2 + 1] = 0
+				stk_len = stk_len + 1
+			end
+		end
+		start = start + 1
+	end
+	return abi.DT_SAT
+end
+
+// ============================================================================
+// Hash-Consed Ground DT Model Value Pool & Model Builder
+// ============================================================================
+
+function _vp_hash(ctor_id: u32, args: *const u64, len: u32): u64
+	local h = hsh.mix_u64(((ctor_id as u64) << 32) | (len as u64))
+	local i: u32 = 0
+	while i < len do
+		h = hsh.combine(h, hsh.mix_u64(args[i]))
+		i = i + 1
+	end
+	return h
+end
+
+function _vp_rehash(vp: *ValPool, new_cap: u32): bool
+	local a = vp.*.alloc as *seg.SegAlloc
+	local np = seg.seg_alloc(a, (new_cap as usize) * 4)
+	if (np as u64) == 0 then
+		vp.*.oom = 1
+		return false
+	end
+	_zero(np, (new_cap as usize) * 4)
+	seg.seg_free(a, vp.*.ht as *u8)
+	vp.*.ht = np as u64
+	vp.*.ht_cap = new_cap
+	local ht = np as *u32
+	local mask = (new_cap - 1) as u64
+	local nodes = vp.*.nodes as *const abi.DtValNode
+	local args = vp.*.args as *const u64
+	local i: u32 = 0
+	while i < vp.*.nodes_len do
+		local nd = nodes[i]
+		local h = _vp_hash(nd.ctor_id, &args[nd.args_off], nd.args_len)
+		local b = (h & mask) as u32
+		while ht[b] ~= 0 do
+			b = (b + 1) & (new_cap - 1)
+		end
+		ht[b] = i + 1
+		i = i + 1
+	end
+	return true
+end
+
+function _vp_intern(vp: *ValPool, ctor_id: u32, sort_id: u32, args: *const u64, len: u32): u64
+	if vp.*.oom ~= 0 then
+		return VAL_NONE
+	end
+	if vp.*.ht_cap == 0 then
+		if not _vp_rehash(vp, 64) then
+			return VAL_NONE
+		end
+	elseif ((vp.*.nodes_len + 1) * 2) > vp.*.ht_cap then
+		if not _vp_rehash(vp, vp.*.ht_cap * 2) then
+			return VAL_NONE
+		end
+	end
+	local ht = vp.*.ht as *u32
+	local mask = (vp.*.ht_cap - 1) as u64
+	local nodes = vp.*.nodes as *const abi.DtValNode
+	local pargs = vp.*.args as *const u64
+	local h = _vp_hash(ctor_id, args, len)
+	local b = (h & mask) as u32
+	while ht[b] ~= 0 do
+		local idx = ht[b] - 1
+		local nd = nodes[idx]
+		if (nd.ctor_id == ctor_id) and (nd.args_len == len) and (nd.sort_id == sort_id) then
+			local eq = true
+			local k: u32 = 0
+			while k < len do
+				if pargs[nd.args_off + k] ~= args[k] then
+					eq = false
+					break
+				end
+				k = k + 1
+			end
+			if eq then
+				return idx as u64
+			end
+		end
+		b = (b + 1) & (vp.*.ht_cap - 1)
+	end
+
+	local a = vp.*.alloc as *seg.SegAlloc
+	if len > 0 then
+		if not _grow_arr(a, &vp.*.args, &vp.*.args_cap, vp.*.args_len + len, 8) then
+			vp.*.oom = 1
+			return VAL_NONE
+		end
+	end
+	if not _grow_arr(a, &vp.*.nodes, &vp.*.nodes_cap, vp.*.nodes_len + 1, sizeof(abi.DtValNode)) then
+		vp.*.oom = 1
+		return VAL_NONE
+	end
+	local aoff = vp.*.args_len
+	if len > 0 then
+		local dst_a = vp.*.args as *u64
+		local k: u32 = 0
+		while k < len do
+			dst_a[aoff + k] = args[k]
+			k = k + 1
+		end
+		vp.*.args_len = aoff + len
+	end
+	local nidx = vp.*.nodes_len
+	local dst_n = vp.*.nodes as *abi.DtValNode
+	dst_n[nidx].ctor_id = ctor_id
+	dst_n[nidx].args_off = aoff
+	dst_n[nidx].args_len = len
+	dst_n[nidx].sort_id = sort_id
+	vp.*.nodes_len = nidx + 1
+	ht[b] = nidx + 1
+	return nidx as u64
+end
+
+// Build a guaranteed-fresh ground value for an unexpanded infinite DT sort `dt_id`:
+//   - Case A (reaches a SORT_UNINTERP sort): constructs a tree using a fresh unused `next_u_val[u_sort]++`!
+//   - Case B (reaches a DT cycle `dt_id ->* cyc_dt ->+ cyc_dt`): wraps around the cycle `target_h` times!
+function _mk_fresh_inf_val(actx: *const abi.AstContext, vp: *ValPool, base_val: *const u64, next_u_val: *u64, dt_id: u32, target_h: u32): u64
+	local a = vp.*.alloc as *seg.SegAlloc
+	local n_dts = actx.*.dt_sorts_len
+	local dts = actx.*.dt_sorts as *const abi.DtSortDesc
+	local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+	local sels = actx.*.dt_sels as *const abi.DtSelDesc
+	local sorts = actx.*.sorts as *const abi.SortNode
+
+	// BFS from dt_id over datatype fields to find either:
+	//   (1) a path to any SORT_UNINTERP field, OR
+	//   (2) a cycle `d_cyc ->+ d_cyc` reachable from dt_id!
+	local par_dt_ptr = seg.seg_alloc(a, (n_dts as usize) * 4)
+	local par_ctor_ptr = seg.seg_alloc(a, (n_dts as usize) * 4)
+	local par_fidx_ptr = seg.seg_alloc(a, (n_dts as usize) * 4)
+	local vis_ptr = seg.seg_alloc(a, n_dts as usize)
+	local q_ptr = seg.seg_alloc(a, (n_dts as usize) * 4)
+	if ((par_dt_ptr as u64) == 0) or ((par_ctor_ptr as u64) == 0) or ((par_fidx_ptr as u64) == 0) or ((vis_ptr as u64) == 0) or ((q_ptr as u64) == 0) then
+		seg.seg_free(a, par_dt_ptr)
+		seg.seg_free(a, par_ctor_ptr)
+		seg.seg_free(a, par_fidx_ptr)
+		seg.seg_free(a, vis_ptr)
+		seg.seg_free(a, q_ptr)
+		vp.*.oom = 1
+		return VAL_NONE
+	end
+	_zero(vis_ptr, n_dts as usize)
+	defer seg.seg_free(a, par_dt_ptr)
+	defer seg.seg_free(a, par_ctor_ptr)
+	defer seg.seg_free(a, par_fidx_ptr)
+	defer seg.seg_free(a, vis_ptr)
+	defer seg.seg_free(a, q_ptr)
+
+	local par_dt = par_dt_ptr as *u32
+	local par_ctor = par_ctor_ptr as *u32
+	local par_fidx = par_fidx_ptr as *u32
+	local vis = vis_ptr as *u8
+	local q = q_ptr as *u32
+
+	vis[dt_id] = 1
+	par_dt[dt_id] = abi.ID_NONE
+	q[0] = dt_id
+	local qh: u32 = 0
+	local qt: u32 = 1
+
+	local found_u_dt: u32 = abi.ID_NONE
+	local found_u_ctor: u32 = abi.ID_NONE
+	local found_u_fidx: u32 = 0
+	local found_u_sort: u32 = 0
+
+	while qh < qt do
+		local d = q[qh]
+		qh = qh + 1
+		local sd = dts[d]
+		local ci: u32 = 0
+		while ci < sd.ctors_len do
+			local cid = sd.ctors_off + ci
+			local cd = ctors[cid]
+			local fi: u32 = 0
+			while fi < cd.sels_len do
+				local fs = sels[cd.sels_off + fi].field_sort
+				if fs < actx.*.sorts_len then
+					local fk = sorts[fs].kind
+					if fk == abi.SORT_UNINTERP then
+						found_u_dt = d
+						found_u_ctor = cid
+						found_u_fidx = fi
+						found_u_sort = fs
+						break
+					elseif fk == abi.SORT_DATATYPE then
+						local fd = ast.find_dt_by_sort(actx, fs)
+						if (fd ~= abi.ID_NONE) and (vis[fd] == 0) then
+							vis[fd] = 1
+							par_dt[fd] = d
+							par_ctor[fd] = cid
+							par_fidx[fd] = fi
+							q[qt] = fd
+							qt = qt + 1
+						end
+					end
+				end
+				fi = fi + 1
+			end
+			if found_u_dt ~= abi.ID_NONE then
+				break
+			end
+			ci = ci + 1
+		end
+		if found_u_dt ~= abi.ID_NONE then
+			break
+		end
+	end
+
+	// Helper buffer for building constructor args
+	local max_ar: u32 = 8
+	local c_idx: u32 = 0
+	while c_idx < actx.*.dt_ctors_len do
+		if ctors[c_idx].sels_len > max_ar then
+			max_ar = ctors[c_idx].sels_len
+		end
+		c_idx = c_idx + 1
+	end
+	local abuf_ptr = seg.seg_alloc(a, (max_ar as usize) * 8)
+	if (abuf_ptr as u64) == 0 then
+		vp.*.oom = 1
+		return VAL_NONE
+	end
+	defer seg.seg_free(a, abuf_ptr)
+	local abuf = abuf_ptr as *u64
+
+	// Case A: fresh SORT_UNINTERP leaf!
+	if found_u_dt ~= abi.ID_NONE then
+		local fresh_u = next_u_val[found_u_sort]
+		next_u_val[found_u_sort] = fresh_u + 1
+		local cd = ctors[found_u_ctor]
+		local fi: u32 = 0
+		while fi < cd.sels_len do
+			if fi == found_u_fidx then
+				abuf[fi] = fresh_u
+			else
+				local fs = sels[cd.sels_off + fi].field_sort
+				if sorts[fs].kind == abi.SORT_DATATYPE then
+					abuf[fi] = base_val[ast.find_dt_by_sort(actx, fs)]
+				else
+					abuf[fi] = 0
+				end
+			end
+			fi = fi + 1
+		end
+		local cur_val = _vp_intern(vp, found_u_ctor, dts[found_u_dt].sort_id, abuf as *const u64, cd.sels_len)
+		if cur_val == VAL_NONE then
+			return VAL_NONE
+		end
+		// Wrap back up along par_dt chain to dt_id!
+		local cur_d = found_u_dt
+		while cur_d ~= dt_id do
+			local pd = par_dt[cur_d]
+			local pc = par_ctor[cur_d]
+			local pf = par_fidx[cur_d]
+			local pcd = ctors[pc]
+			fi = 0
+			while fi < pcd.sels_len do
+				if fi == pf then
+					abuf[fi] = cur_val
+				else
+					local fs = sels[pcd.sels_off + fi].field_sort
+					if sorts[fs].kind == abi.SORT_DATATYPE then
+						abuf[fi] = base_val[ast.find_dt_by_sort(actx, fs)]
+					else
+						abuf[fi] = 0
+					end
+				end
+				fi = fi + 1
+			end
+			cur_val = _vp_intern(vp, pc, dts[pd].sort_id, abuf as *const u64, pcd.sels_len)
+			if cur_val == VAL_NONE then
+				return VAL_NONE
+			end
+			cur_d = pd
+		end
+		return cur_val
+	end
+
+	// Case B: recursive DT cycle reachable from dt_id!
+	// Find any visited node `c_start` that has a path back to itself (BFS from each visited node).
+	local cyc_node: u32 = abi.ID_NONE
+	local cyc_par_ptr = seg.seg_alloc(a, (n_dts as usize) * 4)
+	local cyc_ctor_ptr = seg.seg_alloc(a, (n_dts as usize) * 4)
+	local cyc_fidx_ptr = seg.seg_alloc(a, (n_dts as usize) * 4)
+	local cvis_ptr = seg.seg_alloc(a, n_dts as usize)
+	local cq_ptr = seg.seg_alloc(a, (n_dts as usize) * 4)
+	if ((cyc_par_ptr as u64) == 0) or ((cyc_ctor_ptr as u64) == 0) or ((cyc_fidx_ptr as u64) == 0) or ((cvis_ptr as u64) == 0) or ((cq_ptr as u64) == 0) then
+		seg.seg_free(a, cyc_par_ptr)
+		seg.seg_free(a, cyc_ctor_ptr)
+		seg.seg_free(a, cyc_fidx_ptr)
+		seg.seg_free(a, cvis_ptr)
+		seg.seg_free(a, cq_ptr)
+		vp.*.oom = 1
+		return VAL_NONE
+	end
+	defer seg.seg_free(a, cyc_par_ptr)
+	defer seg.seg_free(a, cyc_ctor_ptr)
+	defer seg.seg_free(a, cyc_fidx_ptr)
+	defer seg.seg_free(a, cvis_ptr)
+	defer seg.seg_free(a, cq_ptr)
+
+	local cyc_par = cyc_par_ptr as *u32
+	local cyc_ctor = cyc_ctor_ptr as *u32
+	local cyc_fidx = cyc_fidx_ptr as *u32
+	local cvis = cvis_ptr as *u8
+	local cq = cq_ptr as *u32
+
+	local vi: u32 = 0
+	while vi < qt do
+		local cand = q[vi]
+		_zero(cvis_ptr, n_dts as usize)
+		local cqh: u32 = 0
+		local cqt: u32 = 0
+		// Seed direct outgoing DT edges from `cand`
+		local csd = dts[cand]
+		local ci: u32 = 0
+		while ci < csd.ctors_len do
+			local cid = csd.ctors_off + ci
+			local cd = ctors[cid]
+			local fi: u32 = 0
+			while fi < cd.sels_len do
+				local fs = sels[cd.sels_off + fi].field_sort
+				if (fs < actx.*.sorts_len) and (sorts[fs].kind == abi.SORT_DATATYPE) then
+					local fd = ast.find_dt_by_sort(actx, fs)
+					if (fd ~= abi.ID_NONE) and (cvis[fd] == 0) then
+						cvis[fd] = 1
+						cyc_par[fd] = cand
+						cyc_ctor[fd] = cid
+						cyc_fidx[fd] = fi
+						cq[cqt] = fd
+						cqt = cqt + 1
+					end
+				end
+				fi = fi + 1
+			end
+			ci = ci + 1
+		end
+		while (cqh < cqt) and (cvis[cand] == 0) do
+			local d = cq[cqh]
+			cqh = cqh + 1
+			local dsd = dts[d]
+			ci = 0
+			while ci < dsd.ctors_len do
+				local cid = dsd.ctors_off + ci
+				local cd = ctors[cid]
+				local fi: u32 = 0
+				while fi < cd.sels_len do
+					local fs = sels[cd.sels_off + fi].field_sort
+					if (fs < actx.*.sorts_len) and (sorts[fs].kind == abi.SORT_DATATYPE) then
+						local fd = ast.find_dt_by_sort(actx, fs)
+						if (fd ~= abi.ID_NONE) and (cvis[fd] == 0) then
+							cvis[fd] = 1
+							cyc_par[fd] = d
+							cyc_ctor[fd] = cid
+							cyc_fidx[fd] = fi
+							cq[cqt] = fd
+							cqt = cqt + 1
+						end
+					end
+					fi = fi + 1
+				end
+				ci = ci + 1
+			end
+		end
+		if cvis[cand] ~= 0 then
+			cyc_node = cand
+			break
+		end
+		vi = vi + 1
+	end
+	if cyc_node == abi.ID_NONE then
+		return VAL_NONE
+	end
+
+	// Start with base_val[cyc_node] and pump around cycle `target_h` times!
+	local cur_val = base_val[cyc_node]
+	local step: u32 = 0
+	while step < target_h do
+		local cur_d = cyc_node
+		while true do
+			local pd = cyc_par[cur_d]
+			local pc = cyc_ctor[cur_d]
+			local pf = cyc_fidx[cur_d]
+			local pcd = ctors[pc]
+			local fi: u32 = 0
+			while fi < pcd.sels_len do
+				if fi == pf then
+					abuf[fi] = cur_val
+				else
+					local fs = sels[pcd.sels_off + fi].field_sort
+					if sorts[fs].kind == abi.SORT_DATATYPE then
+						abuf[fi] = base_val[ast.find_dt_by_sort(actx, fs)]
+					else
+						abuf[fi] = 0
+					end
+				end
+				fi = fi + 1
+			end
+			cur_val = _vp_intern(vp, pc, dts[pd].sort_id, abuf as *const u64, pcd.sels_len)
+			if cur_val == VAL_NONE then
+				return VAL_NONE
+			end
+			cur_d = pd
+			if cur_d == cyc_node then
+				break
+			end
+		end
+		step = step + 1
+	end
+
+	// Wrap back up from cyc_node to dt_id along par_dt!
+	local cur_d = cyc_node
+	while cur_d ~= dt_id do
+		local pd = par_dt[cur_d]
+		local pc = par_ctor[cur_d]
+		local pf = par_fidx[cur_d]
+		local pcd = ctors[pc]
+		local fi: u32 = 0
+		while fi < pcd.sels_len do
+			if fi == pf then
+				abuf[fi] = cur_val
+			else
+				local fs = sels[pcd.sels_off + fi].field_sort
+				if sorts[fs].kind == abi.SORT_DATATYPE then
+					abuf[fi] = base_val[ast.find_dt_by_sort(actx, fs)]
+				else
+					abuf[fi] = 0
+				end
+			end
+			fi = fi + 1
+		end
+		cur_val = _vp_intern(vp, pc, dts[pd].sort_id, abuf as *const u64, pcd.sels_len)
+		if cur_val == VAL_NONE then
+			return VAL_NONE
+		end
+		cur_d = pd
+	end
+	return cur_val
+end
+
+function _append_extra_app(dt: *abi.DtState, sym: u32, ret_code: u32, args: *const u64, args_len: u32, val: u64): bool
+	local a = dt.*.alloc as *seg.SegAlloc
+	if args_len > 0 then
+		if not _grow_arr(a, &dt.*.extra_args, &dt.*.extra_args_cap, dt.*.extra_args_len + args_len, 8) then
+			dt.*.oom = 1
+			return false
+		end
+	end
+	if not _grow_arr(a, &dt.*.extra_apps, &dt.*.extra_apps_cap, dt.*.extra_apps_len + 1, sizeof(abi.UfAppEntry)) then
+		dt.*.oom = 1
+		return false
+	end
+	local aoff = dt.*.extra_args_len
+	if args_len > 0 then
+		local dst_a = dt.*.extra_args as *u64
+		local k: u32 = 0
+		while k < args_len do
+			dst_a[aoff + k] = args[k]
+			k = k + 1
+		end
+		dt.*.extra_args_len = aoff + args_len
+	end
+	local dst = dt.*.extra_apps as *abi.UfAppEntry
+	local idx = dt.*.extra_apps_len
+	dst[idx].sym = sym
+	dst[idx].ret_is_bool = ret_code
+	dst[idx].args_off = aoff
+	dst[idx].args_len = args_len
+	dst[idx].val = val
+	dt.*.extra_apps_len = idx + 1
+	return true
+end
+
+// Build complete canonical ground-tree model for QF_UFDT on fixed point!
+function _build_dt_model(dt: *abi.DtState, rep_ctor: *const u32, n_nodes: u32, term_to_lit: *const u32, ttl_cap: u32): bool
+	invalidate_model(dt)
+	local a = dt.*.alloc as *seg.SegAlloc
+	local actx = dt.*.ast as *const abi.AstContext
+	local bus = dt.*.bus as *abi.TheoryBus
+	local ec = bus.*.euf as *const abi.EufSolver
+	local sctx = dt.*.sat as *const abi.SatSolver
+	local svals = sat.model_ptr(sctx)
+	local nsv = sctx.*.num_vars
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local dts = actx.*.dt_sorts as *const abi.DtSortDesc
+	local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+	local sels = actx.*.dt_sels as *const abi.DtSelDesc
+	local e2t = ec.*.euf_to_term as *const u32
+
+	local vp: ValPool
+	_zero(&vp as *u8, sizeof(ValPool))
+	vp.alloc = a as u64
+	vp.nodes = dt.*.val_nodes
+	vp.nodes_cap = dt.*.val_nodes_cap
+	vp.args = dt.*.val_args
+	vp.args_cap = dt.*.val_args_cap
+	defer seg.seg_free(a, vp.ht as *u8)
+
+	local n_dts = actx.*.dt_sorts_len
+	local n_sorts = actx.*.sorts_len
+	local base_ptr: *u8 = 0 as *u8
+	if n_dts > 0 then
+		base_ptr = seg.seg_alloc(a, (n_dts as usize) * 8)
+		if (base_ptr as u64) == 0 then
+			dt.*.oom = 1
+			return false
+		end
+	end
+	defer seg.seg_free(a, base_ptr)
+	local base_val = base_ptr as *u64
+	local di: u32 = 0
+	while di < n_dts do
+		base_val[di] = VAL_NONE
+		di = di + 1
+	end
+
+	// Compute max constructor arity for scratch arg array
+	local max_ar: u32 = 8
+	local ci: u32 = 0
+	while ci < actx.*.dt_ctors_len do
+		if ctors[ci].sels_len > max_ar then
+			max_ar = ctors[ci].sels_len
+		end
+		ci = ci + 1
+	end
+	local ti_m: u32 = 0
+	while ti_m < actx.*.terms_len do
+		if terms[ti_m].args_len > max_ar then
+			max_ar = terms[ti_m].args_len
+		end
+		ti_m = ti_m + 1
+	end
+	local abuf_ptr = seg.seg_alloc(a, (max_ar as usize) * 8)
+	if (abuf_ptr as u64) == 0 then
+		dt.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, abuf_ptr)
+	local abuf = abuf_ptr as *u64
+
+	// Step 1: Build base_val[d] bottom-up by rank for every datatype!
+	local round: u32 = 0
+	while round <= n_dts do
+		local changed = false
+		di = 0
+		while di < n_dts do
+			if (base_val[di] == VAL_NONE) and (dts[di].is_finite <= 1) then
+				local bc = dts[di].base_ctor
+				if bc ~= abi.ID_NONE then
+					local cd = ctors[bc]
+					local ready = true
+					local fi: u32 = 0
+					while fi < cd.sels_len do
+						local fs = sels[cd.sels_off + fi].field_sort
+						if sorts[fs].kind == abi.SORT_DATATYPE then
+							local fd = ast.find_dt_by_sort(actx, fs)
+							if (fd == abi.ID_NONE) or (base_val[fd] == VAL_NONE) then
+								ready = false
+								break
+							end
+							abuf[fi] = base_val[fd]
+						else
+							abuf[fi] = 0
+						end
+						fi = fi + 1
+					end
+					if ready then
+						local v = _vp_intern(&vp, bc, dts[di].sort_id, abuf as *const u64, cd.sels_len)
+						if v == VAL_NONE then
+							dt.*.val_nodes = vp.nodes
+							dt.*.val_nodes_cap = vp.nodes_cap
+							dt.*.val_args = vp.args
+							dt.*.val_args_cap = vp.args_cap
+							dt.*.oom = 1
+							return false
+						end
+						base_val[di] = v
+						changed = true
+					end
+				end
+			end
+			di = di + 1
+		end
+		if not changed then
+			break
+		end
+		round = round + 1
+	end
+
+	// Step 2: Assign concrete values to Bool & Uninterp e-class roots!
+	local rval_ptr = seg.seg_alloc(a, (n_nodes as usize) * 8)
+	local next_u_ptr = seg.seg_alloc(a, (n_sorts as usize) * 8)
+	local rsort_ptr = seg.seg_alloc(a, (n_nodes as usize) * 4)
+	if ((rval_ptr as u64) == 0) or ((next_u_ptr as u64) == 0) or ((rsort_ptr as u64) == 0) then
+		seg.seg_free(a, rval_ptr)
+		seg.seg_free(a, next_u_ptr)
+		seg.seg_free(a, rsort_ptr)
+		dt.*.val_nodes = vp.nodes
+		dt.*.val_nodes_cap = vp.nodes_cap
+		dt.*.val_args = vp.args
+		dt.*.val_args_cap = vp.args_cap
+		dt.*.oom = 1
+		return false
+	end
+	_zero(next_u_ptr, (n_sorts as usize) * 8)
+	defer seg.seg_free(a, rval_ptr)
+	defer seg.seg_free(a, next_u_ptr)
+	defer seg.seg_free(a, rsort_ptr)
+	local rval = rval_ptr as *u64
+	local next_u = next_u_ptr as *u64
+	local rsort = rsort_ptr as *u32
+
+	local r: u32 = 0
+	while r < n_nodes do
+		rval[r] = VAL_NONE
+		rsort[r] = abi.ID_NONE
+		r = r + 1
+	end
+	// Populate representative sort per root
+	r = 0
+	while r < n_nodes do
+		local tid = e2t[r]
+		if tid < actx.*.terms_len then
+			local rt = euf.find(ec, r)
+			if rsort[rt] == abi.ID_NONE then
+				rsort[rt] = terms[tid].sort
+			end
+		end
+		r = r + 1
+	end
+
+	local rt_true = euf.find(ec, ec.*.true_node)
+	local rt_false = euf.find(ec, ec.*.false_node)
+	rval[rt_true] = 1
+	rval[rt_false] = 0
+
+	r = 0
+	while r < n_nodes do
+		if (euf.find(ec, r) == r) and (rval[r] == VAL_NONE) and (rsort[r] < n_sorts) then
+			local sk = sorts[rsort[r]].kind
+			if sk == abi.SORT_BOOL then
+				rval[r] = 0
+			elseif sk == abi.SORT_UNINTERP then
+				local nv = next_u[rsort[r]]
+				rval[r] = nv
+				next_u[rsort[r]] = nv + 1
+			end
+		end
+		r = r + 1
+	end
+
+	// Step 3: Assign guaranteed-distinct ground values to UNEXPANDED infinite DT e-class roots!
+	// Count constructed e-classes `ctor_cnt`; stride = `ctor_cnt + 2` guarantees every unexpanded root
+	// at `k * stride` is strictly separated from every constructed e-class AND every other unexpanded root!
+	local ctor_cnt: u32 = 0
+	r = 0
+	while r < n_nodes do
+		if (euf.find(ec, r) == r) and (rep_ctor[r] ~= abi.ID_NONE) then
+			ctor_cnt = ctor_cnt + 1
+		end
+		r = r + 1
+	end
+	local step_h: u32 = ctor_cnt + 2
+	local extra_h: u32 = step_h
+	r = 0
+	while r < n_nodes do
+		if (euf.find(ec, r) == r) and (rval[r] == VAL_NONE) and (rsort[r] < n_sorts) and (sorts[rsort[r]].kind == abi.SORT_DATATYPE) then
+			if rep_ctor[r] == abi.ID_NONE then
+				local dt_id = ast.find_dt_by_sort(actx, rsort[r])
+				if dt_id == abi.ID_NONE then
+					// Orphaned EUF node from a popped inner declare-datatype: skip cleanly!
+					r = r + 1
+					continue
+				end
+				if dts[dt_id].is_finite == 1 then
+					// Orphaned finite-DT e-class from a popped scope (all active finite-DT terms were split!)
+					rval[r] = base_val[dt_id]
+				elseif dts[dt_id].is_finite == 0 then
+					local fv = _mk_fresh_inf_val(actx, &vp, base_val as *const u64, next_u, dt_id, extra_h)
+					if fv == VAL_NONE then
+						dt.*.val_nodes = vp.nodes
+						dt.*.val_nodes_cap = vp.nodes_cap
+						dt.*.val_args = vp.args
+						dt.*.val_args_cap = vp.args_cap
+						return false
+					end
+					rval[r] = fv
+					extra_h = extra_h + step_h
+				end
+			end
+		end
+		r = r + 1
+	end
+
+	// Step 4: Bottom-up topological evaluation of all CONSTRUCTED DT e-classes!
+	// (Guaranteed acyclic by Check 5, so iterative post-order DFS always finishes!)
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		dt.*.val_nodes = vp.nodes
+		dt.*.val_nodes_cap = vp.nodes_cap
+		dt.*.val_args = vp.args
+		dt.*.val_args_cap = vp.args_cap
+		dt.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+
+	r = 0
+	while r < n_nodes do
+		if (euf.find(ec, r) == r) and (rval[r] == VAL_NONE) and (rep_ctor[r] ~= abi.ID_NONE) then
+			local stk = stk_ptr as *u32
+			stk[0] = r
+			stk[1] = 0
+			local stk_len: u32 = 1
+			while stk_len > 0 do
+				stk = stk_ptr as *u32
+				local top = stk_len - 1
+				local cur = stk[top * 2]
+				local stg = stk[top * 2 + 1]
+				if rval[cur] ~= VAL_NONE then
+					stk_len = top
+					continue
+				end
+				local c_tid = rep_ctor[cur]
+				local c_nd = terms[c_tid]
+				if stg == 0 then
+					stk[top * 2 + 1] = 1
+					local fi: u32 = 0
+					while fi < c_nd.args_len do
+						local ch_tid = targs[c_nd.args_off + fi]
+						local uch = euf.lookup_term(ec, ch_tid)
+						if uch ~= abi.ID_NONE then
+							local chr = euf.find(ec, uch)
+							if rval[chr] == VAL_NONE then
+								if rep_ctor[chr] == abi.ID_NONE then
+									dt.*.val_nodes = vp.nodes
+									dt.*.val_nodes_cap = vp.nodes_cap
+									dt.*.val_args = vp.args
+									dt.*.val_args_cap = vp.args_cap
+									return false
+								end
+								if (stk_len + 1) > stk_cap then
+									local ncap = stk_cap * 2
+									local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+									if (np as u64) == 0 then
+										dt.*.val_nodes = vp.nodes
+										dt.*.val_nodes_cap = vp.nodes_cap
+										dt.*.val_args = vp.args
+										dt.*.val_args_cap = vp.args_cap
+										dt.*.oom = 1
+										return false
+									end
+									stk_ptr = np
+									stk_cap = ncap
+									stk = stk_ptr as *u32
+								end
+								stk[stk_len * 2] = chr
+								stk[stk_len * 2 + 1] = 0
+								stk_len = stk_len + 1
+							end
+						end
+						fi = fi + 1
+					end
+				else
+					local fi: u32 = 0
+					while fi < c_nd.args_len do
+						local ch_tid = targs[c_nd.args_off + fi]
+						local uch = euf.lookup_term(ec, ch_tid)
+						local vch: u64 = 0
+						if uch ~= abi.ID_NONE then
+							local chr = euf.find(ec, uch)
+							if rval[chr] ~= VAL_NONE then
+								vch = rval[chr]
+							end
+						elseif (ch_tid < ttl_cap) and (term_to_lit[ch_tid] ~= abi.LIT_NONE) then
+							if _lit_is_true(svals, nsv, term_to_lit[ch_tid]) then
+								vch = 1
+							end
+						end
+						abuf[fi] = vch
+						fi = fi + 1
+					end
+					local gv = _vp_intern(&vp, c_nd.aux2, c_nd.sort, abuf as *const u64, c_nd.args_len)
+					if gv == VAL_NONE then
+						dt.*.val_nodes = vp.nodes
+						dt.*.val_nodes_cap = vp.nodes_cap
+						dt.*.val_args = vp.args
+						dt.*.val_args_cap = vp.args_cap
+						return false
+					end
+					rval[cur] = gv
+					stk_len = top
+				end
+			end
+		end
+		r = r + 1
+	end
+
+	// Commit ground pool back to DtState!
+	dt.*.val_nodes = vp.nodes
+	dt.*.val_nodes_len = vp.nodes_len
+	dt.*.val_nodes_cap = vp.nodes_cap
+	dt.*.val_args = vp.args
+	dt.*.val_args_len = vp.args_len
+	dt.*.val_args_cap = vp.args_cap
+
+	// Step 5: Fill `dt.term_val[0..terms_len-1]` for every interned term!
+	local n_terms = actx.*.terms_len
+	if not _grow_arr(a, &dt.*.term_val, &dt.*.term_val_cap, n_terms, 8) then
+		dt.*.oom = 1
+		return false
+	end
+	local tv = dt.*.term_val as *u64
+	local ti: u32 = 0
+	while ti < n_terms do
+		tv[ti] = VAL_NONE
+		local u = euf.lookup_term(ec, ti)
+		if u ~= abi.ID_NONE then
+			local rt = euf.find(ec, u)
+			tv[ti] = rval[rt]
+		elseif (ti < ttl_cap) and (term_to_lit[ti] ~= abi.LIT_NONE) then
+			if _lit_is_true(svals, nsv, term_to_lit[ti]) then
+				tv[ti] = 1
+			else
+				tv[ti] = 0
+			end
+		end
+		ti = ti + 1
+	end
+
+	// Step 6: Record UF applications (`aux == 0`) & wrong-constructor selectors (`DT_OP_SEL`) in `extra_apps`!
+	// Also populate `bus.model_sort_card`? Uninterp cardinalities stay in `next_u`, and UF/wrong-sel table lives in `dt.extra_apps`!
+	local vnodes = dt.*.val_nodes as *const abi.DtValNode
+	local ni: u32 = 0
+	while ni < n_nodes do
+		local tid = e2t[ni]
+		if tid < n_terms then
+			local nd = terms[tid]
+			if nd.kind == abi.EXPR_APPLY then
+				if (nd.aux == 0) and (nd.args_len >= 1) and (tv[tid] ~= VAL_NONE) then
+					if (sorts[nd.sort].kind == abi.SORT_DATATYPE) and (ast.find_dt_by_sort(actx, nd.sort) == abi.ID_NONE) then
+						ni = ni + 1
+						continue
+					end
+					local all_ok_u = true
+					local k: u32 = 0
+					while k < nd.args_len do
+						local cid = targs[nd.args_off + k]
+						local vc = tv[cid]
+						if vc == VAL_NONE then
+							all_ok_u = false
+							break
+						end
+						abuf[k] = vc
+						k = k + 1
+					end
+					if not all_ok_u then
+						ni = ni + 1
+						continue
+					end
+					local ret_c: u32 = 0
+					if nd.sort == actx.*.bool_sort then
+						ret_c = 1
+					elseif sorts[nd.sort].kind == abi.SORT_DATATYPE then
+						ret_c = 2 + nd.sort
+					end
+					local rv = tv[tid]
+					if not _append_extra_app(dt, nd.sym, ret_c, abuf as *const u64, nd.args_len, rv) then
+						return false
+					end
+				elseif (nd.aux == abi.DT_OP_SEL) and (nd.args_len == 1) and (nd.aux2 < actx.*.dt_sels_len) and (tv[tid] ~= VAL_NONE) then
+					local arg_tid = targs[nd.args_off]
+					local av = tv[arg_tid]
+					local sel = sels[nd.aux2]
+					if (av ~= VAL_NONE) and (av < (dt.*.val_nodes_len as u64)) then
+						if vnodes[av as u32].ctor_id ~= sel.ctor_id then
+							abuf[0] = av
+							local ret_c: u32 = 0
+							if nd.sort == actx.*.bool_sort then
+								ret_c = 1
+							elseif sorts[nd.sort].kind == abi.SORT_DATATYPE then
+								ret_c = 2 + nd.sort
+							end
+							local rv = tv[tid]
+							if not _append_extra_app(dt, sel.sym, ret_c, abuf as *const u64, 1, rv) then
+								return false
+							end
+						end
+					end
+				end
+			end
+		end
+		ni = ni + 1
+	end
+
+	dt.*.model_valid = 1
+	return true
+end
+
+// ============================================================================
+// Main CDCL(T) Check & Propagate Entrypoint
+// ============================================================================
+
+// Called right after `tbus.check_full(bus, ...)` returns `BUS_SAT` (with `ec` pushed!).
+// Returns:
+//   - DT_SAT:      model is built & ready in `dt` (`fill_model_view`)
+//   - DT_CONFLICT: conflict / propagation clause(s) added to `sat`, `bus` invalidated
+//   - DT_SPLIT:    splitting / expansion clause(s) added to `sat`, `bus` invalidated
+//   - DT_ERR:      OOM / internal error
+export function check_and_propagate(dt: *abi.DtState, term_to_lit: *const u32, ttl_cap: u32): u32
+	if dt.*.oom ~= 0 then
+		return abi.DT_ERR
+	end
+	invalidate_model(dt)
+	local a = dt.*.alloc as *seg.SegAlloc
+	local actx = dt.*.ast as *const abi.AstContext
+	local bus = dt.*.bus as *abi.TheoryBus
+	local ec = bus.*.euf as *abi.EufSolver
+	local sctx = dt.*.sat as *const abi.SatSolver
+	local svals = sat.model_ptr(sctx)
+	local nsv = sctx.*.num_vars
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local sels = actx.*.dt_sels as *const abi.DtSelDesc
+
+	local n_nodes = ec.*.num_nodes
+	if n_nodes == 0 then
+		n_nodes = 1
+	end
+	local lm: LitMap
+	lm.ptr = term_to_lit as u64
+	lm.cap = ttl_cap
+	lm._p = 0
+	local rep_ptr = seg.seg_alloc(a, (n_nodes as usize) * 4)
+	if (rep_ptr as u64) == 0 then
+		dt.*.oom = 1
+		return abi.DT_ERR
+	end
+	defer seg.seg_free(a, rep_ptr)
+	local rep_ctor = rep_ptr as *u32
+	local ri: u32 = 0
+	while ri < n_nodes do
+		rep_ctor[ri] = abi.ID_NONE
+		ri = ri + 1
+	end
+
+	// --- Pass 1 & 2: Constructor Clash & Constructor Injectivity ---
+	local ci: u32 = 0
+	while ci < dt.*.ctor_terms_len do
+		local tid = (dt.*.ctor_terms as *const u32)[ci]
+		local u = euf.lookup_term(ec, tid)
+		if u ~= abi.ID_NONE then
+			local r = euf.find(ec, u)
+			if rep_ctor[r] == abi.ID_NONE then
+				rep_ctor[r] = tid
+			else
+				local tid0 = rep_ctor[r]
+				local nd0 = terms[tid0]
+				local nd = terms[tid]
+				local u0 = euf.lookup_term(ec, tid0)
+				if nd.aux2 ~= nd0.aux2 then
+					// CLASH: two distinct constructors in the same e-class!
+					dt.*.lemma_len = 0
+					if not euf.explain(ec, u0, u, &dt.*.lemma, &dt.*.lemma_len, &dt.*.lemma_cap) then
+						dt.*.oom = 1
+						tbus.invalidate_model(bus)
+						return abi.DT_ERR
+					end
+					local larr = dt.*.lemma as *u32
+					local k: u32 = 0
+					while k < dt.*.lemma_len do
+						larr[k] = larr[k] ^ 1
+						k = k + 1
+					end
+					local ok_c = _add_sat_clause(dt, larr as *const u32, dt.*.lemma_len)
+					tbus.invalidate_model(bus)
+					if not ok_c then
+						return abi.DT_ERR
+					end
+					return abi.DT_CONFLICT
+				end
+				// INJECTIVITY: same constructor -> all argument pairs must be equal!
+				local k: u32 = 0
+				while k < nd.args_len do
+					local a_tid = targs[nd0.args_off + k]
+					local b_tid = targs[nd.args_off + k]
+					local ua = euf.lookup_term(ec, a_tid)
+					local ub = euf.lookup_term(ec, b_tid)
+					if (ua ~= abi.ID_NONE) and (ub ~= abi.ID_NONE) and (euf.find(ec, ua) ~= euf.find(ec, ub)) then
+						local ok_i = _emit_eq_implication(dt, u0, u, a_tid, b_tid, &lm)
+						tbus.invalidate_model(bus)
+						if not ok_i then
+							return abi.DT_ERR
+						end
+						return abi.DT_CONFLICT
+					end
+					k = k + 1
+				end
+			end
+		end
+		ci = ci + 1
+	end
+
+	// --- Pass 3: Selector Projection (`sel(C(a)) == a_j`) ---
+	local si: u32 = 0
+	while si < dt.*.sel_recs_len do
+		local sr = (dt.*.sel_recs as *const abi.DtSelRec)[si]
+		local u_arg = euf.lookup_term(ec, sr.arg_tid)
+		local u_sel = euf.lookup_term(ec, sr.term_id)
+		if (u_arg ~= abi.ID_NONE) and (u_sel ~= abi.ID_NONE) then
+			local r_arg = euf.find(ec, u_arg)
+			local c_tid = rep_ctor[r_arg]
+			if c_tid ~= abi.ID_NONE then
+				local c_nd = terms[c_tid]
+				local sel = sels[sr.sel_id]
+				if c_nd.aux2 == sel.ctor_id then
+					local fld_tid = targs[c_nd.args_off + sel.field_idx]
+					local u_fld = euf.lookup_term(ec, fld_tid)
+					if (u_fld ~= abi.ID_NONE) and (euf.find(ec, u_sel) ~= euf.find(ec, u_fld)) then
+						local u_c = euf.lookup_term(ec, c_tid)
+						local ok_s = _emit_eq_implication(dt, u_arg, u_c, sr.term_id, fld_tid, &lm)
+						tbus.invalidate_model(bus)
+						if not ok_s then
+							return abi.DT_ERR
+						end
+						return abi.DT_CONFLICT
+					end
+				end
+			end
+		end
+		si = si + 1
+	end
+
+	// --- Pass 4: Tester Consistency & Expansion (`is-C(x)`) ---
+	local ti: u32 = 0
+	while ti < dt.*.tester_recs_len do
+		local tr = (dt.*.tester_recs as *const abi.DtTesterRec)[ti]
+		local u_arg = euf.lookup_term(ec, tr.arg_tid)
+		if u_arg ~= abi.ID_NONE then
+			local r_arg = euf.find(ec, u_arg)
+			local c_tid = rep_ctor[r_arg]
+			local val_t = _lit_is_true(svals, nsv, tr.sat_lit)
+			if c_tid ~= abi.ID_NONE then
+				local c_cid = terms[c_tid].aux2
+				local u_c = euf.lookup_term(ec, c_tid)
+				if (c_cid == tr.ctor_id) and (not val_t) then
+					dt.*.lemma_len = 0
+					if u_arg ~= u_c then
+						if not euf.explain(ec, u_arg, u_c, &dt.*.lemma, &dt.*.lemma_len, &dt.*.lemma_cap) then
+							dt.*.oom = 1
+							tbus.invalidate_model(bus)
+							return abi.DT_ERR
+						end
+					end
+					local larr = dt.*.lemma as *u32
+					local k: u32 = 0
+					while k < dt.*.lemma_len do
+						larr[k] = larr[k] ^ 1
+						k = k + 1
+					end
+					local ok_p = _lemma_push(dt, tr.sat_lit) and _add_sat_clause(dt, dt.*.lemma as *const u32, dt.*.lemma_len)
+					tbus.invalidate_model(bus)
+					if not ok_p then
+						return abi.DT_ERR
+					end
+					return abi.DT_CONFLICT
+				elseif (c_cid ~= tr.ctor_id) and val_t then
+					dt.*.lemma_len = 0
+					if u_arg ~= u_c then
+						if not euf.explain(ec, u_arg, u_c, &dt.*.lemma, &dt.*.lemma_len, &dt.*.lemma_cap) then
+							dt.*.oom = 1
+							tbus.invalidate_model(bus)
+							return abi.DT_ERR
+						end
+					end
+					local larr = dt.*.lemma as *u32
+					local k: u32 = 0
+					while k < dt.*.lemma_len do
+						larr[k] = larr[k] ^ 1
+						k = k + 1
+					end
+					local ok_n = _lemma_push(dt, tr.sat_lit ^ 1) and _add_sat_clause(dt, dt.*.lemma as *const u32, dt.*.lemma_len)
+					tbus.invalidate_model(bus)
+					if not ok_n then
+						return abi.DT_ERR
+					end
+					return abi.DT_CONFLICT
+				end
+			elseif val_t then
+				// Positive tester on an e-class without a constructor -> pop EUF and expand `arg = C(s_0(arg), ...)`!
+				local arg_tid = tr.arg_tid
+				local cid = tr.ctor_id
+				local tlit = tr.sat_lit
+				tbus.invalidate_model(bus)
+				if not _expand_ctor(dt, arg_tid, cid, tlit) then
+					return abi.DT_ERR
+				end
+				return abi.DT_SPLIT
+			end
+		end
+		ti = ti + 1
+	end
+
+	// --- Pass 5: Acyclicity / Occurs-Check ---
+	local acyc = _check_acyclicity(dt, rep_ctor as *const u32, n_nodes)
+	if acyc ~= abi.DT_SAT then
+		tbus.invalidate_model(bus)
+		return acyc
+	end
+
+	// --- Pass 6: Lazy Exhaustiveness Splitting (all active DT terms & all finite DT terms!) ---
+	local dti: u32 = 0
+	while dti < dt.*.dt_terms_len do
+		local tid = (dt.*.dt_terms as *const u32)[dti]
+		local u = euf.lookup_term(ec, tid)
+		if u ~= abi.ID_NONE then
+			local r = euf.find(ec, u)
+			if rep_ctor[r] == abi.ID_NONE then
+				local already = false
+				if (tid < dt.*.split_flags_cap) and ((dt.*.split_flags as *const u8)[tid] ~= 0) then
+					already = true
+				end
+				if not already then
+					tbus.invalidate_model(bus)
+					if not _emit_split_for_term(dt, tid) then
+						return abi.DT_ERR
+					end
+					return abi.DT_SPLIT
+				end
+			end
+		end
+		dti = dti + 1
+	end
+
+	// --- Pass 7: Fixed Point Reached! Build Canonical Ground-Tree Model ---
+	if not _build_dt_model(dt, rep_ctor as *const u32, n_nodes, term_to_lit, ttl_cap) then
+		tbus.invalidate_model(bus)
+		return abi.DT_ERR
+	end
+	return abi.DT_SAT
+end
+
+export function fill_model_view(dt: *const abi.DtState, term_to_lit: *const u32, ttl_cap: u32, out: *abi.DtModelView)
+	local sctx = dt.*.sat as *const abi.SatSolver
+	out.*.term_to_lit = term_to_lit as u64
+	out.*.sat_vals = sat.model_ptr(sctx) as u64
+	out.*.term_val = dt.*.term_val
+	out.*.val_nodes = dt.*.val_nodes
+	out.*.val_args = dt.*.val_args
+	out.*.apps = dt.*.extra_apps
+	out.*.app_args = dt.*.extra_args
+	out.*.lit_map_len = ttl_cap
+	out.*.term_val_len = dt.*.term_val_cap
+	out.*.num_sat_vars = sctx.*.num_vars
+	out.*.val_nodes_len = dt.*.val_nodes_len
+	out.*.val_args_len = dt.*.val_args_len
+	out.*.apps_len = dt.*.extra_apps_len
+	out.*.app_args_len = dt.*.extra_args_len
+	out.*._pad = 0
+end
+
+end

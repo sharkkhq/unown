@@ -37,11 +37,13 @@ HYDRO_SRCS := \
 	unown/smt2/lexer.hydro \
 	unown/proof/drat.hydro \
 	unown/proof/fp_eval.hydro \
+	unown/proof/dt_eval.hydro \
 	unown/proof/model_check.hydro \
 	unown/sat/cdcl.hydro \
 	unown/sat/dimacs.hydro \
 	unown/theory/euf.hydro \
 	unown/theory/bus.hydro \
+	unown/theory/dt.hydro \
 	unown/theory/bv_blast.hydro \
 	unown/theory/fp_blast.hydro \
 	unown/theory/array.hydro \
@@ -78,6 +80,23 @@ $(BUILD_DIR)/asm/unown/theory/euf.asm: unown/theory/euf.hydro $(BUILD_DIR)/asm/u
 $(BUILD_DIR)/asm/unown/theory/bus.asm: unown/theory/bus.hydro \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/theory/euf.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
+$(BUILD_DIR)/asm/unown/theory/dt.asm: unown/theory/dt.hydro \
+		$(BUILD_DIR)/asm/unown/core/hash.asm \
+		$(BUILD_DIR)/asm/unown/core/ast.asm \
+		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
+		$(BUILD_DIR)/asm/unown/theory/euf.asm \
+		$(BUILD_DIR)/asm/unown/theory/bus.asm \
+		$(HYDRO)
+	@mkdir -p $(dir $@)
+	$(HYDRO) compile --reproducible $< -o $@
+
+$(BUILD_DIR)/asm/unown/proof/dt_eval.asm: unown/proof/dt_eval.hydro \
+		$(BUILD_DIR)/asm/unown/core/hash.asm \
+		$(BUILD_DIR)/asm/unown/core/ast.asm \
 		$(HYDRO)
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile --reproducible $< -o $@
@@ -137,8 +156,10 @@ $(BUILD_DIR)/asm/unown/smt2/session.asm: unown/smt2/session.hydro \
 		$(BUILD_DIR)/asm/unown/core/ast.asm \
 		$(BUILD_DIR)/asm/unown/sat/cdcl.asm \
 		$(BUILD_DIR)/asm/unown/proof/drat.asm \
+		$(BUILD_DIR)/asm/unown/proof/dt_eval.asm \
 		$(BUILD_DIR)/asm/unown/proof/model_check.asm \
 		$(BUILD_DIR)/asm/unown/theory/bus.asm \
+		$(BUILD_DIR)/asm/unown/theory/dt.asm \
 		$(BUILD_DIR)/asm/unown/theory/bv_blast.asm \
 		$(BUILD_DIR)/asm/unown/theory/fp_blast.asm \
 		$(BUILD_DIR)/asm/unown/theory/array.asm \
@@ -201,6 +222,7 @@ test: build check
 	bash tests/test_m6.sh
 	bash tests/test_m7.sh
 	bash tests/test_m8a.sh
+	bash tests/test_m8b.sh
 
 vapor: build
 	python3 tools/vapor_diff.py --unown $(BUILD_DIR)/unown
@@ -214,6 +236,7 @@ vapor: build
 	python3 tools/vapor_diff.py --mode nra --unown $(BUILD_DIR)/unown --count 500
 	python3 tools/vapor_diff.py --mode nia --unown $(BUILD_DIR)/unown --count 500
 	python3 tools/vapor_diff.py --mode fp --unown $(BUILD_DIR)/unown --count 500 --strict
+	python3 tools/vapor_diff.py --mode dt --unown $(BUILD_DIR)/unown --count 500 --strict
 
 vapor-sat: build
 	python3 tools/vapor_diff.py --mode sat --unown $(BUILD_DIR)/unown --count 10000

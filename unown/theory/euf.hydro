@@ -321,6 +321,7 @@ function _sig_hash(euf: *const abi.EufSolver, node: u32): u64
 	local targs = actx.*.term_args as *const u32
 	local t2e = euf.*.term_to_euf as *const u32
 	local h = hsh.mix_u64(((nd.sym as u64) << 32) | (nd.args_len as u64))
+	h = hsh.combine(h, hsh.mix_u64(((nd.aux as u64) << 32) | (nd.aux2 as u64)))
 	local i: u32 = 0
 	while i < nd.args_len do
 		local cn = t2e[targs[nd.args_off + i]]
@@ -337,7 +338,7 @@ function _sig_equal(euf: *const abi.EufSolver, a: u32, b: u32): bool
 	local terms = actx.*.terms as *const abi.TermNode
 	local na = terms[e2t[a]]
 	local nb = terms[e2t[b]]
-	if (na.sym ~= nb.sym) or (na.args_len ~= nb.args_len) then
+	if (na.sym ~= nb.sym) or (na.args_len ~= nb.args_len) or (na.aux ~= nb.aux) or (na.aux2 ~= nb.aux2) then
 		return false
 	end
 	local targs = actx.*.term_args as *const u32
@@ -678,7 +679,7 @@ export function intern_term(euf: *abi.EufSolver, root_tid: u32): u32
 			continue
 		end
 		local nd = terms[tid]
-		local is_uf_app = (nd.kind == abi.EXPR_APPLY) and (nd.aux == 0) and (nd.args_len >= 1)
+		local is_uf_app = (nd.kind == abi.EXPR_APPLY) and ((nd.aux == 0) or ((nd.aux >= abi.DT_OP_MIN) and (nd.aux <= abi.DT_OP_MAX))) and (nd.args_len >= 1)
 		if (not is_uf_app) or (stage == 1) then
 			local id = _alloc_node(euf, tid)
 			if id == abi.ID_NONE then
