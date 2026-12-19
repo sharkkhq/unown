@@ -30,6 +30,7 @@ import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
 import "build/asm/unown/opt/omt.asm" as omt
+import "build/asm/unown/quant/quant.asm" as quant
 
 const MAX_ITEMS: u32 = 0x1fffffff
 const SAT_TRUE_LIT: u32 = 0
@@ -3996,6 +3997,701 @@ function _run_opt_check_sat(sess: *abi.SmtSession, base_a: *const u32, base_len:
 end
 
 // ============================================================================
+// M9B: First-Order Quantifiers Driver (NNF/Skolem + E-Matching + MBQI)
+// ============================================================================
+
+function _mk_bv_ast_term(sess: *abi.SmtSession, limbs: *const u64, width: u32): u32
+	if width == 0 then
+		return abi.ID_NONE
+	end
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sid = ast.mk_sort_prim(actx, abi.SORT_BITVEC, width, 0)
+	if sid == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local bp = seg.seg_alloc(a, (width as usize) + 2)
+	if (bp as u64) == 0 then
+		sess.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, bp)
+	bp[0] = 35 // '#'
+	bp[1] = 98 // 'b'
+	local i: u32 = 0
+	while i < width do
+		local bit_idx = (width - 1) - i
+		local li = bit_idx >> 6
+		local bi = bit_idx & 63
+		if ((limbs[li] >> (bi as u64)) & 1) ~= 0 then
+			bp[(i as usize) + 2] = 49 // '1'
+		else
+			bp[(i as usize) + 2] = 48 // '0'
+		end
+		i = i + 1
+	end
+	local sym = ast.intern_sym(actx, bp as *const u8, (width as usize) + 2)
+	if sym == abi.ID_NONE then
+		sess.*.oom = 1
+		return abi.ID_NONE
+	end
+	return ast.mk_term(actx, abi.EXPR_BV_LIT, sid, sym, 0 as *const u32, 0)
+end
+
+// Classify ground assertion list (+ optional UnivRec bound-var sorts) into OPT_FRAG_* or 0 (mixed/unsupported)
+function _classify_quant_frag(actx: *const abi.AstContext, g_terms: *const u32, g_len: u32, qa: *const quant.QuantArena, use_univs: bool): u32
+	local all_bool = true
+	local all_uf = true
+	local all_bv = true
+	local all_abv = true
+	local all_arith = true
+	local i: u32 = 0
+	while i < g_len do
+		local tid = g_terms[i]
+		if not ast.term_is_pure_bool(actx, tid) then
+			all_bool = false
+		end
+		if not ast.term_is_pure_uf(actx, tid) then
+			all_uf = false
+		end
+		if not ast.term_is_pure_bv(actx, tid) then
+			all_bv = false
+		end
+		if not ast.term_is_pure_abv(actx, tid) then
+			all_abv = false
+		end
+		if not ast.term_is_pure_arith(actx, tid) then
+			all_arith = false
+		end
+		i = i + 1
+	end
+	if all_bool and use_univs and (qa.*.univs_len > 0) then
+		local sorts = actx.*.sorts as *const abi.SortNode
+		local univs = qa.*.univs as *const quant.UnivRec
+		local ui: u32 = 0
+		while ui < qa.*.univs_len do
+			local qid = (actx.*.terms as *const abi.TermNode)[univs[ui].quant_tid].aux
+			local qd = (actx.*.quants as *const abi.QuantDesc)[qid]
+			local j: u32 = 0
+			while j < qd.vars_len do
+				local vs = (actx.*.quant_var_sorts as *const u32)[qd.vars_off + j]
+				if vs < actx.*.sorts_len then
+					local sk = sorts[vs].kind
+					if (sk == abi.SORT_INT) or (sk == abi.SORT_REAL) then
+						return OPT_FRAG_ARITH
+					elseif sk == abi.SORT_BITVEC then
+						return OPT_FRAG_BOOL_BV
+					end
+				end
+				j = j + 1
+			end
+			ui = ui + 1
+		end
+		return OPT_FRAG_UF
+	end
+	if all_bool then
+		return OPT_FRAG_UF
+	end
+	if all_uf then
+		return OPT_FRAG_UF
+	end
+	if all_bv then
+		return OPT_FRAG_BOOL_BV
+	end
+	if all_abv then
+		return OPT_FRAG_ABV
+	end
+	if all_arith then
+		return OPT_FRAG_ARITH
+	end
+	return 0
+end
+
+// Solve ground assertion list `g_terms[0..g_len-1]` using ONLY SAT assumptions (zero hard clauses added!).
+function _solve_quant_ground(sess: *abi.SmtSession, g_terms: *const u32, g_len: u32, frag: u32, verify_ground: bool): u64
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sctx = sess.*.sat as *abi.SatSolver
+	local bus = sess.*.bus as *abi.TheoryBus
+
+	tbus.invalidate_model(bus)
+	if sess.*.dt ~= 0 then
+		tdt.invalidate_model(sess.*.dt as *abi.DtState)
+	end
+
+	local glits_ptr: *u8 = 0 as *u8
+	if g_len > 0 then
+		glits_ptr = seg.seg_alloc(a, (g_len as usize) * 4)
+		if (glits_ptr as u64) == 0 then
+			sess.*.oom = 1
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	defer seg.seg_free(a, glits_ptr)
+	local glits = glits_ptr as *u32
+	local i: u32 = 0
+	while i < g_len do
+		local lit = _tseitin_encode(sess, g_terms[i])
+		if lit == abi.LIT_NONE then
+			return abi.STATUS_UNKNOWN
+		end
+		glits[i] = lit
+		i = i + 1
+	end
+
+	if frag == OPT_FRAG_BOOL_BV then
+		local st = sat.solve_with_assumptions(sctx, glits as *const u32, g_len)
+		if st ~= abi.STATUS_SAT then
+			return st
+		end
+		if verify_ground then
+			local bmv: abi.BvModelView
+			_fill_bv_view(sess, &bmv)
+			if not mchk.verify_bv_assertions(actx, &bmv, g_terms, g_len, a) then
+				return abi.STATUS_ERR
+			end
+		end
+		return abi.STATUS_SAT
+	end
+
+	if frag == OPT_FRAG_ABV then
+		local arr_st = sess.*.arr as *abi.ArrState
+		while true do
+			local st = sat.solve_with_assumptions(sctx, glits as *const u32, g_len)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local ares = tarr.check_and_refine(arr_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+			if ares == abi.ARR_REFINED then
+				continue
+			elseif ares == abi.ARR_SAT then
+				if verify_ground then
+					local bmv: abi.BvModelView
+					_fill_bv_view(sess, &bmv)
+					local amv: abi.ArrModelView
+					tarr.fill_model_view(arr_st, &amv)
+					if mchk.verify_abv_assertions(actx, &bmv, &amv, g_terms, g_len, a) ~= abi.STATUS_SAT then
+						return abi.STATUS_ERR
+					end
+				end
+				return abi.STATUS_SAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	end
+
+	if frag == OPT_FRAG_ARITH then
+		local arith_st = sess.*.arith as *abi.ArithState
+		_free_nla_alg(sess)
+		if arith_st.*.non_linear_seen ~= 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		tarith.begin_check(arith_st)
+		while true do
+			local st = sat.solve_with_assumptions(sctx, glits as *const u32, g_len)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local ares = tarith.check_and_refine(arith_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
+			if ares == abi.ARITH_REFINED then
+				continue
+			elseif ares == abi.ARITH_SAT then
+				if verify_ground then
+					local amv: abi.ArithModelView
+					tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv)
+					if mchk.verify_arith_assertions(actx, &amv, g_terms, g_len, a) ~= abi.STATUS_SAT then
+						return abi.STATUS_ERR
+					end
+				end
+				return abi.STATUS_SAT
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	end
+
+	if frag == OPT_FRAG_UF then
+		while true do
+			local st = sat.solve_with_assumptions(sctx, glits as *const u32, g_len)
+			if st ~= abi.STATUS_SAT then
+				return st
+			end
+			local svals = sat.model_ptr(sctx)
+			local tres = tbus.check_full(bus, svals, sctx.*.num_vars)
+			if tres == abi.BUS_CONFLICT then
+				local larr = bus.*.lemma as *const u32
+				local pos: u32 = 0
+				local llen = bus.*.lemma_len
+				while pos < llen do
+					local cl_len = larr[pos]
+					pos = pos + 1
+					if ((pos + cl_len) > llen) or (not _sat_add(sess, &larr[pos], cl_len)) then
+						return abi.STATUS_UNKNOWN
+					end
+					pos = pos + cl_len
+				end
+				continue
+			elseif tres == abi.BUS_SAT then
+				if not _ensure_term_to_lit(sess, actx.*.terms_len) then
+					tbus.invalidate_model(bus)
+					return abi.STATUS_UNKNOWN
+				end
+				local umv: abi.UfModelView
+				if not tbus.build_model(bus, sess.*.term_to_lit as *const u32, svals, sctx.*.num_vars, &umv) then
+					tbus.invalidate_model(bus)
+					return abi.STATUS_UNKNOWN
+				end
+				if verify_ground then
+					if not mchk.verify_uf_assertions(actx, &umv, g_terms, g_len, a) then
+						return abi.STATUS_ERR
+					end
+				end
+				return abi.STATUS_SAT
+			end
+			tbus.invalidate_model(bus)
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+// Evaluate a free constant or probe variable `tid` in the live model of `sess` and return its concrete AST literal TermId!
+function _quant_eval_const_lit(sess: *abi.SmtSession, tid: u32, frag: u32): u32
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local sctx = sess.*.sat as *abi.SatSolver
+	local sid = ast.sort_of(actx, tid)
+	if sid >= actx.*.sorts_len then
+		return abi.ID_NONE
+	end
+	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
+	if sk == abi.SORT_BOOL then
+		local v = false
+		if (tid < sess.*.term_to_lit_cap) and (sess.*.term_to_lit ~= 0) then
+			local lit = (sess.*.term_to_lit as *const u32)[tid]
+			if lit == 0 then
+				v = true
+			elseif (lit > 1) and ((lit >> 1) < sctx.*.num_vars) then
+				local svals = sat.model_ptr(sctx)
+				if ((svals as u64) ~= 0) and (svals[lit >> 1] == ((1 + (lit & 1)) as u8)) then
+					v = true
+				end
+			end
+		end
+		if v then
+			return actx.*.true_term
+		end
+		return actx.*.false_term
+	elseif (sk == abi.SORT_INT) or (sk == abi.SORT_REAL) then
+		if frag ~= OPT_FRAG_ARITH then
+			return abi.ID_NONE
+		end
+		local arith_st = sess.*.arith as *const abi.ArithState
+		local amv: abi.ArithModelView
+		tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv)
+		local r: abi.BigRat
+		bn.br_init(&r)
+		defer bn.br_free(a, &r)
+		local _, ok = mchk.eval_arith_term(actx, &amv, tid, &r, a)
+		if not ok then
+			return abi.ID_NONE
+		end
+		if (sk == abi.SORT_INT) and (not bn.bi_is_one(bn.br_den_c(&r))) then
+			return abi.ID_NONE
+		end
+		return _mk_rat_ast_term(sess, &r, sk == abi.SORT_INT)
+	elseif sk == abi.SORT_BITVEC then
+		if (frag ~= OPT_FRAG_BOOL_BV) and (frag ~= OPT_FRAG_ABV) then
+			return abi.ID_NONE
+		end
+		local w = (actx.*.sorts as *const abi.SortNode)[sid].param0
+		local nlimbs = (w + 63) >> 6
+		if nlimbs == 0 then
+			return abi.ID_NONE
+		end
+		local lp = seg.seg_alloc(a, (nlimbs as usize) * 8)
+		if (lp as u64) == 0 then
+			sess.*.oom = 1
+			return abi.ID_NONE
+		end
+		defer seg.seg_free(a, lp)
+		local bmv: abi.BvModelView
+		_fill_bv_view(sess, &bmv)
+		local _, ok = mchk.eval_bv_term(actx, &bmv, tid, lp as *u64, nlimbs, a)
+		if not ok then
+			return abi.ID_NONE
+		end
+		return _mk_bv_ast_term(sess, lp as *const u64, w)
+	end
+	return abi.ID_NONE
+end
+
+// Symbolic MBQI verifier & counterexample generator for LIA / LRA / LIRA / BV / ABV!
+// Appends model-pinning equalities `(= c lit)` into `pin_p` so final certified model can be materialized cleanly.
+function _quant_mbqi_symbolic(sess: *abi.SmtSession, qa: *quant.QuantArena, frag: u32, pin_p: *u64, pin_len: *u32, pin_cap: *u32): u32
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local ui: u32 = 0
+	while ui < qa.*.univs_len do
+		local u = (qa.*.univs as *const quant.UnivRec)[ui]
+		// Check guard activity in current live model & pin guard value!
+		if u.guard_tid ~= abi.ID_NONE then
+			local glit = _quant_eval_const_lit(sess, u.guard_tid, frag)
+			if glit == abi.ID_NONE then
+				return quant.QRES_UNKNOWN
+			end
+			local g_true = (glit == actx.*.true_term)
+			local pin_g = u.guard_tid
+			if not g_true then
+				pin_g = ast.mk_not(actx, u.guard_tid)
+				if pin_g == abi.ID_NONE then
+					return quant.QRES_UNKNOWN
+				end
+			end
+			if not _grow_arr(a, pin_p, pin_cap, pin_len.* + 1, 4) then
+				sess.*.oom = 1
+				return quant.QRES_ERR
+			end
+			local pw = pin_p.* as *u32
+			pw[pin_len.*] = pin_g
+			pin_len.* = pin_len.* + 1
+			if ((u.neg_body == 0) and (not g_true)) or ((u.neg_body ~= 0) and g_true) then
+				ui = ui + 1
+				continue
+			end
+		end
+		if u.has_inner ~= 0 then
+			return quant.QRES_UNKNOWN
+		end
+		local qid = (actx.*.terms as *const abi.TermNode)[u.quant_tid].aux
+		local qd = (actx.*.quants as *const abi.QuantDesc)[qid]
+		local k = qd.vars_len
+
+		// Verify all bound variable sorts are supported in `frag`!
+		local j: u32 = 0
+		while j < k do
+			local vs = (actx.*.quant_var_sorts as *const u32)[qd.vars_off + j]
+			if vs >= actx.*.sorts_len then
+				return quant.QRES_UNKNOWN
+			end
+			local vsk = (actx.*.sorts as *const abi.SortNode)[vs].kind
+			if (vsk ~= abi.SORT_BOOL) and (not ((frag == OPT_FRAG_ARITH) and ((vsk == abi.SORT_INT) or (vsk == abi.SORT_REAL)))) and (not (((frag == OPT_FRAG_BOOL_BV) or (frag == OPT_FRAG_ABV)) and (vsk == abi.SORT_BITVEC))) then
+				return quant.QRES_UNKNOWN
+			end
+			j = j + 1
+		end
+
+		// Collect all free constants inside `qd.body_tid` & ensure no UF/Array/Uninterp/FP/DT/Str subterms!
+		local fc_p: u64 = 0
+		local fc_len: u32 = 0
+		local fc_cap: u32 = 0
+		local ok_fc, non_sym = quant.collect_free_consts(actx, qd.body_tid, &fc_p, &fc_len, &fc_cap, a)
+		if (not ok_fc) or (non_sym ~= 0) then
+			seg.seg_free(a, fc_p as *u8)
+			return quant.QRES_UNKNOWN
+		end
+
+		local lit_ptr: *u8 = 0 as *u8
+		if fc_len > 0 then
+			lit_ptr = seg.seg_alloc(a, (fc_len as usize) * 4)
+			if (lit_ptr as u64) == 0 then
+				seg.seg_free(a, fc_p as *u8)
+				sess.*.oom = 1
+				return quant.QRES_ERR
+			end
+		end
+		local fcs = fc_p as *const u32
+		local lits = lit_ptr as *u32
+		local fi: u32 = 0
+		local ok_ev = true
+		while fi < fc_len do
+			local lv = _quant_eval_const_lit(sess, fcs[fi], frag)
+			if lv == abi.ID_NONE then
+				ok_ev = false
+				break
+			end
+			lits[fi] = lv
+			local eq_p = ast.mk_eq(actx, fcs[fi], lv)
+			if (eq_p == abi.ID_NONE) or (not _grow_arr(a, pin_p, pin_cap, pin_len.* + 1, 4)) then
+				ok_ev = false
+				break
+			end
+			local pw = pin_p.* as *u32
+			pw[pin_len.*] = eq_p
+			pin_len.* = pin_len.* + 1
+			fi = fi + 1
+		end
+		if not ok_ev then
+			seg.seg_free(a, fc_p as *u8)
+			seg.seg_free(a, lit_ptr)
+			return quant.QRES_UNKNOWN
+		end
+
+		local sk_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		local cex_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		if ((sk_ptr as u64) == 0) or ((cex_ptr as u64) == 0) then
+			seg.seg_free(a, fc_p as *u8)
+			seg.seg_free(a, lit_ptr)
+			seg.seg_free(a, sk_ptr)
+			seg.seg_free(a, cex_ptr)
+			sess.*.oom = 1
+			return quant.QRES_ERR
+		end
+		local sks = sk_ptr as *u32
+		local cex = cex_ptr as *u32
+
+		local neg_tid = quant.build_symbolic_mbqi_neg(qa, ui, fcs, lits as *const u32, fc_len, sks)
+		seg.seg_free(a, fc_p as *u8)
+		seg.seg_free(a, lit_ptr)
+		if neg_tid == abi.ID_NONE then
+			seg.seg_free(a, sk_ptr)
+			seg.seg_free(a, cex_ptr)
+			return quant.QRES_UNKNOWN
+		end
+
+		// Run isolated probe solve for `neg_tid` inside a temporary push/pop scope!
+		if not scope_push(sess, 1) then
+			seg.seg_free(a, sk_ptr)
+			seg.seg_free(a, cex_ptr)
+			return quant.QRES_ERR
+		end
+		local pst = _solve_quant_ground(sess, &neg_tid, 1, frag, true)
+		if pst == abi.STATUS_SAT then
+			// Extract verified SAT-model witness BEFORE any tableau optimization!
+			local ok_c = true
+			j = 0
+			while j < k do
+				local cv = _quant_eval_const_lit(sess, sks[j], frag)
+				if cv == abi.ID_NONE then
+					ok_c = false
+					break
+				end
+				cex[j] = cv
+				j = j + 1
+			end
+			// Optional LRA polyhedral extreme-vertex snap (only linear pure-Real 1-var probes; falls back to raw witness if already instantiated!)
+			local opt_cex: u32 = abi.ID_NONE
+			local arith_ro = sess.*.arith as *const abi.ArithState
+			if ok_c and (frag == OPT_FRAG_ARITH) and (k == 1) and (arith_ro.*.muls_len == 0) and (not tarith.has_int_vars(arith_ro)) then
+				local opt_dr: abi.DeltaRat
+				bn.dr_init(&opt_dr)
+				local tres = tarith.optimize_tableau(sess.*.arith as *abi.ArithState, sks[0], (qa.*.insts_len & 1) ~= 0, &opt_dr)
+				if (tres == abi.TAB_OPT_FINITE) and (bn.br_sign(bn.dr_d_c(&opt_dr)) == 0) then
+					local sid_0 = ast.sort_of(actx, sks[0])
+					local is_int_0 = (sid_0 < actx.*.sorts_len) and ((actx.*.sorts as *const abi.SortNode)[sid_0].kind == abi.SORT_INT)
+					if not is_int_0 then
+						opt_cex = _mk_rat_ast_term(sess, bn.dr_v_c(&opt_dr), false)
+					end
+				end
+				bn.dr_free(a, &opt_dr)
+			end
+			local _ = scope_pop(sess, 1)
+			seg.seg_free(a, sk_ptr)
+			if not ok_c then
+				seg.seg_free(a, cex_ptr)
+				return quant.QRES_UNKNOWN
+			end
+			local added_new = false
+			if opt_cex ~= abi.ID_NONE then
+				added_new = quant.add_instance(qa, ui, &opt_cex, 1)
+			end
+			if not added_new then
+				added_new = quant.add_instance(qa, ui, cex as *const u32, k)
+			end
+			seg.seg_free(a, cex_ptr)
+			if added_new then
+				return quant.QRES_REFINED
+			end
+			return quant.QRES_UNKNOWN
+		end
+		local _ = scope_pop(sess, 1)
+		seg.seg_free(a, sk_ptr)
+		seg.seg_free(a, cex_ptr)
+		if pst == abi.STATUS_ERR then
+			return quant.QRES_ERR
+		end
+		if pst ~= abi.STATUS_UNSAT then
+			return quant.QRES_UNKNOWN
+		end
+		// Restore live model before checking the next universal (since scope_pop invalidated model)!
+		if (ui + 1) < qa.*.univs_len then
+			local comb_len = qa.*.ground_len + pin_len.*
+			local cb_ptr = seg.seg_alloc(a, (comb_len as usize) * 4)
+			if (cb_ptr as u64) == 0 then
+				sess.*.oom = 1
+				return quant.QRES_ERR
+			end
+			local cb = cb_ptr as *u32
+			local gr = qa.*.ground as *const u32
+			local ci: u32 = 0
+			while ci < qa.*.ground_len do
+				cb[ci] = gr[ci]
+				ci = ci + 1
+			end
+			local pr = pin_p.* as *const u32
+			ci = 0
+			while ci < pin_len.* do
+				cb[qa.*.ground_len + ci] = pr[ci]
+				ci = ci + 1
+			end
+			local rst = _solve_quant_ground(sess, cb as *const u32, comb_len, frag, false)
+			seg.seg_free(a, cb_ptr)
+			if rst ~= abi.STATUS_SAT then
+				return quant.QRES_UNKNOWN
+			end
+		end
+		ui = ui + 1
+	end
+	return quant.QRES_SAT
+end
+
+// Master M9B Quantifier check-sat driver (NNF/Skolem + E-matching + Complete UF MBQI + Symbolic Arith/BV MBQI + Ground Ackermannization)
+function _run_quant_check_sat(sess: *abi.SmtSession, assumps: *const u32, num_assumps: u32): u64
+	if (sess.*.objs_len > 0) or (sess.*.softs_len > 0) or (sess.*.named_len > 0) then
+		return abi.STATUS_UNKNOWN
+	end
+	local a = sess.*.alloc as *seg.SegAlloc
+	local actx = sess.*.ast as *abi.AstContext
+	local bus = sess.*.bus as *abi.TheoryBus
+	local qa: quant.QuantArena
+	quant.init(&qa, a, actx)
+	defer quant.destroy(&qa)
+
+	local asrts = sess.*.asserts as *const u32
+	local i: u32 = 0
+	while i < sess.*.asserts_len do
+		if not quant.preprocess_one(&qa, asrts[i]) then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+	i = 0
+	while i < num_assumps do
+		if not quant.preprocess_one(&qa, assumps[i]) then
+			return abi.STATUS_UNKNOWN
+		end
+		i = i + 1
+	end
+
+	// Initial E-matching / seed round!
+	local _ = quant.ematch_round(&qa, 64)
+
+	local round: u32 = 0
+	while round < 64 do
+		round = round + 1
+		local frag = _classify_quant_frag(actx, qa.ground as *const u32, qa.ground_len, &qa, true)
+		if frag == 0 then
+			// Mixed theory (e.g. UFLIA / AUFLIA / UFLRA / UFBV): try sound Ground Ackermannization for UNSAT!
+			local ack_p: u64 = 0
+			local ack_len: u32 = 0
+			local ack_cap: u32 = 0
+			if quant.ackermannize_ground(&qa, &ack_p, &ack_len, &ack_cap) then
+				local afrag = _classify_quant_frag(actx, ack_p as *const u32, ack_len, &qa, false)
+				if afrag ~= 0 then
+					if scope_push(sess, 1) then
+						local ast_st = _solve_quant_ground(sess, ack_p as *const u32, ack_len, afrag, false)
+						local _p = scope_pop(sess, 1)
+						if ast_st == abi.STATUS_UNSAT then
+							seg.seg_free(a, ack_p as *u8)
+							return abi.STATUS_UNSAT
+						end
+					end
+				end
+			end
+			seg.seg_free(a, ack_p as *u8)
+			// Try another E-matching round to discover new ground terms!
+			if quant.ematch_round(&qa, 64) > 0 then
+				continue
+			end
+			return abi.STATUS_UNKNOWN
+		end
+
+		local gst = _solve_quant_ground(sess, qa.ground as *const u32, qa.ground_len, frag, true)
+		if gst == abi.STATUS_UNSAT then
+			return abi.STATUS_UNSAT
+		end
+		if gst ~= abi.STATUS_SAT then
+			return gst
+		end
+		if qa.univs_len == 0 then
+			return abi.STATUS_SAT
+		end
+
+		if frag == OPT_FRAG_UF then
+			local sctx = sess.*.sat as *const abi.SatSolver
+			local umv: abi.UfModelView
+			if not tbus.build_model(bus, sess.*.term_to_lit as *const u32, sat.model_ptr(sctx), sctx.*.num_vars, &umv) then
+				return abi.STATUS_UNKNOWN
+			end
+			local qres = quant.mbqi_uf_check(&qa, &umv, bus)
+			if qres == quant.QRES_SAT then
+				return abi.STATUS_SAT
+			elseif qres == quant.QRES_REFINED then
+				local _e = quant.ematch_round(&qa, 32)
+				continue
+			end
+			if quant.ematch_round(&qa, 64) > 0 then
+				continue
+			end
+			return abi.STATUS_UNKNOWN
+		else
+			local pin_p: u64 = 0
+			local pin_len: u32 = 0
+			local pin_cap: u32 = 0
+			local qres = _quant_mbqi_symbolic(sess, &qa, frag, &pin_p, &pin_len, &pin_cap)
+			if qres == quant.QRES_SAT then
+				// Materialize and verify the certified model on `sess` so get-model & get-value return the exact witness!
+				local comb_len = qa.ground_len + pin_len
+				local cb_ptr = seg.seg_alloc(a, (comb_len as usize) * 4)
+				if (cb_ptr as u64) == 0 then
+					seg.seg_free(a, pin_p as *u8)
+					sess.*.oom = 1
+					return abi.STATUS_UNKNOWN
+				end
+				local cb = cb_ptr as *u32
+				local gr = qa.ground as *const u32
+				local ci: u32 = 0
+				while ci < qa.ground_len do
+					cb[ci] = gr[ci]
+					ci = ci + 1
+				end
+				local pr = pin_p as *const u32
+				ci = 0
+				while ci < pin_len do
+					cb[qa.ground_len + ci] = pr[ci]
+					ci = ci + 1
+				end
+				seg.seg_free(a, pin_p as *u8)
+				local fin_st = _solve_quant_ground(sess, cb as *const u32, comb_len, frag, true)
+				seg.seg_free(a, cb_ptr)
+				if (fin_st == abi.STATUS_SAT) or (fin_st == abi.STATUS_ERR) then
+					return fin_st
+				end
+				return abi.STATUS_UNKNOWN
+			end
+			seg.seg_free(a, pin_p as *u8)
+			if qres == quant.QRES_ERR then
+				if (sess.*.oom ~= 0) or (qa.oom ~= 0) then
+					return abi.STATUS_UNKNOWN
+				end
+				return abi.STATUS_ERR
+			end
+			if qres == quant.QRES_REFINED then
+				local _e = quant.ematch_round(&qa, 32)
+				if qa.oom ~= 0 then
+					return abi.STATUS_UNKNOWN
+				end
+				continue
+			end
+			if (quant.ematch_round(&qa, 64) > 0) and (qa.oom == 0) then
+				continue
+			end
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	return abi.STATUS_UNKNOWN
+end
+
+// ============================================================================
 // check-sat, check-sat-assuming & Mandatory Model Self-Verification
 // ============================================================================
 
@@ -4016,7 +4712,83 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		tstr.invalidate_model(sess.*.str_st as *abi.StrState)
 	end
 
-	if (sess.*.oom ~= 0) or ((sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0) and (sess.*.non_str_cnt > 0)) then
+	if sess.*.oom ~= 0 then
+		sess.*.last_status = abi.STATUS_UNKNOWN
+		local _ = hsh.out_cstr(out, &s_unk[0])
+		return abi.STATUS_UNKNOWN
+	end
+
+	// M9B Quantifier dispatch: check if any active assertion or assumption contains forall/exists!
+	local has_quant = false
+	local qi_a: u32 = 0
+	local asrts_q = sess.*.asserts as *const u32
+	while qi_a < sess.*.asserts_len do
+		if ast.term_has_quant(actx, asrts_q[qi_a]) then
+			has_quant = true
+			break
+		end
+		qi_a = qi_a + 1
+	end
+	local qi_b: u32 = 0
+	while qi_b < num_assumps do
+		if ast.sort_of(actx, assumps[qi_b]) ~= actx.*.bool_sort then
+			sess.*.last_status = abi.STATUS_UNKNOWN
+			local _ = hsh.out_cstr(out, &s_unk[0])
+			return abi.STATUS_UNKNOWN
+		end
+		if ast.term_has_quant(actx, assumps[qi_b]) then
+			has_quant = true
+		end
+		qi_b = qi_b + 1
+	end
+	if has_quant then
+		// Save assumption TermIds & preserve arith non_linear_seen across assumption-only quantified calls!
+		local a_q = sess.*.alloc as *seg.SegAlloc
+		sess.*.last_assumps_len = 0
+		if num_assumps > 0 then
+			if not _grow_arr(a_q, &sess.*.last_assumps, &sess.*.last_assumps_cap, num_assumps, 4) then
+				sess.*.oom = 1
+				sess.*.last_status = abi.STATUS_UNKNOWN
+				local _ = hsh.out_cstr(out, &s_unk[0])
+				return abi.STATUS_UNKNOWN
+			end
+			local la_q = sess.*.last_assumps as *u32
+			local lqi: u32 = 0
+			while lqi < num_assumps do
+				la_q[lqi] = assumps[lqi]
+				lqi = lqi + 1
+			end
+			sess.*.last_assumps_len = num_assumps
+		end
+		local arith_q = sess.*.arith as *abi.ArithState
+		local saved_nl_q: u32 = 0
+		if (arith_q as u64) ~= 0 then
+			saved_nl_q = arith_q.*.non_linear_seen
+		end
+		local qst = _run_quant_check_sat(sess, assumps, num_assumps)
+		if ((arith_q as u64) ~= 0) and (num_assumps > 0) then
+			arith_q.*.non_linear_seen = saved_nl_q
+		end
+		if qst == abi.STATUS_SAT then
+			sess.*.last_status = abi.STATUS_SAT
+			local _ = hsh.out_cstr(out, &s_sat[0])
+			return abi.STATUS_SAT
+		elseif qst == abi.STATUS_UNSAT then
+			sess.*.last_status = abi.STATUS_UNSAT
+			local _ = hsh.out_cstr(out, &s_unsat[0])
+			return abi.STATUS_UNSAT
+		elseif qst == abi.STATUS_ERR then
+			sess.*.last_status = abi.STATUS_ERR
+			local em_q = "internal soundness bug: quantified model failed direct AST verification"
+			emit_error(sess, &em_q[0])
+			return abi.STATUS_ERR
+		end
+		sess.*.last_status = abi.STATUS_UNKNOWN
+		local _ = hsh.out_cstr(out, &s_unk[0])
+		return abi.STATUS_UNKNOWN
+	end
+
+	if (sess.*.non_uf_cnt > 0) and (sess.*.non_abv_cnt > 0) and (sess.*.non_arith_cnt > 0) and (sess.*.non_fp_cnt > 0) and (sess.*.non_dt_cnt > 0) and (sess.*.non_str_cnt > 0) then
 		sess.*.last_status = abi.STATUS_UNKNOWN
 		local _ = hsh.out_cstr(out, &s_unk[0])
 		return abi.STATUS_UNKNOWN

@@ -123,8 +123,11 @@ enum ExprKind
 	DECIMAL
 	BV_LIT
 	STRING_LIT
+	FORALL
+	EXISTS
+	BVAR
 end
-assert ExprKind.COUNT == 17
+assert ExprKind.COUNT == 20
 
 EXPR_TRUE       = 0 // advise:ignore enum-opportunity
 EXPR_FALSE      = 1
@@ -143,7 +146,10 @@ EXPR_NUMERAL    = 13
 EXPR_DECIMAL    = 14
 EXPR_BV_LIT     = 15
 EXPR_STRING_LIT = 16
-assert EXPR_STRING_LIT == ExprKind.STRING_LIT
+EXPR_FORALL     = 17
+EXPR_EXISTS     = 18
+EXPR_BVAR       = 19
+assert EXPR_BVAR == ExprKind.BVAR
 
 // Caller-owned bump arena header (24 bytes)
 struct Arena, layout=c
@@ -357,6 +363,7 @@ TERM_PURE_ARITH = 16
 TERM_PURE_FP    = 32
 TERM_PURE_DT    = 64
 TERM_PURE_STR   = 128
+TERM_HAS_QUANT  = 256
 
 // Interned symbol span in AstContext.str_bytes (16 bytes)
 struct SymSpan, layout=c
@@ -439,11 +446,23 @@ struct AstContext, layout=c
 	dt_ctors:      u64
 	dt_ctors_len:  u32
 	dt_ctors_cap:  u32
-	dt_sels:       u64
-	dt_sels_len:   u32
-	dt_sels_cap:   u32
+	dt_sels:             u64
+	dt_sels_len:         u32
+	dt_sels_cap:         u32
+	quants:              u64
+	quants_len:          u32
+	quants_cap:          u32
+	quant_var_sorts:     u64
+	quant_var_sorts_len: u32
+	quant_var_sorts_cap: u32
+	quant_pats:          u64
+	quant_pats_len:      u32
+	quant_pats_cap:      u32
+	quant_pat_terms:     u64
+	quant_pat_terms_len: u32
+	quant_pat_terms_cap: u32
 end
-assert AstContext.SIZE == 216
+assert AstContext.SIZE == 280
 
 // Read-only candidate model view for independent AST model_check (24 bytes)
 struct ModelView, layout=c
@@ -1623,3 +1642,27 @@ struct SoftAssert, layout=c
 	_pad1:     u32
 end
 assert SoftAssert.SIZE == 80
+
+// ============================================================================
+// M9B: First-Order Quantifiers (forall / exists, :pattern E-matching & MBQI)
+// ============================================================================
+
+// Quantifier multi-pattern trigger descriptor (8 bytes)
+struct QuantPat, layout=c
+	terms_off: u32
+	terms_len: u32
+end
+assert QuantPat.SIZE == 8
+
+// Quantifier binder descriptor in AstContext (32 bytes)
+struct QuantDesc, layout=c
+	vars_off:  u32 // offset into AstContext.quant_var_sorts
+	vars_len:  u32 // number of bound variables (>= 1)
+	pats_off:  u32 // offset into AstContext.quant_pats
+	pats_len:  u32 // number of :pattern multi-patterns
+	body_tid:  u32
+	is_forall: u32 // 1 = forall, 0 = exists
+	_pad0:     u32
+	_pad1:     u32
+end
+assert QuantDesc.SIZE == 32

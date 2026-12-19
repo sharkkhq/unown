@@ -11,6 +11,13 @@ import "build/asm/unown/core/hash.asm" as hsh
 
 const MAX_ITEMS: u32 = 0x1fffffff
 
+struct _DepthMemo
+	alloc: u64
+	slots: u64
+	cap:   u32
+	count: u32
+end
+
 region text
 
 function _zero(dst: *u8, len: usize)
@@ -66,6 +73,10 @@ export function destroy(ctx: *abi.AstContext)
 	seg.seg_free(a, ctx.*.dt_sorts as *u8)
 	seg.seg_free(a, ctx.*.dt_ctors as *u8)
 	seg.seg_free(a, ctx.*.dt_sels as *u8)
+	seg.seg_free(a, ctx.*.quants as *u8)
+	seg.seg_free(a, ctx.*.quant_var_sorts as *u8)
+	seg.seg_free(a, ctx.*.quant_pats as *u8)
+	seg.seg_free(a, ctx.*.quant_pat_terms as *u8)
 	_zero(ctx as *u8, sizeof(abi.AstContext))
 end
 
@@ -1099,6 +1110,13 @@ end
 
 function _compute_term_flags(ctx: *const abi.AstContext, kind: u32, sort: u32, aux: u32, args: *const u32, args_len: u32): u32
 	local flags: u32 = 0
+	// Open De Bruijn variables and quantifiers are never ground pure theory terms.
+	if kind == abi.EXPR_BVAR then
+		return 0
+	end
+	if (kind == abi.EXPR_FORALL) or (kind == abi.EXPR_EXISTS) then
+		return abi.TERM_HAS_QUANT
+	end
 	// 1. Check TERM_PURE_BOOL (implies TERM_PURE_UF, TERM_PURE_BV, TERM_PURE_ABV, and TERM_PURE_ARITH!)
 	if sort == ctx.*.bool_sort then
 		if (kind == abi.EXPR_TRUE) or (kind == abi.EXPR_FALSE) or (kind == abi.EXPR_CONST) then
@@ -1418,6 +1436,20 @@ function _compute_term_flags(ctx: *const abi.AstContext, kind: u32, sort: u32, a
 			if all_str then
 				flags = flags | abi.TERM_PURE_STR
 			end
+		end
+	end
+
+	// 9. Propagate TERM_HAS_QUANT through any compound node.
+	if (args_len > 0) and ((flags & abi.TERM_HAS_QUANT) == 0) then
+		local terms = ctx.*.terms as *const abi.TermNode
+		local qi: u32 = 0
+		while qi < args_len do
+			local cid = args[qi]
+			if (cid < ctx.*.terms_len) and ((terms[cid].flags & abi.TERM_HAS_QUANT) ~= 0) then
+				flags = flags | abi.TERM_HAS_QUANT
+				break
+			end
+			qi = qi + 1
 		end
 	end
 
@@ -2063,6 +2095,1074 @@ export function instantiate_term(ctx: *abi.AstContext, root: u32, param_vals: *c
 		end
 	end
 	return memo[root]
+end
+
+// ============================================================================
+// M9B: Quantifiers, De Bruijn Variables, Patterns & Substitution
+// ============================================================================
+
+export function term_has_quant(ctx: *const abi.AstContext, tid: u32): bool
+	if tid >= ctx.*.terms_len then
+		return false
+	end
+	local terms = ctx.*.terms as *const abi.TermNode
+	return (terms[tid].flags & abi.TERM_HAS_QUANT) ~= 0
+end
+
+export function mk_bvar(ctx: *abi.AstContext, sort: u32, db_idx: u32): u32
+	local nd: abi.TermNode
+	nd.kind = abi.EXPR_BVAR
+	nd.sort = sort
+	nd.sym = db_idx
+	nd.aux = 0
+	nd.args_off = 0
+	nd.args_len = 0
+	nd.hash = 0
+	nd.flags = 0
+	nd.aux2 = 0
+	return _term_intern(ctx, &nd, 0 as *const u32)
+end
+
+export function mk_quant(ctx: *abi.AstContext, is_forall: bool, var_sorts: *const u32, vars_len: u32, body_tid: u32): u32
+	if (ctx.*.oom ~= 0) or (vars_len < 1) or (vars_len > MAX_ITEMS) then
+		return abi.ID_NONE
+	end
+	if (body_tid >= ctx.*.terms_len) or ((var_sorts as u64) == 0) then
+		return abi.ID_NONE
+	end
+	local terms = ctx.*.terms as *const abi.TermNode
+	if terms[body_tid].sort ~= ctx.*.bool_sort then
+		return abi.ID_NONE
+	end
+	local vj: u32 = 0
+	while vj < vars_len do
+		if var_sorts[vj] >= ctx.*.sorts_len then
+			return abi.ID_NONE
+		end
+		vj = vj + 1
+	end
+
+	local a = ctx.*.alloc as *seg.SegAlloc
+	local voff = ctx.*.quant_var_sorts_len
+	if vars_len > (MAX_ITEMS - voff) then
+		ctx.*.oom = 1
+		return abi.ID_NONE
+	end
+	local vneed = voff + vars_len
+
+	// Detect aliasing with ctx.quant_var_sorts before realloc may move the buffer.
+	local old_base = ctx.*.quant_var_sorts
+	local src_addr = var_sorts as u64
+	local alias = false
+	local alias_off: u32 = 0
+	if (old_base ~= 0) and (src_addr >= old_base) then
+		local delta = src_addr - old_base
+		if (delta & 3) == 0 then
+			local off64 = delta >> 2
+			if off64 <= (voff as u64) then
+				local off32 = off64 as u32
+				if (vars_len <= voff) and (off32 <= (voff - vars_len)) then
+					alias = true
+					alias_off = off32
+				end
+			end
+		end
+	end
+
+	if not _grow_dt_arr(a, &ctx.*.quant_var_sorts, &ctx.*.quant_var_sorts_cap, vneed, 4) then
+		ctx.*.oom = 1
+		return abi.ID_NONE
+	end
+	local dsts = ctx.*.quant_var_sorts as *u32
+	local vi: u32 = 0
+	while vi < vars_len do
+		if alias then
+			dsts[voff + vi] = dsts[alias_off + vi]
+		else
+			dsts[voff + vi] = var_sorts[vi]
+		end
+		vi = vi + 1
+	end
+	ctx.*.quant_var_sorts_len = vneed
+
+	if ctx.*.quants_len >= MAX_ITEMS then
+		ctx.*.quant_var_sorts_len = voff
+		ctx.*.oom = 1
+		return abi.ID_NONE
+	end
+	local qid = ctx.*.quants_len
+	if not _grow_dt_arr(a, &ctx.*.quants, &ctx.*.quants_cap, qid + 1, sizeof(abi.QuantDesc)) then
+		ctx.*.quant_var_sorts_len = voff
+		ctx.*.oom = 1
+		return abi.ID_NONE
+	end
+	local qs = ctx.*.quants as *abi.QuantDesc
+	qs[qid].vars_off = voff
+	qs[qid].vars_len = vars_len
+	qs[qid].pats_off = ctx.*.quant_pats_len
+	qs[qid].pats_len = 0
+	qs[qid].body_tid = body_tid
+	if is_forall then
+		qs[qid].is_forall = 1
+	else
+		qs[qid].is_forall = 0
+	end
+	qs[qid]._pad0 = 0
+	qs[qid]._pad1 = 0
+	ctx.*.quants_len = qid + 1
+
+	local kind: u32 = abi.EXPR_EXISTS
+	if is_forall then
+		kind = abi.EXPR_FORALL
+	end
+	local nd: abi.TermNode
+	nd.kind = kind
+	nd.sort = ctx.*.bool_sort
+	nd.sym = qid
+	nd.aux = qid
+	nd.args_off = 0
+	nd.args_len = 1
+	nd.hash = 0
+	nd.flags = 0
+	nd.aux2 = 0
+	local arg: [1]u32
+	arg[0] = body_tid
+	local tid = _term_intern(ctx, &nd, &arg[0])
+	if tid == abi.ID_NONE then
+		ctx.*.quants_len = qid
+		ctx.*.quant_var_sorts_len = voff
+		return abi.ID_NONE
+	end
+	return tid
+end
+
+export function quant_add_pat(ctx: *abi.AstContext, quant_tid: u32, pat_terms: *const u32, pat_len: u32): bool
+	if (ctx.*.oom ~= 0) or (quant_tid >= ctx.*.terms_len) or (pat_len < 1) or (pat_len > MAX_ITEMS) then
+		return false
+	end
+	if (pat_terms as u64) == 0 then
+		return false
+	end
+	local terms = ctx.*.terms as *const abi.TermNode
+	local qnd = terms[quant_tid]
+	if (qnd.kind ~= abi.EXPR_FORALL) and (qnd.kind ~= abi.EXPR_EXISTS) then
+		return false
+	end
+	local qid = qnd.aux
+	if qid >= ctx.*.quants_len then
+		return false
+	end
+	local pj: u32 = 0
+	while pj < pat_len do
+		if pat_terms[pj] >= ctx.*.terms_len then
+			return false
+		end
+		pj = pj + 1
+	end
+
+	local a = ctx.*.alloc as *seg.SegAlloc
+	local toff = ctx.*.quant_pat_terms_len
+	if pat_len > (MAX_ITEMS - toff) then
+		ctx.*.oom = 1
+		return false
+	end
+	local tneed = toff + pat_len
+
+	// Detect aliasing with ctx.quant_pat_terms before growing.
+	local old_base = ctx.*.quant_pat_terms
+	local src_addr = pat_terms as u64
+	local alias = false
+	local alias_off: u32 = 0
+	if (old_base ~= 0) and (src_addr >= old_base) then
+		local delta = src_addr - old_base
+		if (delta & 3) == 0 then
+			local off64 = delta >> 2
+			if off64 <= (toff as u64) then
+				local off32 = off64 as u32
+				if (pat_len <= toff) and (off32 <= (toff - pat_len)) then
+					alias = true
+					alias_off = off32
+				end
+			end
+		end
+	end
+
+	if not _grow_dt_arr(a, &ctx.*.quant_pat_terms, &ctx.*.quant_pat_terms_cap, tneed, 4) then
+		ctx.*.oom = 1
+		return false
+	end
+	local dsts = ctx.*.quant_pat_terms as *u32
+	local ti: u32 = 0
+	while ti < pat_len do
+		if alias then
+			dsts[toff + ti] = dsts[alias_off + ti]
+		else
+			dsts[toff + ti] = pat_terms[ti]
+		end
+		ti = ti + 1
+	end
+	ctx.*.quant_pat_terms_len = tneed
+
+	local pidx = ctx.*.quant_pats_len
+	if pidx >= MAX_ITEMS then
+		ctx.*.quant_pat_terms_len = toff
+		ctx.*.oom = 1
+		return false
+	end
+	if not _grow_dt_arr(a, &ctx.*.quant_pats, &ctx.*.quant_pats_cap, pidx + 1, sizeof(abi.QuantPat)) then
+		ctx.*.quant_pat_terms_len = toff
+		ctx.*.oom = 1
+		return false
+	end
+	local parr = ctx.*.quant_pats as *abi.QuantPat
+	parr[pidx].terms_off = toff
+	parr[pidx].terms_len = pat_len
+	ctx.*.quant_pats_len = pidx + 1
+	local qs = ctx.*.quants as *abi.QuantDesc
+	if qs[qid].pats_len == 0 then
+		qs[qid].pats_off = pidx
+	end
+	qs[qid].pats_len = qs[qid].pats_len + 1
+	return true
+end
+
+function _dm_free(m: *_DepthMemo)
+	if m.*.slots ~= 0 then
+		local a = m.*.alloc as *seg.SegAlloc
+		seg.seg_free(a, m.*.slots as *u8)
+		m.*.slots = 0
+	end
+end
+
+function _dm_init(m: *_DepthMemo, a: *seg.SegAlloc, cap: u32): bool
+	m.*.alloc = a as u64
+	m.*.slots = 0
+	m.*.cap = 0
+	m.*.count = 0
+	local bytes: usize = (cap as usize) * 12
+	local ptr = seg.seg_alloc(a, bytes)
+	if (ptr as u64) == 0 then
+		return false
+	end
+	_zero(ptr, bytes)
+	m.*.slots = ptr as u64
+	m.*.cap = cap
+	return true
+end
+
+function _dm_rehash(m: *_DepthMemo, ncap: u32): bool
+	local a = m.*.alloc as *seg.SegAlloc
+	local bytes: usize = (ncap as usize) * 12
+	local ptr = seg.seg_alloc(a, bytes)
+	if (ptr as u64) == 0 then
+		return false
+	end
+	_zero(ptr, bytes)
+	local arr = ptr as *u32
+	local old = m.*.slots as *const u32
+	local oldcap = m.*.cap
+	local mask = ncap - 1
+	local i: u32 = 0
+	while i < oldcap do
+		local key = old[i * 3]
+		if key ~= 0 then
+			local tid = key - 1
+			local dep = old[i * 3 + 1]
+			local val = old[i * 3 + 2]
+			local h = hsh.combine(tid as u64, dep as u64)
+			local slot = (h as u32) & mask
+			while arr[slot * 3] ~= 0 do
+				slot = (slot + 1) & mask
+			end
+			arr[slot * 3] = key
+			arr[slot * 3 + 1] = dep
+			arr[slot * 3 + 2] = val
+		end
+		i = i + 1
+	end
+	seg.seg_free(a, m.*.slots as *u8)
+	m.*.slots = ptr as u64
+	m.*.cap = ncap
+	return true
+end
+
+function _dm_get(m: *const _DepthMemo, tid: u32, depth: u32): u32
+	if m.*.cap == 0 then
+		return abi.ID_NONE
+	end
+	local arr = m.*.slots as *const u32
+	local mask = m.*.cap - 1
+	local key = tid + 1
+	local h = hsh.combine(tid as u64, depth as u64)
+	local slot = (h as u32) & mask
+	local res: u32 = abi.ID_NONE
+	while true do
+		local k = arr[slot * 3]
+		if k == 0 then
+			break
+		end
+		if (k == key) and (arr[slot * 3 + 1] == depth) then
+			res = arr[slot * 3 + 2]
+			break
+		end
+		slot = (slot + 1) & mask
+	end
+	return res
+end
+
+function _dm_put(m: *_DepthMemo, tid: u32, depth: u32, val: u32): bool
+	if (m.*.cap == 0) or ((((m.*.count as u64) + 1) * 4) >= ((m.*.cap as u64) * 3)) then
+		local ncap = m.*.cap * 2
+		if ncap < 64 then
+			ncap = 64
+		end
+		if (ncap > MAX_ITEMS) or (not _dm_rehash(m, ncap)) then
+			return false
+		end
+	end
+	local arr = m.*.slots as *u32
+	local mask = m.*.cap - 1
+	local key = tid + 1
+	local h = hsh.combine(tid as u64, depth as u64)
+	local slot = (h as u32) & mask
+	local done = false
+	while not done do
+		local k = arr[slot * 3]
+		if k == 0 then
+			arr[slot * 3] = key
+			arr[slot * 3 + 1] = depth
+			arr[slot * 3 + 2] = val
+			m.*.count = m.*.count + 1
+			done = true
+		elseif (k == key) and (arr[slot * 3 + 1] == depth) then
+			arr[slot * 3 + 2] = val
+			done = true
+		else
+			slot = (slot + 1) & mask
+		end
+	end
+	return true
+end
+
+function _grow_scratch(a: *seg.SegAlloc, old: *u8, old_cap: u32, need: u32, elem_sz: usize): (*u8, u32)
+	if need <= old_cap then
+		return old, old_cap
+	end
+	if need > MAX_ITEMS then
+		return 0 as *u8, old_cap
+	end
+	local ncap = old_cap
+	if ncap < 32 then
+		ncap = 32
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, old, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return 0 as *u8, old_cap
+	end
+	return np, ncap
+end
+
+// Shared iterative substitution engine:
+//   mode == 0: shift free De Bruijn indices by n_vars
+//   mode == 1: substitute De Bruijn indices [depth, depth + n_vars) with ground_args
+function _subst_by_depth(ctx: *abi.AstContext, root_tid: u32, ground_args: *const u32, n_vars: u32, mode: u32): u32
+	if (ctx.*.oom ~= 0) or (root_tid >= ctx.*.terms_len) then
+		return abi.ID_NONE
+	end
+	local a = ctx.*.alloc as *seg.SegAlloc
+	local memo: _DepthMemo
+	if not _dm_init(&memo, a, 64) then
+		ctx.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer _dm_free(&memo)
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, 64 * 16)
+	if (stk_ptr as u64) == 0 then
+		ctx.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk_len: u32 = 1
+	local stk = stk_ptr as *u32
+	stk[0] = root_tid
+	stk[1] = 0
+	stk[2] = 0
+	stk[3] = 0
+
+	local tmp_ptr: *u8 = 0 as *u8
+	local tmp_cap: u32 = 0
+	defer seg.seg_free(a, tmp_ptr)
+	local vs_ptr: *u8 = 0 as *u8
+	local vs_cap: u32 = 0
+	defer seg.seg_free(a, vs_ptr)
+
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		stk = stk_ptr as *u32
+		local tid = stk[stk_len * 4]
+		local stage = stk[stk_len * 4 + 1]
+		local depth = stk[stk_len * 4 + 2]
+		if _dm_get(&memo, tid, depth) == abi.ID_NONE then
+			local terms = ctx.*.terms as *const abi.TermNode
+			local nd = terms[tid]
+			local kind = nd.kind
+			if kind == abi.EXPR_BVAR then
+				local db = nd.sym
+				local res = tid
+				if mode == 0 then
+					if db >= depth then
+						local ndb64 = (db as u64) + (n_vars as u64)
+						if ndb64 > 0xffffffff then
+							return abi.ID_NONE
+						end
+						res = mk_bvar(ctx, nd.sort, ndb64 as u32)
+						if res == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+					end
+				else
+					local db64 = db as u64
+					local d64 = depth as u64
+					local lim64 = d64 + (n_vars as u64)
+					if db64 < d64 then
+						res = tid
+					elseif db64 < lim64 then
+						local gi = (n_vars - 1) - (db - depth)
+						res = ground_args[gi]
+					else
+						res = mk_bvar(ctx, nd.sort, db - n_vars)
+						if res == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+					end
+				end
+				if not _dm_put(&memo, tid, depth, res) then
+					ctx.*.oom = 1
+					return abi.ID_NONE
+				end
+			elseif (kind == abi.EXPR_FORALL) or (kind == abi.EXPR_EXISTS) then
+				local qid = nd.aux
+				if qid >= ctx.*.quants_len then
+					return abi.ID_NONE
+				end
+				local qd = (ctx.*.quants as *const abi.QuantDesc)[qid]
+				if qd.vars_len < 1 then
+					return abi.ID_NONE
+				end
+				local m = qd.vars_len
+				local cdepth = depth + m
+				if cdepth < depth then
+					return abi.ID_NONE
+				end
+				local body_orig = (ctx.*.term_args as *const u32)[nd.args_off]
+				if stage == 0 then
+					local total_pat: u32 = 0
+					local pi: u32 = 0
+					while pi < qd.pats_len do
+						local prec = (ctx.*.quant_pats as *const abi.QuantPat)[qd.pats_off + pi]
+						if prec.terms_len > (MAX_ITEMS - total_pat) then
+							return abi.ID_NONE
+						end
+						total_pat = total_pat + prec.terms_len
+						pi = pi + 1
+					end
+					if (stk_len > (MAX_ITEMS - 2)) or (total_pat > (MAX_ITEMS - stk_len - 2)) then
+						return abi.ID_NONE
+					end
+					local need_stk = stk_len + 2 + total_pat
+					if need_stk > stk_cap then
+						local ncap = stk_cap
+						while ncap < need_stk do
+							if ncap > (MAX_ITEMS >> 1) then
+								ctx.*.oom = 1
+								return abi.ID_NONE
+							end
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 16)
+						if (np as u64) == 0 then
+							ctx.*.oom = 1
+							return abi.ID_NONE
+						end
+						stk_ptr = np
+						stk_cap = ncap
+					end
+					stk = stk_ptr as *u32
+					stk[stk_len * 4] = tid
+					stk[stk_len * 4 + 1] = 1
+					stk[stk_len * 4 + 2] = depth
+					stk[stk_len * 4 + 3] = 0
+					stk_len = stk_len + 1
+					if _dm_get(&memo, body_orig, cdepth) == abi.ID_NONE then
+						stk[stk_len * 4] = body_orig
+						stk[stk_len * 4 + 1] = 0
+						stk[stk_len * 4 + 2] = cdepth
+						stk[stk_len * 4 + 3] = 0
+						stk_len = stk_len + 1
+					end
+					pi = 0
+					while pi < qd.pats_len do
+						local prec = (ctx.*.quant_pats as *const abi.QuantPat)[qd.pats_off + pi]
+						local tj: u32 = 0
+						while tj < prec.terms_len do
+							local pt = (ctx.*.quant_pat_terms as *const u32)[prec.terms_off + tj]
+							if _dm_get(&memo, pt, cdepth) == abi.ID_NONE then
+								stk[stk_len * 4] = pt
+								stk[stk_len * 4 + 1] = 0
+								stk[stk_len * 4 + 2] = cdepth
+								stk[stk_len * 4 + 3] = 0
+								stk_len = stk_len + 1
+							end
+							tj = tj + 1
+						end
+						pi = pi + 1
+					end
+				else
+					local new_body = _dm_get(&memo, body_orig, cdepth)
+					if new_body == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					if m > vs_cap then
+						local ncap = vs_cap
+						if ncap < 16 then
+							ncap = 16
+						end
+						while ncap < m do
+							if ncap > (MAX_ITEMS >> 1) then
+								ncap = m
+								break
+							end
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, vs_ptr, (ncap as usize) * 4)
+						if (np as u64) == 0 then
+							ctx.*.oom = 1
+							return abi.ID_NONE
+						end
+						vs_ptr = np
+						vs_cap = ncap
+					end
+					local vs = vs_ptr as *u32
+					local qvs = ctx.*.quant_var_sorts as *const u32
+					local si: u32 = 0
+					while si < m do
+						vs[si] = qvs[qd.vars_off + si]
+						si = si + 1
+					end
+					local new_q = mk_quant(ctx, qd.is_forall ~= 0, vs, m, new_body)
+					if new_q == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local pi: u32 = 0
+					while pi < qd.pats_len do
+						local pat = (ctx.*.quant_pats as *const abi.QuantPat)[qd.pats_off + pi]
+						local tlen = pat.terms_len
+						if tlen > tmp_cap then
+							local ncap = tmp_cap
+							if ncap < 16 then
+								ncap = 16
+							end
+							while ncap < tlen do
+								if ncap > (MAX_ITEMS >> 1) then
+									ncap = tlen
+									break
+								end
+								ncap = ncap * 2
+							end
+							local np = seg.seg_realloc(a, tmp_ptr, (ncap as usize) * 4)
+							if (np as u64) == 0 then
+								ctx.*.oom = 1
+								return abi.ID_NONE
+							end
+							tmp_ptr = np
+							tmp_cap = ncap
+						end
+						local tmp = tmp_ptr as *u32
+						local tj: u32 = 0
+						while tj < tlen do
+							local opt = (ctx.*.quant_pat_terms as *const u32)[pat.terms_off + tj]
+							local npt = _dm_get(&memo, opt, cdepth)
+							if npt == abi.ID_NONE then
+								return abi.ID_NONE
+							end
+							tmp[tj] = npt
+							tj = tj + 1
+						end
+						if not quant_add_pat(ctx, new_q, tmp, tlen) then
+							return abi.ID_NONE
+						end
+						pi = pi + 1
+					end
+					if not _dm_put(&memo, tid, depth, new_q) then
+						ctx.*.oom = 1
+						return abi.ID_NONE
+					end
+				end
+			elseif nd.args_len == 0 then
+				if not _dm_put(&memo, tid, depth, tid) then
+					ctx.*.oom = 1
+					return abi.ID_NONE
+				end
+			elseif stage == 0 then
+				local n = nd.args_len
+				if stk_len > (MAX_ITEMS - 1) then
+					return abi.ID_NONE
+				end
+				if n > (MAX_ITEMS - stk_len - 1) then
+					return abi.ID_NONE
+				end
+				local need_stk = stk_len + 1 + n
+				if need_stk > stk_cap then
+					local ncap = stk_cap
+					while ncap < need_stk do
+						if ncap > (MAX_ITEMS >> 1) then
+							ctx.*.oom = 1
+							return abi.ID_NONE
+						end
+						ncap = ncap * 2
+					end
+					local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 16)
+					if (np as u64) == 0 then
+						ctx.*.oom = 1
+						return abi.ID_NONE
+					end
+					stk_ptr = np
+					stk_cap = ncap
+				end
+				stk = stk_ptr as *u32
+				stk[stk_len * 4] = tid
+				stk[stk_len * 4 + 1] = 1
+				stk[stk_len * 4 + 2] = depth
+				stk[stk_len * 4 + 3] = 0
+				stk_len = stk_len + 1
+				local targs = ctx.*.term_args as *const u32
+				local k: u32 = 0
+				while k < n do
+					local cid = targs[nd.args_off + k]
+					if _dm_get(&memo, cid, depth) == abi.ID_NONE then
+						stk[stk_len * 4] = cid
+						stk[stk_len * 4 + 1] = 0
+						stk[stk_len * 4 + 2] = depth
+						stk[stk_len * 4 + 3] = 0
+						stk_len = stk_len + 1
+					end
+					k = k + 1
+				end
+			else
+				local n = nd.args_len
+				if n > tmp_cap then
+					local ncap = tmp_cap
+					if ncap < 16 then
+						ncap = 16
+					end
+					while ncap < n do
+						if ncap > (MAX_ITEMS >> 1) then
+							ncap = n
+							break
+						end
+						ncap = ncap * 2
+					end
+					local np = seg.seg_realloc(a, tmp_ptr, (ncap as usize) * 4)
+					if (np as u64) == 0 then
+						ctx.*.oom = 1
+						return abi.ID_NONE
+					end
+					tmp_ptr = np
+					tmp_cap = ncap
+				end
+				local tmp = tmp_ptr as *u32
+				local targs = ctx.*.term_args as *const u32
+				local changed = false
+				local k: u32 = 0
+				while k < n do
+					local oc = targs[nd.args_off + k]
+					local nc = _dm_get(&memo, oc, depth)
+					if nc == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					if nc ~= oc then
+						changed = true
+					end
+					tmp[k] = nc
+					k = k + 1
+				end
+				local res = tid
+				if changed then
+					res = _term_intern(ctx, &nd, tmp)
+					if res == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+				end
+				if not _dm_put(&memo, tid, depth, res) then
+					ctx.*.oom = 1
+					return abi.ID_NONE
+				end
+			end
+		end
+	end
+	return _dm_get(&memo, root_tid, 0)
+end
+
+export function shift_bvars(ctx: *abi.AstContext, root_tid: u32, delta: u32): u32
+	if (ctx.*.oom ~= 0) or (root_tid >= ctx.*.terms_len) then
+		return abi.ID_NONE
+	end
+	if delta == 0 then
+		return root_tid
+	end
+	return _subst_by_depth(ctx, root_tid, 0 as *const u32, delta, 0)
+end
+
+export function subst_quant_body(ctx: *abi.AstContext, body_tid: u32, ground_args: *const u32, n_vars: u32): u32
+	if (ctx.*.oom ~= 0) or (body_tid >= ctx.*.terms_len) then
+		return abi.ID_NONE
+	end
+	if (n_vars > 0) and ((ground_args as u64) == 0) then
+		return abi.ID_NONE
+	end
+	if n_vars == 0 then
+		return body_tid
+	end
+	return _subst_by_depth(ctx, body_tid, ground_args, n_vars, 1)
+end
+
+export function subst_consts(ctx: *abi.AstContext, root_tid: u32, src_tids: *const u32, dst_tids: *const u32, n_pairs: u32): u32
+	if (ctx.*.oom ~= 0) or (root_tid >= ctx.*.terms_len) then
+		return abi.ID_NONE
+	end
+	if n_pairs == 0 then
+		return root_tid
+	end
+	if ((src_tids as u64) == 0) or ((dst_tids as u64) == 0) then
+		return abi.ID_NONE
+	end
+	local vi: u32 = 0
+	while vi < n_pairs do
+		if dst_tids[vi] >= ctx.*.terms_len then
+			return abi.ID_NONE
+		end
+		vi = vi + 1
+	end
+	local orig_n = ctx.*.terms_len
+	local a = ctx.*.alloc as *seg.SegAlloc
+	local memo_ptr = seg.seg_alloc(a, (orig_n as usize) * 4)
+	if (memo_ptr as u64) == 0 then
+		ctx.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, memo_ptr)
+	local memo = memo_ptr as *u32
+	local mi: u32 = 0
+	while mi < orig_n do
+		memo[mi] = abi.ID_NONE
+		mi = mi + 1
+	end
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, 64 * 8)
+	if (stk_ptr as u64) == 0 then
+		ctx.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk_len: u32 = 1
+	local stk = stk_ptr as *u32
+	stk[0] = root_tid
+	stk[1] = 0
+
+	local tmp_ptr: *u8 = 0 as *u8
+	local tmp_cap: u32 = 0
+	defer seg.seg_free(a, tmp_ptr)
+	local vs_ptr: *u8 = 0 as *u8
+	local vs_cap: u32 = 0
+	defer seg.seg_free(a, vs_ptr)
+
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		stk = stk_ptr as *u32
+		local tid = stk[stk_len * 2]
+		local stage = stk[stk_len * 2 + 1]
+		if memo[tid] == abi.ID_NONE then
+			local matched = false
+			local mapped: u32 = 0
+			local mj: u32 = 0
+			while mj < n_pairs do
+				if src_tids[mj] == tid then
+					matched = true
+					mapped = dst_tids[mj]
+					break
+				end
+				mj = mj + 1
+			end
+			if matched then
+				memo[tid] = mapped
+			else
+				local terms = ctx.*.terms as *const abi.TermNode
+				local nd = terms[tid]
+				local kind = nd.kind
+				if (kind == abi.EXPR_FORALL) or (kind == abi.EXPR_EXISTS) then
+					local qid = nd.aux
+					if qid >= ctx.*.quants_len then
+						return abi.ID_NONE
+					end
+					local qd = (ctx.*.quants as *const abi.QuantDesc)[qid]
+					if qd.vars_len < 1 then
+						return abi.ID_NONE
+					end
+					local m = qd.vars_len
+					local body_orig = (ctx.*.term_args as *const u32)[nd.args_off]
+					if body_orig >= orig_n then
+						return abi.ID_NONE
+					end
+					if stage == 0 then
+						local total_pat: u32 = 0
+						local pi: u32 = 0
+						while pi < qd.pats_len do
+							local prec = (ctx.*.quant_pats as *const abi.QuantPat)[qd.pats_off + pi]
+							if prec.terms_len > (MAX_ITEMS - total_pat) then
+								return abi.ID_NONE
+							end
+							total_pat = total_pat + prec.terms_len
+							pi = pi + 1
+						end
+						if (stk_len > (MAX_ITEMS - 2)) or (total_pat > (MAX_ITEMS - stk_len - 2)) then
+							return abi.ID_NONE
+						end
+						local need_stk = stk_len + 2 + total_pat
+						if need_stk > stk_cap then
+							local ncap = stk_cap
+							while ncap < need_stk do
+								if ncap > (MAX_ITEMS >> 1) then
+									ctx.*.oom = 1
+									return abi.ID_NONE
+								end
+								ncap = ncap * 2
+							end
+							local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+							if (np as u64) == 0 then
+								ctx.*.oom = 1
+								return abi.ID_NONE
+							end
+							stk_ptr = np
+							stk_cap = ncap
+						end
+						stk = stk_ptr as *u32
+						stk[stk_len * 2] = tid
+						stk[stk_len * 2 + 1] = 1
+						stk_len = stk_len + 1
+						if memo[body_orig] == abi.ID_NONE then
+							stk[stk_len * 2] = body_orig
+							stk[stk_len * 2 + 1] = 0
+							stk_len = stk_len + 1
+						end
+						pi = 0
+						while pi < qd.pats_len do
+							local prec = (ctx.*.quant_pats as *const abi.QuantPat)[qd.pats_off + pi]
+							local tj: u32 = 0
+							while tj < prec.terms_len do
+								local pt = (ctx.*.quant_pat_terms as *const u32)[prec.terms_off + tj]
+								if pt >= orig_n then
+									return abi.ID_NONE
+								end
+								if memo[pt] == abi.ID_NONE then
+									stk[stk_len * 2] = pt
+									stk[stk_len * 2 + 1] = 0
+									stk_len = stk_len + 1
+								end
+								tj = tj + 1
+							end
+							pi = pi + 1
+						end
+					else
+						local new_body = memo[body_orig]
+						if new_body == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+						if m > vs_cap then
+							local ncap = vs_cap
+							if ncap < 16 then
+								ncap = 16
+							end
+							while ncap < m do
+								if ncap > (MAX_ITEMS >> 1) then
+									ncap = m
+									break
+								end
+								ncap = ncap * 2
+							end
+							local np = seg.seg_realloc(a, vs_ptr, (ncap as usize) * 4)
+							if (np as u64) == 0 then
+								ctx.*.oom = 1
+								return abi.ID_NONE
+							end
+							vs_ptr = np
+							vs_cap = ncap
+						end
+						local vs = vs_ptr as *u32
+						local qvs = ctx.*.quant_var_sorts as *const u32
+						local si: u32 = 0
+						while si < m do
+							vs[si] = qvs[qd.vars_off + si]
+							si = si + 1
+						end
+						local new_q = mk_quant(ctx, qd.is_forall ~= 0, vs, m, new_body)
+						if new_q == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+						local pi: u32 = 0
+						while pi < qd.pats_len do
+							local pat = (ctx.*.quant_pats as *const abi.QuantPat)[qd.pats_off + pi]
+							local tlen = pat.terms_len
+							if tlen > tmp_cap then
+								local ncap = tmp_cap
+								if ncap < 16 then
+									ncap = 16
+								end
+								while ncap < tlen do
+									if ncap > (MAX_ITEMS >> 1) then
+										ncap = tlen
+										break
+									end
+									ncap = ncap * 2
+								end
+								local np = seg.seg_realloc(a, tmp_ptr, (ncap as usize) * 4)
+								if (np as u64) == 0 then
+									ctx.*.oom = 1
+									return abi.ID_NONE
+								end
+								tmp_ptr = np
+								tmp_cap = ncap
+							end
+							local tmp = tmp_ptr as *u32
+							local tj: u32 = 0
+							while tj < tlen do
+								local opt = (ctx.*.quant_pat_terms as *const u32)[pat.terms_off + tj]
+								if opt >= orig_n then
+									return abi.ID_NONE
+								end
+								local npt = memo[opt]
+								if npt == abi.ID_NONE then
+									return abi.ID_NONE
+								end
+								tmp[tj] = npt
+								tj = tj + 1
+							end
+							if not quant_add_pat(ctx, new_q, tmp, tlen) then
+								return abi.ID_NONE
+							end
+							pi = pi + 1
+						end
+						memo[tid] = new_q
+					end
+				elseif nd.args_len == 0 then
+					memo[tid] = tid
+				elseif stage == 0 then
+					local n = nd.args_len
+					if stk_len > (MAX_ITEMS - 1) then
+						return abi.ID_NONE
+					end
+					if n > (MAX_ITEMS - stk_len - 1) then
+						return abi.ID_NONE
+					end
+					local need_stk = stk_len + 1 + n
+					if need_stk > stk_cap then
+						local ncap = stk_cap
+						while ncap < need_stk do
+							if ncap > (MAX_ITEMS >> 1) then
+								ctx.*.oom = 1
+								return abi.ID_NONE
+							end
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+						if (np as u64) == 0 then
+							ctx.*.oom = 1
+							return abi.ID_NONE
+						end
+						stk_ptr = np
+						stk_cap = ncap
+					end
+					stk = stk_ptr as *u32
+					stk[stk_len * 2] = tid
+					stk[stk_len * 2 + 1] = 1
+					stk_len = stk_len + 1
+					local targs = ctx.*.term_args as *const u32
+					local k: u32 = 0
+					while k < n do
+						local cid = targs[nd.args_off + k]
+						if cid >= orig_n then
+							return abi.ID_NONE
+						end
+						if memo[cid] == abi.ID_NONE then
+							stk[stk_len * 2] = cid
+							stk[stk_len * 2 + 1] = 0
+							stk_len = stk_len + 1
+						end
+						k = k + 1
+					end
+				else
+					local n = nd.args_len
+					if n > tmp_cap then
+						local ncap = tmp_cap
+						if ncap < 16 then
+							ncap = 16
+						end
+						while ncap < n do
+							if ncap > (MAX_ITEMS >> 1) then
+								ncap = n
+								break
+							end
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, tmp_ptr, (ncap as usize) * 4)
+						if (np as u64) == 0 then
+							ctx.*.oom = 1
+							return abi.ID_NONE
+						end
+						tmp_ptr = np
+						tmp_cap = ncap
+					end
+					local tmp = tmp_ptr as *u32
+					local targs = ctx.*.term_args as *const u32
+					local changed = false
+					local k: u32 = 0
+					while k < n do
+						local oc = targs[nd.args_off + k]
+						if oc >= orig_n then
+							return abi.ID_NONE
+						end
+						local nc = memo[oc]
+						if nc == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+						if nc ~= oc then
+							changed = true
+						end
+						tmp[k] = nc
+						k = k + 1
+					end
+					local res = tid
+					if changed then
+						res = _term_intern(ctx, &nd, tmp)
+						if res == abi.ID_NONE then
+							return abi.ID_NONE
+						end
+					end
+					memo[tid] = res
+				end
+			end
+		end
+	end
+	return memo[root_tid]
 end
 
 end

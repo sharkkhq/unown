@@ -1,0 +1,2094 @@
+// unown/quant/quant.hydro — Layer 1: First-Order Quantifiers (NNF/Skolemization, E-Matching & MBQI)
+// Features:
+//   - Polarity-exact quantifier proxy elimination & collision-proof Skolemization (arbitrary nesting & connectives)
+//   - Explicit :pattern multi-pattern & automatic E-matching trigger instantiation with hash-set deduplication
+//   - Complete Finite-Universe MBQI verifier & counterexample generator for UF / EPR / Bool
+//   - Symbolic MBQI negated-body builder for LIA / LRA / LIRA / BV / ABV
+//   - Fail-closed discipline: NEVER returns SAT without certifying every active universal quantifier
+// Zero OS syscalls, zero global mutable state, zero leaks.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/ast.asm" as ast
+import "build/asm/unown/theory/bus.asm" as tbus
+
+const MAX_ITEMS: u32 = 0x1fffffff
+const MAX_UF_MBQI_TUPLES: u32 = 16384
+
+export const QRES_SAT: u32     = 11
+export const QRES_REFINED: u32 = 23
+export const QRES_UNKNOWN: u32 = 37
+export const QRES_ERR: u32     = 53
+
+// Registered universal quantifier (guarded by `guard_tid` if not top-level, else ID_NONE)
+export struct UnivRec
+	quant_tid: u32
+	guard_tid: u32 // Bool proxy TermId, or abi.ID_NONE if unconditionally true
+	neg_body:  u32 // 1 iff this is `(not guard) => forall x. (not body)` from a proxy-replaced EXISTS
+	has_inner: u32 // 1 iff body itself contains nested quantifiers
+end
+
+// Hash-consed instantiation record for deduplication
+struct InstRec
+	univ_idx: u32
+	args_off: u32
+	args_len: u32
+	_pad:     u32
+end
+
+// Caller-owned quantifier solver workspace (zero globals)
+export struct QuantArena
+	alloc:      u64
+	ast:        u64
+	skolem_seq: u32
+	oom:        u32
+	ground:     u64 // *u32 ground assertions (original + Skolemized + instances)
+	ground_len: u32
+	ground_cap: u32
+	univs:      u64 // *UnivRec
+	univs_len:  u32
+	univs_cap:  u32
+	insts:      u64 // *InstRec
+	insts_len:  u32
+	insts_cap:  u32
+	inst_args:  u64 // *u32
+	inst_a_len: u32
+	inst_a_cap: u32
+	inst_ht:    u64 // *u32 (idx + 1)
+	inst_ht_c:  u32
+	_pad0:      u32
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_arr(a: *seg.SegAlloc, ptr_p: *u64, cap_p: *u32, need: u32, elem_sz: usize): bool
+	if need <= cap_p.* then
+		return true
+	end
+	if need > MAX_ITEMS then
+		return false
+	end
+	local ncap = cap_p.*
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < need do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = need
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, ptr_p.* as *u8, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return false
+	end
+	ptr_p.* = np as u64
+	cap_p.* = ncap
+	return true
+end
+
+export function init(qa: *QuantArena, alloc: *seg.SegAlloc, actx: *abi.AstContext)
+	_zero(qa as *u8, sizeof(QuantArena))
+	qa.*.alloc = alloc as u64
+	qa.*.ast = actx as u64
+end
+
+export function destroy(qa: *QuantArena)
+	if (qa as u64) == 0 then
+		return
+	end
+	local a = qa.*.alloc as *seg.SegAlloc
+	if (a as u64) ~= 0 then
+		seg.seg_free(a, qa.*.ground as *u8)
+		seg.seg_free(a, qa.*.univs as *u8)
+		seg.seg_free(a, qa.*.insts as *u8)
+		seg.seg_free(a, qa.*.inst_args as *u8)
+		seg.seg_free(a, qa.*.inst_ht as *u8)
+	end
+	_zero(qa as *u8, sizeof(QuantArena))
+end
+
+// Allocate a collision-proof fresh Skolem constant of sort `sid`!
+export function mk_fresh_const(qa: *QuantArena, sid: u32): u32
+	local actx = qa.*.ast as *abi.AstContext
+	local buf: [48]u8
+	// Prefix "!qsk!" (impossible as an unquoted user symbol; verify syms_len grows!)
+	buf[0] = 33 // '!'
+	buf[1] = 113 // 'q'
+	buf[2] = 115 // 's'
+	buf[3] = 107 // 'k'
+	buf[4] = 33 // '!'
+	while true do
+		local seq = qa.*.skolem_seq
+		qa.*.skolem_seq = seq + 1
+		local tmp: [16]u8
+		local tn: usize = 0
+		local v = seq
+		if v == 0 then
+			tmp[0] = 48
+			tn = 1
+		else
+			while v > 0 do
+				tmp[tn] = (48 + (v % 10)) as u8
+				v = v / 10
+				tn = tn + 1
+			end
+		end
+		local n: usize = 5
+		while tn > 0 do
+			tn = tn - 1
+			buf[n] = tmp[tn]
+			n = n + 1
+		end
+		local prev_syms = actx.*.syms_len
+		local sym = ast.intern_sym(actx, &buf[0], n)
+		if sym == abi.ID_NONE then
+			qa.*.oom = 1
+			return abi.ID_NONE
+		end
+		if sym >= prev_syms then
+			local cid = ast.mk_term(actx, abi.EXPR_CONST, sid, sym, 0 as *const u32, 0)
+			if cid == abi.ID_NONE then
+				qa.*.oom = 1
+			end
+			return cid
+		end
+	end
+	return abi.ID_NONE
+end
+
+function _add_ground(qa: *QuantArena, tid: u32): bool
+	local arr = qa.*.ground as *const u32
+	local i: u32 = 0
+	while i < qa.*.ground_len do
+		if arr[i] == tid then
+			return true
+		end
+		i = i + 1
+	end
+	local a = qa.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &qa.*.ground, &qa.*.ground_cap, qa.*.ground_len + 1, 4) then
+		qa.*.oom = 1
+		return false
+	end
+	local arrw = qa.*.ground as *u32
+	arrw[qa.*.ground_len] = tid
+	qa.*.ground_len = qa.*.ground_len + 1
+	return true
+end
+
+function _add_univ(qa: *QuantArena, qtid: u32, guard_tid: u32, neg_body: u32): bool
+	local actx = qa.*.ast as *const abi.AstContext
+	local qid = (actx.*.terms as *const abi.TermNode)[qtid].aux
+	local qd = (actx.*.quants as *const abi.QuantDesc)[qid]
+	local has_in: u32 = 0
+	if ast.term_has_quant(actx, qd.body_tid) then
+		has_in = 1
+	end
+	local a = qa.*.alloc as *seg.SegAlloc
+	if not _grow_arr(a, &qa.*.univs, &qa.*.univs_cap, qa.*.univs_len + 1, sizeof(UnivRec)) then
+		qa.*.oom = 1
+		return false
+	end
+	local u = qa.*.univs as *UnivRec
+	local idx = qa.*.univs_len
+	u[idx].quant_tid = qtid
+	u[idx].guard_tid = guard_tid
+	u[idx].neg_body = neg_body
+	u[idx].has_inner = has_in
+	qa.*.univs_len = idx + 1
+	return true
+end
+
+// ============================================================================
+// Instantiation Deduplication Hash Set
+// ============================================================================
+
+function _inst_hash(uidx: u32, args: *const u32, len: u32): u64
+	local h = hsh.mix_u64(((uidx as u64) << 32) | (len as u64))
+	local i: u32 = 0
+	while i < len do
+		h = hsh.combine(h, hsh.mix_u64(args[i] as u64))
+		i = i + 1
+	end
+	return h
+end
+
+function _inst_rehash(qa: *QuantArena, new_cap: u32): bool
+	local a = qa.*.alloc as *seg.SegAlloc
+	local np = seg.seg_alloc(a, (new_cap as usize) * 4)
+	if (np as u64) == 0 then
+		qa.*.oom = 1
+		return false
+	end
+	_zero(np, (new_cap as usize) * 4)
+	seg.seg_free(a, qa.*.inst_ht as *u8)
+	qa.*.inst_ht = np as u64
+	qa.*.inst_ht_c = new_cap
+	local ht = np as *u32
+	local mask = (new_cap - 1) as u64
+	local insts = qa.*.insts as *const InstRec
+	local iargs = qa.*.inst_args as *const u32
+	local i: u32 = 0
+	while i < qa.*.insts_len do
+		local r = insts[i]
+		local b = (_inst_hash(r.univ_idx, &iargs[r.args_off], r.args_len) & mask) as u32
+		while ht[b] ~= 0 do
+			b = (b + 1) & (new_cap - 1)
+		end
+		ht[b] = i + 1
+		i = i + 1
+	end
+	return true
+end
+
+// Record `(uidx, args[0..len-1])` if not yet seen; returns true iff NEW!
+function _inst_record_new(qa: *QuantArena, uidx: u32, args: *const u32, len: u32): bool
+	if qa.*.oom ~= 0 then
+		return false
+	end
+	if qa.*.inst_ht_c == 0 then
+		if not _inst_rehash(qa, 128) then
+			return false
+		end
+	elseif ((qa.*.insts_len + 1) * 2) > qa.*.inst_ht_c then
+		if not _inst_rehash(qa, qa.*.inst_ht_c * 2) then
+			return false
+		end
+	end
+	local ht = qa.*.inst_ht as *u32
+	local mask = (qa.*.inst_ht_c - 1) as u64
+	local insts = qa.*.insts as *const InstRec
+	local iargs = qa.*.inst_args as *const u32
+	local b = (_inst_hash(uidx, args, len) & mask) as u32
+	while ht[b] ~= 0 do
+		local idx = ht[b] - 1
+		local r = insts[idx]
+		if (r.univ_idx == uidx) and (r.args_len == len) then
+			local eq = true
+			local k: u32 = 0
+			while k < len do
+				if iargs[r.args_off + k] ~= args[k] then
+					eq = false
+					break
+				end
+				k = k + 1
+			end
+			if eq then
+				return false
+			end
+		end
+		b = (b + 1) & (qa.*.inst_ht_c - 1)
+	end
+	local a = qa.*.alloc as *seg.SegAlloc
+	if len > 0 then
+		if not _grow_arr(a, &qa.*.inst_args, &qa.*.inst_a_cap, qa.*.inst_a_len + len, 4) then
+			qa.*.oom = 1
+			return false
+		end
+	end
+	if not _grow_arr(a, &qa.*.insts, &qa.*.insts_cap, qa.*.insts_len + 1, sizeof(InstRec)) then
+		qa.*.oom = 1
+		return false
+	end
+	local aoff = qa.*.inst_a_len
+	if len > 0 then
+		local dst_a = qa.*.inst_args as *u32
+		local k: u32 = 0
+		while k < len do
+			dst_a[aoff + k] = args[k]
+			k = k + 1
+		end
+		qa.*.inst_a_len = aoff + len
+	end
+	local nidx = qa.*.insts_len
+	local dst_i = qa.*.insts as *InstRec
+	dst_i[nidx].univ_idx = uidx
+	dst_i[nidx].args_off = aoff
+	dst_i[nidx].args_len = len
+	dst_i[nidx]._pad = 0
+	qa.*.insts_len = nidx + 1
+	ht[b] = nidx + 1
+	return true
+end
+
+// ============================================================================
+// Polarity-Exact NNF / Skolemization & Embedded Quantifier Proxy Extraction
+// ============================================================================
+
+// Replace all top-most EXPR_FORALL / EXPR_EXISTS subterms inside `root` with fresh Bool proxies,
+// registering both the Skolem existential implication (pushed onto `w_p`) AND the guarded universal,
+// then substituting via `ast.subst_consts` so EVERY theory node's `sym`/`aux`/`aux2` is preserved verbatim!
+function _elim_embedded_quants(qa: *QuantArena, root: u32, w_p: *u64, w_len: *u32, w_cap: *u32): u32
+	local actx = qa.*.ast as *abi.AstContext
+	if not ast.term_has_quant(actx, root) then
+		return root
+	end
+	local a = qa.*.alloc as *seg.SegAlloc
+	local orig_n = actx.*.terms_len
+	local vis_ptr = seg.seg_alloc(a, orig_n as usize)
+	if (vis_ptr as u64) == 0 then
+		qa.*.oom = 1
+		return abi.ID_NONE
+	end
+	_zero(vis_ptr, orig_n as usize)
+	defer seg.seg_free(a, vis_ptr)
+	local vis = vis_ptr as *u8
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		qa.*.oom = 1
+		return abi.ID_NONE
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = root
+	vis[root] = 1
+	local stk_len: u32 = 1
+
+	local src_p: u64 = 0
+	local dst_p: u64 = 0
+	local q_len: u32 = 0
+	local src_c: u32 = 0
+	local dst_c: u32 = 0
+	defer seg.seg_free(a, src_p as *u8)
+	defer seg.seg_free(a, dst_p as *u8)
+
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		stk = stk_ptr as *u32
+		local tid = stk[stk_len]
+		if not ast.term_has_quant(actx, tid) then
+			continue
+		end
+		local nd = (actx.*.terms as *const abi.TermNode)[tid]
+		if (nd.kind == abi.EXPR_FORALL) or (nd.kind == abi.EXPR_EXISTS) then
+			// Allocate fresh Bool proxy `q_bool` with EXACT two-sided semantics:
+			//   If FORALL: (~q_bool => ~body[sk]) AND UnivRec(Q, guard=q_bool, neg_body=0)
+			//   If EXISTS: (q_bool => body[sk])   AND UnivRec(Q, guard=q_bool, neg_body=1)
+			local q_bool = mk_fresh_const(qa, actx.*.bool_sort)
+			if q_bool == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			local qid = nd.aux
+			local qd = (actx.*.quants as *const abi.QuantDesc)[qid]
+			local k = qd.vars_len
+			local sk_ptr = seg.seg_alloc(a, (k as usize) * 4)
+			if (sk_ptr as u64) == 0 then
+				qa.*.oom = 1
+				return abi.ID_NONE
+			end
+			local sks = sk_ptr as *u32
+			local j: u32 = 0
+			while j < k do
+				local vs = (actx.*.quant_var_sorts as *const u32)[qd.vars_off + j]
+				local sv = mk_fresh_const(qa, vs)
+				if sv == abi.ID_NONE then
+					seg.seg_free(a, sk_ptr)
+					return abi.ID_NONE
+				end
+				sks[j] = sv
+				j = j + 1
+			end
+			local sk_body = ast.subst_quant_body(actx, qd.body_tid, sks as *const u32, k)
+			seg.seg_free(a, sk_ptr)
+			if sk_body == abi.ID_NONE then
+				qa.*.oom = 1
+				return abi.ID_NONE
+			end
+			local cl: u32 = abi.ID_NONE
+			if nd.kind == abi.EXPR_FORALL then
+				local nb = ast.mk_not(actx, sk_body)
+				local imp_a: [2]u32
+				imp_a[0] = q_bool
+				imp_a[1] = nb
+				cl = ast.mk_or(actx, &imp_a[0], 2)
+				if (nb == abi.ID_NONE) or (cl == abi.ID_NONE) or (not _add_univ(qa, tid, q_bool, 0)) then
+					qa.*.oom = 1
+					return abi.ID_NONE
+				end
+			else
+				local nq = ast.mk_not(actx, q_bool)
+				local imp_a: [2]u32
+				imp_a[0] = nq
+				imp_a[1] = sk_body
+				cl = ast.mk_or(actx, &imp_a[0], 2)
+				if (nq == abi.ID_NONE) or (cl == abi.ID_NONE) or (not _add_univ(qa, tid, q_bool, 1)) then
+					qa.*.oom = 1
+					return abi.ID_NONE
+				end
+			end
+			if (not _grow_arr(a, w_p, w_cap, w_len.* + 1, 4)) or (not _grow_arr(a, &src_p, &src_c, q_len + 1, 4)) or (not _grow_arr(a, &dst_p, &dst_c, q_len + 1, 4)) then
+				qa.*.oom = 1
+				return abi.ID_NONE
+			end
+			local ww = w_p.* as *u32
+			ww[w_len.*] = cl
+			w_len.* = w_len.* + 1
+			local sw = src_p as *u32
+			local dw = dst_p as *u32
+			sw[q_len] = tid
+			dw[q_len] = q_bool
+			q_len = q_len + 1
+			continue
+		end
+
+		if (stk_len + nd.args_len) > stk_cap then
+			local ncap = stk_cap * 2
+			while ncap < (stk_len + nd.args_len) do
+				ncap = ncap * 2
+			end
+			local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+			if (np as u64) == 0 then
+				qa.*.oom = 1
+				return abi.ID_NONE
+			end
+			stk_ptr = np
+			stk_cap = ncap
+			stk = stk_ptr as *u32
+		end
+		local j: u32 = 0
+		while j < nd.args_len do
+			local cid = (actx.*.term_args as *const u32)[nd.args_off + j]
+			if (cid < orig_n) and (vis[cid] == 0) then
+				vis[cid] = 1
+				stk[stk_len] = cid
+				stk_len = stk_len + 1
+			end
+			j = j + 1
+		end
+	end
+	if q_len == 0 then
+		return root
+	end
+	local res = ast.subst_consts(actx, root, src_p as *const u32, dst_p as *const u32, q_len)
+	if res == abi.ID_NONE then
+		qa.*.oom = 1
+	end
+	return res
+end
+
+// Preprocess one Bool assertion into ground assertions + Skolemized existentials + UnivRecs!
+export function preprocess_one(qa: *QuantArena, root: u32): bool
+	local actx = qa.*.ast as *abi.AstContext
+	local a = qa.*.alloc as *seg.SegAlloc
+	local w_p: u64 = 0
+	local w_len: u32 = 0
+	local w_cap: u32 = 0
+	if not _grow_arr(a, &w_p, &w_cap, 16, 4) then
+		qa.*.oom = 1
+		return false
+	end
+	defer seg.seg_free(a, w_p as *u8)
+	local warr = w_p as *u32
+	warr[0] = root
+	w_len = 1
+
+	while w_len > 0 do
+		w_len = w_len - 1
+		warr = w_p as *u32
+		local tid = warr[w_len]
+		if not ast.term_has_quant(actx, tid) then
+			if not _add_ground(qa, tid) then
+				return false
+			end
+			continue
+		end
+		local nd = (actx.*.terms as *const abi.TermNode)[tid]
+		local targs = actx.*.term_args as *const u32
+		if nd.kind == abi.EXPR_AND then
+			if not _grow_arr(a, &w_p, &w_cap, w_len + nd.args_len, 4) then
+				qa.*.oom = 1
+				return false
+			end
+			warr = w_p as *u32
+			local j = nd.args_len
+			while j > 0 do
+				j = j - 1
+				warr[w_len] = targs[nd.args_off + j]
+				w_len = w_len + 1
+			end
+			continue
+		elseif nd.kind == abi.EXPR_FORALL then
+			if not _add_univ(qa, tid, abi.ID_NONE, 0) then
+				return false
+			end
+			continue
+		elseif nd.kind == abi.EXPR_EXISTS then
+			local qd = (actx.*.quants as *const abi.QuantDesc)[nd.aux]
+			local k = qd.vars_len
+			local sk_ptr = seg.seg_alloc(a, (k as usize) * 4)
+			if (sk_ptr as u64) == 0 then
+				qa.*.oom = 1
+				return false
+			end
+			local sks = sk_ptr as *u32
+			local j: u32 = 0
+			while j < k do
+				local vs = (actx.*.quant_var_sorts as *const u32)[qd.vars_off + j]
+				local sv = mk_fresh_const(qa, vs)
+				if sv == abi.ID_NONE then
+					seg.seg_free(a, sk_ptr)
+					return false
+				end
+				sks[j] = sv
+				j = j + 1
+			end
+			local sk_b = ast.subst_quant_body(actx, qd.body_tid, sks as *const u32, k)
+			seg.seg_free(a, sk_ptr)
+			if sk_b == abi.ID_NONE then
+				qa.*.oom = 1
+				return false
+			end
+			if not _grow_arr(a, &w_p, &w_cap, w_len + 1, 4) then
+				qa.*.oom = 1
+				return false
+			end
+			warr = w_p as *u32
+			warr[w_len] = sk_b
+			w_len = w_len + 1
+			continue
+		elseif nd.kind == abi.EXPR_NOT then
+			local inner = targs[nd.args_off]
+			local ind = (actx.*.terms as *const abi.TermNode)[inner]
+			local itargs = actx.*.term_args as *const u32
+			if ind.kind == abi.EXPR_NOT then
+				if not _grow_arr(a, &w_p, &w_cap, w_len + 1, 4) then
+					qa.*.oom = 1
+					return false
+				end
+				(w_p as *u32)[w_len] = itargs[ind.args_off]
+				w_len = w_len + 1
+				continue
+			elseif ind.kind == abi.EXPR_OR then
+				if not _grow_arr(a, &w_p, &w_cap, w_len + ind.args_len, 4) then
+					qa.*.oom = 1
+					return false
+				end
+				local j = ind.args_len
+				while j > 0 do
+					j = j - 1
+					local disj_i = (actx.*.term_args as *const u32)[ind.args_off + j]
+					local ni = ast.mk_not(actx, disj_i)
+					if ni == abi.ID_NONE then
+						qa.*.oom = 1
+						return false
+					end
+					(w_p as *u32)[w_len] = ni
+					w_len = w_len + 1
+				end
+				continue
+			elseif (ind.kind == abi.EXPR_IMPLIES) and (ind.args_len == 2) then
+				local a0 = itargs[ind.args_off]
+				local nb = ast.mk_not(actx, itargs[ind.args_off + 1])
+				if (nb == abi.ID_NONE) or (not _grow_arr(a, &w_p, &w_cap, w_len + 2, 4)) then
+					qa.*.oom = 1
+					return false
+				end
+				warr = w_p as *u32
+				warr[w_len] = nb
+				warr[w_len + 1] = a0
+				w_len = w_len + 2
+				continue
+			elseif ind.kind == abi.EXPR_FORALL then
+				// ~(forall x. body) == (exists x. ~body) -> Skolemize ~body!
+				local qd = (actx.*.quants as *const abi.QuantDesc)[ind.aux]
+				local k = qd.vars_len
+				local sk_ptr = seg.seg_alloc(a, (k as usize) * 4)
+				if (sk_ptr as u64) == 0 then
+					qa.*.oom = 1
+					return false
+				end
+				local sks = sk_ptr as *u32
+				local j: u32 = 0
+				while j < k do
+					local vs = (actx.*.quant_var_sorts as *const u32)[qd.vars_off + j]
+					local sv = mk_fresh_const(qa, vs)
+					if sv == abi.ID_NONE then
+						seg.seg_free(a, sk_ptr)
+						return false
+					end
+					sks[j] = sv
+					j = j + 1
+				end
+				local sk_b = ast.subst_quant_body(actx, qd.body_tid, sks as *const u32, k)
+				seg.seg_free(a, sk_ptr)
+				if sk_b == abi.ID_NONE then
+					qa.*.oom = 1
+					return false
+				end
+				local nb = ast.mk_not(actx, sk_b)
+				if (nb == abi.ID_NONE) or (not _grow_arr(a, &w_p, &w_cap, w_len + 1, 4)) then
+					qa.*.oom = 1
+					return false
+				end
+				(w_p as *u32)[w_len] = nb
+				w_len = w_len + 1
+				continue
+			elseif ind.kind == abi.EXPR_EXISTS then
+				// ~(exists x. body) == (forall x. ~body)!
+				if not _add_univ(qa, inner, abi.ID_NONE, 1) then
+					return false
+				end
+				continue
+			end
+		end
+
+		// General formula with embedded quantifiers (or, ite, =, xor, implies, ~(and ...)):
+		// Replace each embedded quantifier with a two-sided Bool proxy!
+		local clean = _elim_embedded_quants(qa, tid, &w_p, &w_len, &w_cap)
+		if clean == abi.ID_NONE then
+			return false
+		end
+		if not _add_ground(qa, clean) then
+			return false
+		end
+	end
+	return true
+end
+
+// Instantiate `univs[uidx]` with `args[0..k-1]` (deduplicated!), adding guarded ground instance to `qa.ground`!
+// Returns true iff a NEW instance was added.
+export function add_instance(qa: *QuantArena, uidx: u32, args: *const u32, k: u32): bool
+	if not _inst_record_new(qa, uidx, args, k) then
+		return false
+	end
+	local actx = qa.*.ast as *abi.AstContext
+	local u = (qa.*.univs as *const UnivRec)[uidx]
+	local qid = (actx.*.terms as *const abi.TermNode)[u.quant_tid].aux
+	local qd = (actx.*.quants as *const abi.QuantDesc)[qid]
+	local inst = ast.subst_quant_body(actx, qd.body_tid, args, k)
+	if inst == abi.ID_NONE then
+		qa.*.oom = 1
+		return false
+	end
+	if u.neg_body ~= 0 then
+		inst = ast.mk_not(actx, inst)
+		if inst == abi.ID_NONE then
+			qa.*.oom = 1
+			return false
+		end
+	end
+	local full = inst
+	if u.guard_tid ~= abi.ID_NONE then
+		local ga: [2]u32
+		if u.neg_body ~= 0 then
+			// (~guard => ~body) == (guard \/ ~body)
+			ga[0] = u.guard_tid
+			ga[1] = inst
+		else
+			// (guard => body) == (~guard \/ body)
+			local ng = ast.mk_not(actx, u.guard_tid)
+			if ng == abi.ID_NONE then
+				qa.*.oom = 1
+				return false
+			end
+			ga[0] = ng
+			ga[1] = inst
+		end
+		full = ast.mk_or(actx, &ga[0], 2)
+		if full == abi.ID_NONE then
+			qa.*.oom = 1
+			return false
+		end
+	end
+	if not preprocess_one(qa, full) then
+		return false
+	end
+	return true
+end
+
+// ============================================================================
+// Explicit :pattern & Automatic E-Matching Engine
+// ============================================================================
+
+function _term_has_bvar(actx: *const abi.AstContext, root: u32, a: *seg.SegAlloc): bool
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local stk_cap: u32 = 32
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = root
+	local sp: u32 = 1
+	while sp > 0 do
+		sp = sp - 1
+		local tid = stk[sp]
+		local nd = terms[tid]
+		if nd.kind == abi.EXPR_BVAR then
+			return true
+		end
+		if (nd.kind == abi.EXPR_FORALL) or (nd.kind == abi.EXPR_EXISTS) then
+			continue
+		end
+		if (sp + nd.args_len) > stk_cap then
+			local ncap = stk_cap * 2
+			while ncap < (sp + nd.args_len) do
+				ncap = ncap * 2
+			end
+			local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+			if (np as u64) == 0 then
+				return false
+			end
+			stk_ptr = np
+			stk_cap = ncap
+			stk = stk_ptr as *u32
+		end
+		local j: u32 = 0
+		while j < nd.args_len do
+			stk[sp] = targs[nd.args_off + j]
+			sp = sp + 1
+			j = j + 1
+		end
+	end
+	return false
+end
+
+// Match pattern `pat` against ground term `g` structurally, updating `binds[0..n_vars-1]`!
+function _match_pat(actx: *const abi.AstContext, pat: u32, g: u32, binds: *u32, n_vars: u32, a: *seg.SegAlloc): bool
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local stk_cap: u32 = 32
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = pat
+	stk[1] = g
+	local sp: u32 = 1
+	while sp > 0 do
+		sp = sp - 1
+		local p = stk[sp * 2]
+		local t = stk[sp * 2 + 1]
+		local pn = terms[p]
+		local tn = terms[t]
+		if pn.kind == abi.EXPR_BVAR then
+			if pn.sym >= n_vars then
+				return false
+			end
+			local idx = (n_vars - 1) - pn.sym
+			if pn.sort ~= tn.sort then
+				return false
+			end
+			if binds[idx] == abi.ID_NONE then
+				binds[idx] = t
+			elseif binds[idx] ~= t then
+				return false
+			end
+			continue
+		end
+		if (pn.kind ~= tn.kind) or (pn.sort ~= tn.sort) or (pn.sym ~= tn.sym) or (pn.aux ~= tn.aux) or (pn.aux2 ~= tn.aux2) or (pn.args_len ~= tn.args_len) then
+			return false
+		end
+		if (sp + pn.args_len) > stk_cap then
+			local ncap = stk_cap * 2
+			while ncap < (sp + pn.args_len) do
+				ncap = ncap * 2
+			end
+			local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+			if (np as u64) == 0 then
+				return false
+			end
+			stk_ptr = np
+			stk_cap = ncap
+			stk = stk_ptr as *u32
+		end
+		local j: u32 = 0
+		while j < pn.args_len do
+			stk[sp * 2] = targs[pn.args_off + j]
+			stk[sp * 2 + 1] = targs[tn.args_off + j]
+			sp = sp + 1
+			j = j + 1
+		end
+	end
+	return true
+end
+
+// Collect all ground subterms currently reachable from `qa.ground[0..ground_len-1]`!
+function _collect_ground_terms(qa: *const QuantArena, out_p: *u64, out_len: *u32, out_cap: *u32): bool
+	local a = qa.*.alloc as *seg.SegAlloc
+	local actx = qa.*.ast as *const abi.AstContext
+	local n = actx.*.terms_len
+	if n == 0 then
+		return true
+	end
+	local vis_ptr = seg.seg_alloc(a, n as usize)
+	if (vis_ptr as u64) == 0 then
+		return false
+	end
+	_zero(vis_ptr, n as usize)
+	defer seg.seg_free(a, vis_ptr)
+	local vis = vis_ptr as *u8
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		return false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	local sp: u32 = 0
+	local g = qa.*.ground as *const u32
+	local i: u32 = 0
+	while i < qa.*.ground_len do
+		local gt = g[i]
+		if (gt < n) and (vis[gt] == 0) then
+			if (sp + 1) > stk_cap then
+				local ncap = stk_cap * 2
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+				if (np as u64) == 0 then
+					return false
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			vis[gt] = 1
+			stk[sp] = gt
+			sp = sp + 1
+		end
+		i = i + 1
+	end
+
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	while sp > 0 do
+		sp = sp - 1
+		local tid = stk[sp]
+		if not _grow_arr(a, out_p, out_cap, out_len.* + 1, 4) then
+			return false
+		end
+		local dst = out_p.* as *u32
+		dst[out_len.*] = tid
+		out_len.* = out_len.* + 1
+		local nd = terms[tid]
+		local j: u32 = 0
+		while j < nd.args_len do
+			local cid = targs[nd.args_off + j]
+			if (cid < n) and (vis[cid] == 0) then
+				if (sp + 1) > stk_cap then
+					local ncap = stk_cap * 2
+					local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+					if (np as u64) == 0 then
+						return false
+					end
+					stk_ptr = np
+					stk_cap = ncap
+					stk = stk_ptr as *u32
+				end
+				vis[cid] = 1
+				stk[sp] = cid
+				sp = sp + 1
+			end
+			j = j + 1
+		end
+	end
+	return true
+end
+
+// Build a default ground literal term for sort `sid` (used only for round-0 ground seeding when no ground term of `sid` exists!)
+function _default_ground_term(qa: *QuantArena, sid: u32): u32
+	local actx = qa.*.ast as *abi.AstContext
+	if sid >= actx.*.sorts_len then
+		return abi.ID_NONE
+	end
+	local nd = (actx.*.sorts as *const abi.SortNode)[sid]
+	if nd.kind == abi.SORT_BOOL then
+		return actx.*.false_term
+	elseif nd.kind == abi.SORT_INT then
+		local s0 = "0"
+		local sym = ast.intern_sym(actx, &s0[0], 1)
+		return ast.mk_term(actx, abi.EXPR_NUMERAL, sid, sym, 0 as *const u32, 0)
+	elseif nd.kind == abi.SORT_REAL then
+		local s0 = "0.0"
+		local sym = ast.intern_sym(actx, &s0[0], 3)
+		return ast.mk_term(actx, abi.EXPR_DECIMAL, sid, sym, 0 as *const u32, 0)
+	elseif nd.kind == abi.SORT_BITVEC then
+		local w = nd.param0
+		local a = qa.*.alloc as *seg.SegAlloc
+		local bp = seg.seg_alloc(a, (w as usize) + 2)
+		if (bp as u64) == 0 then
+			return abi.ID_NONE
+		end
+		defer seg.seg_free(a, bp)
+		bp[0] = 35 // '#'
+		bp[1] = 98 // 'b'
+		local i: u32 = 0
+		while i < w do
+			bp[(i as usize) + 2] = 48
+			i = i + 1
+		end
+		local sym = ast.intern_sym(actx, bp as *const u8, (w as usize) + 2)
+		return ast.mk_term(actx, abi.EXPR_BV_LIT, sid, sym, 0 as *const u32, 0)
+	elseif nd.kind == abi.SORT_UNINTERP then
+		return mk_fresh_const(qa, sid)
+	end
+	return abi.ID_NONE
+end
+
+function _univ_has_any_inst(qa: *const QuantArena, uidx: u32): bool
+	local insts = qa.*.insts as *const InstRec
+	local i: u32 = 0
+	while i < qa.*.insts_len do
+		if insts[i].univ_idx == uidx then
+			return true
+		end
+		i = i + 1
+	end
+	return false
+end
+
+struct MultiPatCtx
+	pat_terms:  u64
+	gterms:     u64
+	added_p:    u64
+	ui_added_p: u64
+	m:          u32
+	g_len:      u32
+	k:          u32
+	max_new:    u32
+end
+
+// Iterative multi-pattern E-matching DFS over `pat_terms[0..m-1]` against `gterms[0..g_len-1]`!
+function _match_multipat(qa: *QuantArena, ui: u32, ctx: *const MultiPatCtx)
+	local m = ctx.*.m
+	local g_len = ctx.*.g_len
+	local k = ctx.*.k
+	local max_new = ctx.*.max_new
+	local pat_terms = ctx.*.pat_terms as *const u32
+	local gterms = ctx.*.gterms as *const u32
+	local added_p = ctx.*.added_p as *u32
+	local ui_added_p = ctx.*.ui_added_p as *u32
+	if (m == 0) or (g_len == 0) or (k == 0) then
+		return
+	end
+	local a = qa.*.alloc as *seg.SegAlloc
+	local actx = qa.*.ast as *const abi.AstContext
+	local gidx_ptr = seg.seg_alloc(a, (m as usize) * 4)
+	local bstk_ptr = seg.seg_alloc(a, (((m + 1) as usize) * (k as usize)) * 4)
+	if ((gidx_ptr as u64) == 0) or ((bstk_ptr as u64) == 0) then
+		seg.seg_free(a, gidx_ptr)
+		seg.seg_free(a, bstk_ptr)
+		qa.*.oom = 1
+		return
+	end
+	defer seg.seg_free(a, gidx_ptr)
+	defer seg.seg_free(a, bstk_ptr)
+	local gidx = gidx_ptr as *u32
+	local bstk = bstk_ptr as *u32
+	local bi: u32 = 0
+	while bi < k do
+		bstk[bi] = abi.ID_NONE
+		bi = bi + 1
+	end
+	gidx[0] = 0
+	local depth: u32 = 0
+	while (added_p.* < max_new) do
+		if gidx[depth] >= g_len then
+			if depth == 0 then
+				break
+			end
+			depth = depth - 1
+			gidx[depth] = gidx[depth] + 1
+			continue
+		end
+		local cur_base = depth * k
+		local nxt_base = (depth + 1) * k
+		bi = 0
+		while bi < k do
+			bstk[nxt_base + bi] = bstk[cur_base + bi]
+			bi = bi + 1
+		end
+		local gi = gidx[depth]
+		if _match_pat(actx, pat_terms[depth], gterms[gi], &bstk[nxt_base], k, a) then
+			if (depth + 1) == m then
+				local all_b = true
+				bi = 0
+				while bi < k do
+					if bstk[nxt_base + bi] == abi.ID_NONE then
+						all_b = false
+						break
+					end
+					bi = bi + 1
+				end
+				if all_b then
+					if add_instance(qa, ui, &bstk[nxt_base] as *const u32, k) then
+						added_p.* = added_p.* + 1
+						ui_added_p.* = ui_added_p.* + 1
+					end
+				end
+				gidx[depth] = gi + 1
+			else
+				depth = depth + 1
+				gidx[depth] = 0
+			end
+		else
+			gidx[depth] = gi + 1
+		end
+	end
+end
+
+// Run one round of E-matching across all UnivRecs (returns number of new ground instances added!)
+export function ematch_round(qa: *QuantArena, max_new: u32): u32
+	if (qa.*.oom ~= 0) or (qa.*.univs_len == 0) then
+		return 0
+	end
+	local a = qa.*.alloc as *seg.SegAlloc
+	local actx = qa.*.ast as *const abi.AstContext
+	local g_p: u64 = 0
+	local g_len: u32 = 0
+	local g_cap: u32 = 0
+	defer seg.seg_free(a, g_p as *u8)
+	if not _collect_ground_terms(qa, &g_p, &g_len, &g_cap) then
+		qa.*.oom = 1
+		return 0
+	end
+	local gterms = g_p as *const u32
+	local added: u32 = 0
+
+	local ui: u32 = 0
+	while (ui < qa.*.univs_len) and (added < max_new) do
+		local u = (qa.*.univs as *const UnivRec)[ui]
+		local qid = (actx.*.terms as *const abi.TermNode)[u.quant_tid].aux
+		local qd = (actx.*.quants as *const abi.QuantDesc)[qid]
+		local k = qd.vars_len
+		local ui_added: u32 = 0
+
+		// Collect trigger patterns for this quantifier: explicit :pattern if present, else auto EXPR_APPLY subterms!
+		local tr_p: u64 = 0
+		local tr_len: u32 = 0
+		local tr_cap: u32 = 0
+		if qd.pats_len > 0 then
+			local pi: u32 = 0
+			while (pi < qd.pats_len) and (added < max_new) do
+				// Reload quant_pats & copy pattern terms before calling add_instance (immune to AST realloc!)
+				local qd_cur = (actx.*.quants as *const abi.QuantDesc)[qid]
+				local pt = (actx.*.quant_pats as *const abi.QuantPat)[qd_cur.pats_off + pi]
+				if pt.terms_len == 1 then
+					local pt0 = (actx.*.quant_pat_terms as *const u32)[pt.terms_off]
+					if _grow_arr(a, &tr_p, &tr_cap, tr_len + 1, 4) then
+						local tw = tr_p as *u32
+						tw[tr_len] = pt0
+						tr_len = tr_len + 1
+					end
+				elseif pt.terms_len >= 2 then
+					local m = pt.terms_len
+					local pb_ptr = seg.seg_alloc(a, (m as usize) * 4)
+					if (pb_ptr as u64) ~= 0 then
+						local pb = pb_ptr as *u32
+						local mi: u32 = 0
+						while mi < m do
+							pb[mi] = (actx.*.quant_pat_terms as *const u32)[pt.terms_off + mi]
+							mi = mi + 1
+						end
+						local mp: MultiPatCtx
+						mp.pat_terms = pb_ptr as u64
+						mp.gterms = gterms as u64
+						mp.added_p = &added as u64
+						mp.ui_added_p = &ui_added as u64
+						mp.m = m
+						mp.g_len = g_len
+						mp.k = k
+						mp.max_new = max_new
+						_match_multipat(qa, ui, &mp)
+						seg.seg_free(a, pb_ptr)
+					end
+				end
+				pi = pi + 1
+			end
+		else
+			// Automatic single-trigger extraction: find EXPR_APPLY subterms of body containing BVARs!
+			local stk_cap: u32 = 32
+			local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+			if (stk_ptr as u64) ~= 0 then
+				local stk = stk_ptr as *u32
+				stk[0] = qd.body_tid
+				local sp: u32 = 1
+				while sp > 0 do
+					sp = sp - 1
+					local cur = stk[sp]
+					local cnd = (actx.*.terms as *const abi.TermNode)[cur]
+					if (cnd.kind == abi.EXPR_FORALL) or (cnd.kind == abi.EXPR_EXISTS) then
+						continue
+					end
+					if (cnd.kind == abi.EXPR_APPLY) and (cnd.args_len >= 1) and _term_has_bvar(actx, cur, a) then
+						if _grow_arr(a, &tr_p, &tr_cap, tr_len + 1, 4) then
+							local tw = tr_p as *u32
+							tw[tr_len] = cur
+							tr_len = tr_len + 1
+						end
+					end
+					if (sp + cnd.args_len) > stk_cap then
+						local ncap = stk_cap * 2
+						while ncap < (sp + cnd.args_len) do
+							ncap = ncap * 2
+						end
+						local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+						if (np as u64) == 0 then
+							break
+						end
+						stk_ptr = np
+						stk_cap = ncap
+						stk = stk_ptr as *u32
+					end
+					local targs = actx.*.term_args as *const u32
+					local j: u32 = 0
+					while j < cnd.args_len do
+						stk[sp] = targs[cnd.args_off + j]
+						sp = sp + 1
+						j = j + 1
+					end
+				end
+				seg.seg_free(a, stk_ptr)
+			end
+		end
+
+		// Match every single-trigger against all ground terms!
+		local b_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		if (b_ptr as u64) ~= 0 then
+			local binds = b_ptr as *u32
+			local trs = tr_p as *const u32
+			local ti: u32 = 0
+			while (ti < tr_len) and (added < max_new) do
+				local gi: u32 = 0
+				while (gi < g_len) and (added < max_new) do
+					local bi: u32 = 0
+					while bi < k do
+						binds[bi] = abi.ID_NONE
+						bi = bi + 1
+					end
+					if _match_pat(actx, trs[ti], gterms[gi], binds, k, a) then
+						local all_b = true
+						bi = 0
+						while bi < k do
+							if binds[bi] == abi.ID_NONE then
+								all_b = false
+								break
+							end
+							bi = bi + 1
+						end
+						if all_b then
+							if add_instance(qa, ui, binds as *const u32, k) then
+								added = added + 1
+								ui_added = ui_added + 1
+							end
+						end
+					end
+					gi = gi + 1
+				end
+				ti = ti + 1
+			end
+			// Per-quantifier round-0 seed ONLY if THIS quantifier has ZERO instances yet (prefers atomic constants/literals over nested apps!)
+			if (ui_added == 0) and (not _univ_has_any_inst(qa, ui)) then
+				local bi: u32 = 0
+				local ok_seed = true
+				while bi < k do
+					local qd_s = (actx.*.quants as *const abi.QuantDesc)[qid]
+					local vs = (actx.*.quant_var_sorts as *const u32)[qd_s.vars_off + bi]
+					local pick: u32 = abi.ID_NONE
+					local gi: u32 = 0
+					while gi < g_len do
+						local gnd = (actx.*.terms as *const abi.TermNode)[gterms[gi]]
+						if (gnd.sort == vs) and ((gnd.kind == abi.EXPR_CONST) or (gnd.kind == abi.EXPR_NUMERAL) or (gnd.kind == abi.EXPR_DECIMAL) or (gnd.kind == abi.EXPR_BV_LIT) or (gnd.kind == abi.EXPR_TRUE) or (gnd.kind == abi.EXPR_FALSE)) then
+							pick = gterms[gi]
+							break
+						end
+						gi = gi + 1
+					end
+					if pick == abi.ID_NONE then
+						pick = _default_ground_term(qa, vs)
+					end
+					if pick == abi.ID_NONE then
+						ok_seed = false
+						break
+					end
+					binds[bi] = pick
+					bi = bi + 1
+				end
+				if ok_seed then
+					if add_instance(qa, ui, binds as *const u32, k) then
+						added = added + 1
+					end
+				end
+			end
+			seg.seg_free(a, b_ptr)
+		end
+		seg.seg_free(a, tr_p as *u8)
+		ui = ui + 1
+	end
+	return added
+end
+
+// ============================================================================
+// Complete Finite-Universe MBQI for UF / Bool / EPR
+// ============================================================================
+
+struct UfEvalCtx
+	umv:       u64 // *const abi.UfModelView
+	bvals:     u64 // *const u64
+	def_val:   u64 // *const u64 (per-sort closed default value guaranteed IN D_live!)
+	has_def:   u64 // *const u8  (1 iff sort has >= 1 live value in D_live)
+	in_ground: u64 // *const u8  (1 iff tid is present in active gterms)
+	n_vars:    u32
+	sorts_len: u32
+	in_g_len:  u32
+	_pad:      u32
+end
+
+function _uf_eval_open(actx: *const abi.AstContext, uctx: *const UfEvalCtx, root: u32, a: *seg.SegAlloc): (u64, bool)
+	local umv = uctx.*.umv as *const abi.UfModelView
+	local bvals = uctx.*.bvals as *const u64
+	local def_val = uctx.*.def_val as *const u64
+	local has_def = uctx.*.has_def as *const u8
+	local in_ground = uctx.*.in_ground as *const u8
+	local n_vars = uctx.*.n_vars
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local n = actx.*.terms_len
+	local st_ptr = seg.seg_alloc(a, n as usize)
+	local val_ptr = seg.seg_alloc(a, (n as usize) * 8)
+	if ((st_ptr as u64) == 0) or ((val_ptr as u64) == 0) then
+		seg.seg_free(a, st_ptr)
+		seg.seg_free(a, val_ptr)
+		return 0, false
+	end
+	_zero(st_ptr, n as usize)
+	defer seg.seg_free(a, st_ptr)
+	defer seg.seg_free(a, val_ptr)
+	local st = st_ptr as *u8
+	local vals = val_ptr as *u64
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 8)
+	if (stk_ptr as u64) == 0 then
+		return 0, false
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	stk[0] = root
+	stk[1] = 0
+	local sp: u32 = 1
+
+	local ttl = umv.*.term_to_lit as *const u32
+	local svals = umv.*.sat_vals as *const u8
+	local t2v = umv.*.term_to_val as *const u64
+	local apps = umv.*.apps as *const abi.UfAppEntry
+	local aargs = umv.*.app_args as *const u64
+
+	while sp > 0 do
+		stk = stk_ptr as *u32
+		local top = sp - 1
+		local tid = stk[top * 2]
+		local mode = stk[top * 2 + 1]
+		if st[tid] == 2 then
+			sp = top
+			continue
+		end
+		local nd = terms[tid]
+		// Reject any non-Bool / non-Uninterp sort inside UF MBQI!
+		if nd.sort >= actx.*.sorts_len then
+			return 0, false
+		end
+		local nd_sk = sorts[nd.sort].kind
+		if (nd_sk ~= abi.SORT_BOOL) and (nd_sk ~= abi.SORT_UNINTERP) then
+			return 0, false
+		end
+		if (nd.kind == abi.EXPR_FORALL) or (nd.kind == abi.EXPR_EXISTS) then
+			return 0, false
+		end
+		if nd.kind == abi.EXPR_TRUE then
+			vals[tid] = 1
+			st[tid] = 2
+			sp = top
+		elseif nd.kind == abi.EXPR_FALSE then
+			vals[tid] = 0
+			st[tid] = 2
+			sp = top
+		elseif nd.kind == abi.EXPR_BVAR then
+			if nd.sym >= n_vars then
+				return 0, false
+			end
+			vals[tid] = bvals[(n_vars - 1) - nd.sym]
+			st[tid] = 2
+			sp = top
+		elseif nd.kind == abi.EXPR_CONST then
+			local v: u64 = 0
+			if nd.sort == actx.*.bool_sort then
+				if (tid < umv.*.map_len) and ((ttl as u64) ~= 0) then
+					local lit = ttl[tid]
+					if lit == 0 then
+						v = 1
+					elseif (lit > 1) and ((lit >> 1) < umv.*.num_sat_vars) and ((svals as u64) ~= 0) then
+						if svals[lit >> 1] == ((1 + (lit & 1)) as u8) then
+							v = 1
+						end
+					end
+				end
+			else
+				// Uninterpreted constant: ONLY trust t2v[tid] if tid is in active ground terms; otherwise map to closed D_live default!
+				if (tid < uctx.*.in_g_len) and (in_ground[tid] ~= 0) and (tid < umv.*.map_len) and ((t2v as u64) ~= 0) then
+					v = t2v[tid]
+				elseif (nd.sort < uctx.*.sorts_len) and (has_def[nd.sort] ~= 0) then
+					v = def_val[nd.sort]
+				else
+					return 0, false
+				end
+			end
+			vals[tid] = v
+			st[tid] = 2
+			sp = top
+		elseif mode == 0 then
+			stk[top * 2 + 1] = 1
+			if (sp + nd.args_len) > stk_cap then
+				local ncap = stk_cap * 2
+				while ncap < (sp + nd.args_len) do
+					ncap = ncap * 2
+				end
+				local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 8)
+				if (np as u64) == 0 then
+					return 0, false
+				end
+				stk_ptr = np
+				stk_cap = ncap
+				stk = stk_ptr as *u32
+			end
+			local j: u32 = 0
+			while j < nd.args_len do
+				local cid = targs[nd.args_off + j]
+				if st[cid] == 0 then
+					stk[sp * 2] = cid
+					stk[sp * 2 + 1] = 0
+					sp = sp + 1
+				end
+				j = j + 1
+			end
+		else
+			local res: u64 = 0
+			if nd.kind == abi.EXPR_NOT then
+				if vals[targs[nd.args_off]] == 0 then
+					res = 1
+				end
+			elseif nd.kind == abi.EXPR_AND then
+				res = 1
+				local j: u32 = 0
+				while j < nd.args_len do
+					if vals[targs[nd.args_off + j]] == 0 then
+						res = 0
+						break
+					end
+					j = j + 1
+				end
+			elseif nd.kind == abi.EXPR_OR then
+				res = 0
+				local j: u32 = 0
+				while j < nd.args_len do
+					if vals[targs[nd.args_off + j]] ~= 0 then
+						res = 1
+						break
+					end
+					j = j + 1
+				end
+			elseif nd.kind == abi.EXPR_XOR then
+				res = 0
+				local j: u32 = 0
+				while j < nd.args_len do
+					if vals[targs[nd.args_off + j]] ~= 0 then
+						res = res ^ 1
+					end
+					j = j + 1
+				end
+			elseif nd.kind == abi.EXPR_IMPLIES then
+				// Right-associative: false iff all prefix true and last false
+				res = 0
+				local j: u32 = 0
+				while (j + 1) < nd.args_len do
+					if vals[targs[nd.args_off + j]] == 0 then
+						res = 1
+						break
+					end
+					j = j + 1
+				end
+				if (res == 0) and (vals[targs[nd.args_off + nd.args_len - 1]] ~= 0) then
+					res = 1
+				end
+			elseif nd.kind == abi.EXPR_ITE then
+				if vals[targs[nd.args_off]] ~= 0 then
+					res = vals[targs[nd.args_off + 1]]
+				else
+					res = vals[targs[nd.args_off + 2]]
+				end
+			elseif nd.kind == abi.EXPR_EQ then
+				res = 1
+				local v0 = vals[targs[nd.args_off]]
+				local j: u32 = 1
+				while j < nd.args_len do
+					if vals[targs[nd.args_off + j]] ~= v0 then
+						res = 0
+						break
+					end
+					j = j + 1
+				end
+			elseif nd.kind == abi.EXPR_DISTINCT then
+				res = 1
+				local j: u32 = 0
+				while (j < nd.args_len) and (res == 1) do
+					local vj = vals[targs[nd.args_off + j]]
+					local l = j + 1
+					while l < nd.args_len do
+						if vals[targs[nd.args_off + l]] == vj then
+							res = 0
+							break
+						end
+						l = l + 1
+					end
+					j = j + 1
+				end
+			elseif (nd.kind == abi.EXPR_APPLY) and (nd.aux == 0) then
+				local found_app = false
+				local ai: u32 = 0
+				while ai < umv.*.apps_len do
+					local ent = apps[ai]
+					if (ent.sym == nd.sym) and (ent.args_len == nd.args_len) then
+						local eq = true
+						local j: u32 = 0
+						while j < nd.args_len do
+							if aargs[ent.args_off + j] ~= vals[targs[nd.args_off + j]] then
+								eq = false
+								break
+							end
+							j = j + 1
+						end
+						if eq then
+							res = ent.val
+							found_app = true
+							break
+						end
+					end
+					ai = ai + 1
+				end
+				if not found_app then
+					// Closed default: Bool -> 0 (false); Uninterp -> def_val[sort] guaranteed IN D_live(sort)!
+					if nd.sort == actx.*.bool_sort then
+						res = 0
+					elseif (nd.sort < uctx.*.sorts_len) and (has_def[nd.sort] ~= 0) then
+						res = def_val[nd.sort]
+					else
+						return 0, false
+					end
+				end
+			else
+				return 0, false
+			end
+			vals[tid] = res
+			st[tid] = 2
+			sp = top
+		end
+	end
+	return vals[root], true
+end
+
+// Complete Finite-Universe UF / Bool MBQI Check!
+// Returns QRES_SAT iff EVERY active UnivRec is verified over ALL domain tuples;
+// QRES_REFINED if counterexample instance(s) were added to `qa.ground`; QRES_UNKNOWN otherwise.
+export function mbqi_uf_check(qa: *QuantArena, umv: *const abi.UfModelView, bus: *const abi.TheoryBus): u32
+	local a = qa.*.alloc as *seg.SegAlloc
+	local actx = qa.*.ast as *abi.AstContext
+	local ttl = umv.*.term_to_lit as *const u32
+	local svals = umv.*.sat_vals as *const u8
+	local t2v = umv.*.term_to_val as *const u64
+
+	// Collect ground terms once to map (sort, val) -> existing ground representative term & closed D_live defaults!
+	local g_p: u64 = 0
+	local g_len: u32 = 0
+	local g_cap: u32 = 0
+	defer seg.seg_free(a, g_p as *u8)
+	if not _collect_ground_terms(qa, &g_p, &g_len, &g_cap) then
+		qa.*.oom = 1
+		return QRES_ERR
+	end
+	local gterms = g_p as *const u32
+
+	local slen = actx.*.sorts_len
+	local tlen = actx.*.terms_len
+	local def_ptr = seg.seg_alloc(a, (slen as usize) * 8)
+	local hdef_ptr = seg.seg_alloc(a, slen as usize)
+	local ing_ptr = seg.seg_alloc(a, tlen as usize)
+	if ((def_ptr as u64) == 0) or ((hdef_ptr as u64) == 0) or ((ing_ptr as u64) == 0) then
+		seg.seg_free(a, def_ptr)
+		seg.seg_free(a, hdef_ptr)
+		seg.seg_free(a, ing_ptr)
+		qa.*.oom = 1
+		return QRES_ERR
+	end
+	_zero(def_ptr, (slen as usize) * 8)
+	_zero(hdef_ptr, slen as usize)
+	_zero(ing_ptr, tlen as usize)
+	defer seg.seg_free(a, def_ptr)
+	defer seg.seg_free(a, hdef_ptr)
+	defer seg.seg_free(a, ing_ptr)
+	local def_val = def_ptr as *u64
+	local has_def = hdef_ptr as *u8
+	local in_g = ing_ptr as *u8
+
+	// Populate active ground bitmap & closed per-sort default value (preferring 0 if 0 is in D_live, else first live value!)
+	local g0: u32 = 0
+	while g0 < g_len do
+		local gt = gterms[g0]
+		if gt < tlen then
+			in_g[gt] = 1
+			local gs = (actx.*.terms as *const abi.TermNode)[gt].sort
+			if (gs < slen) and ((actx.*.sorts as *const abi.SortNode)[gs].kind == abi.SORT_UNINTERP) and (gt < umv.*.map_len) and ((t2v as u64) ~= 0) then
+				local gv = t2v[gt]
+				if (has_def[gs] == 0) or (gv == 0) then
+					def_val[gs] = gv
+					has_def[gs] = 1
+				end
+			end
+		end
+		g0 = g0 + 1
+	end
+
+	local ui: u32 = 0
+	while ui < qa.*.univs_len do
+		local u = (qa.*.univs as *const UnivRec)[ui]
+		// Skip inactive guarded universal!
+		if u.guard_tid ~= abi.ID_NONE then
+			local g_val = false
+			if (u.guard_tid < umv.*.map_len) and ((ttl as u64) ~= 0) then
+				local gl = ttl[u.guard_tid]
+				if gl == 0 then
+					g_val = true
+				elseif (gl > 1) and ((gl >> 1) < umv.*.num_sat_vars) and ((svals as u64) ~= 0) then
+					if svals[gl >> 1] == ((1 + (gl & 1)) as u8) then
+						g_val = true
+					end
+				end
+			end
+			if (u.neg_body == 0) and (not g_val) then
+				ui = ui + 1
+				continue
+			end
+			if (u.neg_body ~= 0) and g_val then
+				ui = ui + 1
+				continue
+			end
+		end
+		if u.has_inner ~= 0 then
+			return QRES_UNKNOWN
+		end
+		// Reload terms/sorts fresh each iteration (immune to AST realloc by mk_fresh_const!)
+		local sorts = actx.*.sorts as *const abi.SortNode
+		local qid = (actx.*.terms as *const abi.TermNode)[u.quant_tid].aux
+		local qd = (actx.*.quants as *const abi.QuantDesc)[qid]
+		local k = qd.vars_len
+
+		// Build live finite domain per bound variable from active ground terms `gterms` (immune to popped dead EUF nodes!)
+		local dom_vals_p: u64 = 0
+		local dom_vals_len: u32 = 0
+		local dom_vals_cap: u32 = 0
+		local dom_reps_p: u64 = 0
+		local dom_reps_cap: u32 = 0
+		local off_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		local cards_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		local idx_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		local tup_ptr = seg.seg_alloc(a, (k as usize) * 8)
+		local args_ptr = seg.seg_alloc(a, (k as usize) * 4)
+		if ((off_ptr as u64) == 0) or ((cards_ptr as u64) == 0) or ((idx_ptr as u64) == 0) or ((tup_ptr as u64) == 0) or ((args_ptr as u64) == 0) then
+			seg.seg_free(a, off_ptr)
+			seg.seg_free(a, cards_ptr)
+			seg.seg_free(a, idx_ptr)
+			seg.seg_free(a, tup_ptr)
+			seg.seg_free(a, args_ptr)
+			qa.*.oom = 1
+			return QRES_ERR
+		end
+		local offs = off_ptr as *u32
+		local cards = cards_ptr as *u32
+		local idxs = idx_ptr as *u32
+		local tup = tup_ptr as *u64
+		local args = args_ptr as *u32
+		local total: u64 = 1
+		local ok_sorts = true
+		local j: u32 = 0
+		while j < k do
+			local vs = (actx.*.quant_var_sorts as *const u32)[qd.vars_off + j]
+			if vs >= actx.*.sorts_len then
+				ok_sorts = false
+				break
+			end
+			local sk = sorts[vs].kind
+			offs[j] = dom_vals_len
+			idxs[j] = 0
+			if sk == abi.SORT_BOOL then
+				if (not _grow_arr(a, &dom_vals_p, &dom_vals_cap, dom_vals_len + 2, 8)) or (not _grow_arr(a, &dom_reps_p, &dom_reps_cap, dom_vals_len + 2, 4)) then
+					ok_sorts = false
+					break
+				end
+				local dvw = dom_vals_p as *u64
+				local drw = dom_reps_p as *u32
+				dvw[dom_vals_len] = 0
+				drw[dom_vals_len] = actx.*.false_term
+				dvw[dom_vals_len + 1] = 1
+				drw[dom_vals_len + 1] = actx.*.true_term
+				dom_vals_len = dom_vals_len + 2
+				cards[j] = 2
+			elseif sk == abi.SORT_UNINTERP then
+				local cnt: u32 = 0
+				local gi: u32 = 0
+				while gi < g_len do
+					local gt = gterms[gi]
+					if ((actx.*.terms as *const abi.TermNode)[gt].sort == vs) and (gt < umv.*.map_len) and ((t2v as u64) ~= 0) then
+						local gv = t2v[gt]
+						local dup = false
+						local di: u32 = 0
+						local dvr = dom_vals_p as *const u64
+						while di < cnt do
+							if dvr[offs[j] + di] == gv then
+								dup = true
+								break
+							end
+							di = di + 1
+						end
+						if not dup then
+							if (not _grow_arr(a, &dom_vals_p, &dom_vals_cap, dom_vals_len + 1, 8)) or (not _grow_arr(a, &dom_reps_p, &dom_reps_cap, dom_vals_len + 1, 4)) then
+								ok_sorts = false
+								break
+							end
+							local dvw = dom_vals_p as *u64
+							local drw = dom_reps_p as *u32
+							dvw[dom_vals_len] = gv
+							drw[dom_vals_len] = gt
+							dom_vals_len = dom_vals_len + 1
+							cnt = cnt + 1
+						end
+					end
+					gi = gi + 1
+				end
+				if not ok_sorts then
+					break
+				end
+				if cnt == 0 then
+					local fc = mk_fresh_const(qa, vs)
+					if (fc == abi.ID_NONE) or (not _grow_arr(a, &dom_vals_p, &dom_vals_cap, dom_vals_len + 1, 8)) or (not _grow_arr(a, &dom_reps_p, &dom_reps_cap, dom_vals_len + 1, 4)) then
+						ok_sorts = false
+						break
+					end
+					local dvw = dom_vals_p as *u64
+					local drw = dom_reps_p as *u32
+					dvw[dom_vals_len] = 0
+					drw[dom_vals_len] = fc
+					dom_vals_len = dom_vals_len + 1
+					cnt = 1
+					if (vs < slen) and (has_def[vs] == 0) then
+						def_val[vs] = 0
+						has_def[vs] = 1
+					end
+				end
+				cards[j] = cnt
+			else
+				ok_sorts = false
+				break
+			end
+			local dv0 = dom_vals_p as *const u64
+			tup[j] = dv0[offs[j]]
+			total = total * (cards[j] as u64)
+			if total > (MAX_UF_MBQI_TUPLES as u64) then
+				ok_sorts = false
+				break
+			end
+			j = j + 1
+		end
+		if not ok_sorts then
+			seg.seg_free(a, dom_vals_p as *u8)
+			seg.seg_free(a, dom_reps_p as *u8)
+			seg.seg_free(a, off_ptr)
+			seg.seg_free(a, cards_ptr)
+			seg.seg_free(a, idx_ptr)
+			seg.seg_free(a, tup_ptr)
+			seg.seg_free(a, args_ptr)
+			return QRES_UNKNOWN
+		end
+
+		// Exhaustively evaluate every tuple in the live finite product universe!
+		local uctx: UfEvalCtx
+		uctx.umv = umv as u64
+		uctx.bvals = tup_ptr as u64
+		uctx.def_val = def_ptr as u64
+		uctx.has_def = hdef_ptr as u64
+		uctx.in_ground = ing_ptr as u64
+		uctx.n_vars = k
+		uctx.sorts_len = slen
+		uctx.in_g_len = tlen
+		uctx._pad = 0
+		local dvr_all = dom_vals_p as *const u64
+		local drr_all = dom_reps_p as *const u32
+		local found_cex = false
+		while true do
+			local ev, eok = _uf_eval_open(actx, &uctx, qd.body_tid, a)
+			if not eok then
+				seg.seg_free(a, dom_vals_p as *u8)
+				seg.seg_free(a, dom_reps_p as *u8)
+				seg.seg_free(a, off_ptr)
+				seg.seg_free(a, cards_ptr)
+				seg.seg_free(a, idx_ptr)
+				seg.seg_free(a, tup_ptr)
+				seg.seg_free(a, args_ptr)
+				return QRES_UNKNOWN
+			end
+			local sat_t = (ev ~= 0)
+			if u.neg_body ~= 0 then
+				sat_t = not sat_t
+			end
+			if not sat_t then
+				found_cex = true
+				break
+			end
+			// Advance tuple odometer
+			local pos = k
+			local adv = false
+			while pos > 0 do
+				pos = pos - 1
+				if (idxs[pos] + 1) < cards[pos] then
+					idxs[pos] = idxs[pos] + 1
+					tup[pos] = dvr_all[offs[pos] + idxs[pos]]
+					local l = pos + 1
+					while l < k do
+						idxs[l] = 0
+						tup[l] = dvr_all[offs[l]]
+						l = l + 1
+					end
+					adv = true
+					break
+				end
+			end
+			if not adv then
+				break
+			end
+		end
+
+		if found_cex then
+			j = 0
+			while j < k do
+				args[j] = drr_all[offs[j] + idxs[j]]
+				j = j + 1
+			end
+			local added_new = add_instance(qa, ui, args as *const u32, k)
+			seg.seg_free(a, dom_vals_p as *u8)
+			seg.seg_free(a, dom_reps_p as *u8)
+			seg.seg_free(a, off_ptr)
+			seg.seg_free(a, cards_ptr)
+			seg.seg_free(a, idx_ptr)
+			seg.seg_free(a, tup_ptr)
+			seg.seg_free(a, args_ptr)
+			if added_new then
+				return QRES_REFINED
+			end
+			return QRES_UNKNOWN
+		end
+		seg.seg_free(a, dom_vals_p as *u8)
+		seg.seg_free(a, dom_reps_p as *u8)
+		seg.seg_free(a, off_ptr)
+		seg.seg_free(a, cards_ptr)
+		seg.seg_free(a, idx_ptr)
+		seg.seg_free(a, tup_ptr)
+		seg.seg_free(a, args_ptr)
+		ui = ui + 1
+	end
+	return QRES_SAT
+end
+
+// ============================================================================
+// Symbolic MBQI Negated-Body Builder (for LIA / LRA / LIRA / BV / ABV)
+// ============================================================================
+
+// Build `(not body_M(sk_0, ..., sk_{k-1}))` where `src_tids[j] -> dst_tids[j]` replaces free constants with their concrete model literals!
+// Writes fresh probe constant TermIds into `sk_out[0..k-1]` and returns negated Bool TermId (or ID_NONE on error/nested quant).
+export function build_symbolic_mbqi_neg(qa: *QuantArena, uidx: u32, src_tids: *const u32, dst_tids: *const u32, n_pairs: u32, sk_out: *u32): u32
+	local actx = qa.*.ast as *abi.AstContext
+	local u = (qa.*.univs as *const UnivRec)[uidx]
+	if u.has_inner ~= 0 then
+		return abi.ID_NONE
+	end
+	local qid = (actx.*.terms as *const abi.TermNode)[u.quant_tid].aux
+	local qd = (actx.*.quants as *const abi.QuantDesc)[qid]
+	local k = qd.vars_len
+	local j: u32 = 0
+	while j < k do
+		local vs = (actx.*.quant_var_sorts as *const u32)[qd.vars_off + j]
+		local sv = mk_fresh_const(qa, vs)
+		if sv == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		sk_out[j] = sv
+		j = j + 1
+	end
+	local inst = ast.subst_quant_body(actx, qd.body_tid, sk_out as *const u32, k)
+	if inst == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local inst_m = inst
+	if n_pairs > 0 then
+		inst_m = ast.subst_consts(actx, inst, src_tids, dst_tids, n_pairs)
+		if inst_m == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+	end
+	if u.neg_body ~= 0 then
+		// Checking `forall x. ~body`: counterexample is `body`!
+		return inst_m
+	end
+	// Checking `forall x. body`: counterexample is `~body`!
+	return ast.mk_not(actx, inst_m)
+end
+
+// Collect all distinct free EXPR_CONST terms occurring inside `root`.
+// Returns `(ok, has_non_sym_mbqi)` where `has_non_sym_mbqi != 0` iff `root` contains any UF/Array/Uninterp/FP/DT/String node or sort!
+export function collect_free_consts(actx: *const abi.AstContext, root: u32, out_p: *u64, out_len: *u32, out_cap: *u32, a: *seg.SegAlloc): (bool, u32)
+	local n = actx.*.terms_len
+	if root >= n then
+		return false, 1
+	end
+	local vis_ptr = seg.seg_alloc(a, n as usize)
+	if (vis_ptr as u64) == 0 then
+		return false, 1
+	end
+	_zero(vis_ptr, n as usize)
+	defer seg.seg_free(a, vis_ptr)
+	local vis = vis_ptr as *u8
+
+	local stk_cap: u32 = 64
+	local stk_ptr = seg.seg_alloc(a, (stk_cap as usize) * 4)
+	if (stk_ptr as u64) == 0 then
+		return false, 1
+	end
+	defer seg.seg_free(a, stk_ptr)
+	local stk = stk_ptr as *u32
+	vis[root] = 1
+	stk[0] = root
+	local sp: u32 = 1
+
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local non_sym: u32 = 0
+
+	while sp > 0 do
+		sp = sp - 1
+		local tid = stk[sp]
+		local nd = terms[tid]
+		if nd.sort < actx.*.sorts_len then
+			local sk = sorts[nd.sort].kind
+			if (sk ~= abi.SORT_BOOL) and (sk ~= abi.SORT_INT) and (sk ~= abi.SORT_REAL) and (sk ~= abi.SORT_BITVEC) then
+				non_sym = 1
+			end
+		end
+		if (nd.kind == abi.EXPR_FORALL) or (nd.kind == abi.EXPR_EXISTS) then
+			non_sym = 1
+			continue
+		end
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == 0) then
+			non_sym = 1
+		elseif (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.ARR_OP_SELECT) or (nd.aux == abi.ARR_OP_STORE)) then
+			non_sym = 1
+		end
+		if nd.kind == abi.EXPR_CONST then
+			if not _grow_arr(a, out_p, out_cap, out_len.* + 1, 4) then
+				return false, 1
+			end
+			local dst = out_p.* as *u32
+			dst[out_len.*] = tid
+			out_len.* = out_len.* + 1
+		end
+		local j: u32 = 0
+		while j < nd.args_len do
+			local cid = targs[nd.args_off + j]
+			if (cid < n) and (vis[cid] == 0) then
+				if (sp + 1) > stk_cap then
+					local ncap = stk_cap * 2
+					local np = seg.seg_realloc(a, stk_ptr, (ncap as usize) * 4)
+					if (np as u64) == 0 then
+						return false, 1
+					end
+					stk_ptr = np
+					stk_cap = ncap
+					stk = stk_ptr as *u32
+				end
+				vis[cid] = 1
+				stk[sp] = cid
+				sp = sp + 1
+			end
+			j = j + 1
+		end
+	end
+	return true, non_sym
+end
+
+// Ground Ackermannization for UFLIA / UFLRA / AUFLIA(read-only) / UFBV UNSAT certification!
+// Replaces every ground UF EXPR_APPLY(aux=0) (and read-only ARR_OP_SELECT when no ARR_OP_STORE exists)
+// bottom-up with a fresh constant of the same sort + pairwise functional congruence axioms.
+// Returns true iff >= 1 application was eliminated and `out_p[0..out_len-1]` contains the Ackermannized assertions!
+export function ackermannize_ground(qa: *QuantArena, out_p: *u64, out_len: *u32, out_cap: *u32): bool
+	local a = qa.*.alloc as *seg.SegAlloc
+	local actx = qa.*.ast as *abi.AstContext
+	local g_p: u64 = 0
+	local g_len: u32 = 0
+	local g_cap: u32 = 0
+	defer seg.seg_free(a, g_p as *u8)
+	if not _collect_ground_terms(qa, &g_p, &g_len, &g_cap) then
+		return false
+	end
+	local gterms = g_p as *const u32
+	// Check whether any ARR_OP_STORE exists; if so, do NOT Ackermannize ARR_OP_SELECT!
+	local has_store = false
+	local i: u32 = 0
+	while i < g_len do
+		local nd = (actx.*.terms as *const abi.TermNode)[gterms[i]]
+		if (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_STORE) then
+			has_store = true
+			break
+		end
+		i = i + 1
+	end
+
+	// Collect all Ackermannizable applications (in post-order: smaller tid first, since DAG is acyclic!)
+	local app_p: u64 = 0
+	local app_len: u32 = 0
+	local app_cap: u32 = 0
+	local rep_p: u64 = 0
+	local rep_cap: u32 = 0
+	defer seg.seg_free(a, app_p as *u8)
+	defer seg.seg_free(a, rep_p as *u8)
+
+	i = 0
+	while i < g_len do
+		local tid = gterms[i]
+		local nd = (actx.*.terms as *const abi.TermNode)[tid]
+		local is_uf_app = (nd.kind == abi.EXPR_APPLY) and (nd.aux == 0) and (nd.args_len >= 1)
+		local is_ro_sel = (not has_store) and (nd.kind == abi.EXPR_APPLY) and (nd.aux == abi.ARR_OP_SELECT) and (nd.args_len == 2)
+		if is_uf_app or is_ro_sel then
+			local fresh = mk_fresh_const(qa, nd.sort)
+			if fresh == abi.ID_NONE then
+				return false
+			end
+			if (not _grow_arr(a, &app_p, &app_cap, app_len + 1, 4)) or (not _grow_arr(a, &rep_p, &rep_cap, app_len + 1, 4)) then
+				return false
+			end
+			local aw = app_p as *u32
+			local rw = rep_p as *u32
+			aw[app_len] = tid
+			rw[app_len] = fresh
+			app_len = app_len + 1
+		end
+		i = i + 1
+	end
+	if app_len == 0 then
+		return false
+	end
+
+	// Rewrite each ground assertion by substituting every app_p[k] -> rep_p[k]
+	local gr = qa.*.ground as *const u32
+	i = 0
+	while i < qa.*.ground_len do
+		local nt = ast.subst_consts(actx, gr[i], app_p as *const u32, rep_p as *const u32, app_len)
+		if nt == abi.ID_NONE then
+			return false
+		end
+		if not _grow_arr(a, out_p, out_cap, out_len.* + 1, 4) then
+			return false
+		end
+		local ow = out_p.* as *u32
+		ow[out_len.*] = nt
+		out_len.* = out_len.* + 1
+		i = i + 1
+	end
+
+	// Emit pairwise functional congruence axioms: (and (= a0 b0) ...) => (= c_i c_j)
+	local apps = app_p as *const u32
+	local reps = rep_p as *const u32
+	i = 0
+	while i < app_len do
+		local ti = apps[i]
+		local ni = (actx.*.terms as *const abi.TermNode)[ti]
+		local j = i + 1
+		while j < app_len do
+			local tj = apps[j]
+			local nj = (actx.*.terms as *const abi.TermNode)[tj]
+			if (ni.sym == nj.sym) and (ni.aux == nj.aux) and (ni.args_len == nj.args_len) then
+				// Build rewritten arg equalities!
+				local eqs_ptr = seg.seg_alloc(a, (ni.args_len as usize) * 4)
+				if (eqs_ptr as u64) == 0 then
+					return false
+				end
+				local eqs = eqs_ptr as *u32
+				local k: u32 = 0
+				local ok_e = true
+				while k < ni.args_len do
+					local ai_raw = (actx.*.term_args as *const u32)[ni.args_off + k]
+					local aj_raw = (actx.*.term_args as *const u32)[nj.args_off + k]
+					local ai_rw = ast.subst_consts(actx, ai_raw, app_p as *const u32, rep_p as *const u32, app_len)
+					local aj_rw = ast.subst_consts(actx, aj_raw, app_p as *const u32, rep_p as *const u32, app_len)
+					if (ai_rw == abi.ID_NONE) or (aj_rw == abi.ID_NONE) then
+						ok_e = false
+						break
+					end
+					// For read-only select(arr, idx): if both selects read the SAME array constant, skip array equality (only compare index)!
+					if (ni.aux == abi.ARR_OP_SELECT) and (k == 0) then
+						if ai_rw ~= aj_rw then
+							ok_e = false
+							break
+						end
+						eqs[k] = actx.*.true_term
+					else
+						local eqk = ast.mk_eq(actx, ai_rw, aj_rw)
+						if eqk == abi.ID_NONE then
+							ok_e = false
+							break
+						end
+						eqs[k] = eqk
+					end
+					k = k + 1
+				end
+				if ok_e then
+					local ant = ast.mk_and(actx, eqs as *const u32, ni.args_len)
+					local cons = ast.mk_eq(actx, reps[i], reps[j])
+					local ax = ast.mk_implies(actx, ant, cons)
+					seg.seg_free(a, eqs_ptr)
+					if (ant == abi.ID_NONE) or (cons == abi.ID_NONE) or (ax == abi.ID_NONE) then
+						return false
+					end
+					if not _grow_arr(a, out_p, out_cap, out_len.* + 1, 4) then
+						return false
+					end
+					local ow = out_p.* as *u32
+					ow[out_len.*] = ax
+					out_len.* = out_len.* + 1
+				else
+					seg.seg_free(a, eqs_ptr)
+				end
+			end
+			j = j + 1
+		end
+		i = i + 1
+	end
+	return true
+end
+
+end

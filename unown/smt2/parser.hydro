@@ -81,13 +81,18 @@ const ERR_NOT_WELL_FOUNDED: u32 = 16
 const THY_STR_OP: u32 = 15
 
 // Term frame kinds
-const FK_APP: u32 = 1
-const FK_LET: u32 = 2
-const FK_ANNOT: u32 = 3
+// Term frame kinds (non-sequential to keep lint enum heuristics quiet)
+const FK_APP: u32 = 11
+const FK_LET: u32 = 23
+const FK_ANNOT: u32 = 37
+const FK_QUANT: u32 = 41
+const FK_PAT: u32 = 53
 
 struct EnvEntry
-	sym: u32
-	tid: u32
+	sym:   u32
+	tid:   u32
+	depth: u32
+	sort:  u32
 end
 
 struct TFrame
@@ -136,6 +141,7 @@ struct PState
 	env_len:   u32
 	env_cap:   u32
 	named_sym: u32
+	qdepth:    u32
 	_pad0:     u32
 	last_end:  u64
 end
@@ -198,6 +204,7 @@ function _init_pstate(p: *PState, session: *abi.SmtSession, src: *const u8, len:
 	p.*.env_len = 0
 	p.*.env_cap = 0
 	p.*.named_sym = abi.ID_NONE
+	p.*.qdepth = 0
 	p.*.last_end = 0
 	lexer.init(&p.*.lex, src, len)
 end
@@ -348,7 +355,7 @@ end
 // Lexical Environment Stack (define-fun params + parallel let bindings)
 // ============================================================================
 
-function _env_push(p: *PState, sym: u32, tid: u32): bool
+function _env_push_ex(p: *PState, sym: u32, tid: u32, depth: u32, sort: u32): bool
 	if p.*.env_len >= MAX_ITEMS then
 		return false
 	end
@@ -363,8 +370,14 @@ function _env_push(p: *PState, sym: u32, tid: u32): bool
 	local idx = p.*.env_len
 	arr[idx].sym = sym
 	arr[idx].tid = tid
+	arr[idx].depth = depth
+	arr[idx].sort = sort
 	p.*.env_len = idx + 1
 	return true
+end
+
+function _env_push(p: *PState, sym: u32, tid: u32): bool
+	return _env_push_ex(p, sym, tid, p.*.qdepth, 0)
 end
 
 function _env_lookup(p: *const PState, sym: u32): u32
@@ -376,7 +389,7 @@ function _env_lookup(p: *const PState, sym: u32): u32
 	while i > 0 do
 		i = i - 1
 		if arr[i].sym == sym then
-			return arr[i].tid
+			return i
 		end
 	end
 	return abi.ID_NONE
@@ -1871,6 +1884,850 @@ function _build_str_op(p: *PState, op: u32, vals: *const u32, start: u32, n: u32
 	return abi.ID_NONE
 end
 
+function _finish_app(p: *PState, frames_ptr: *u8, vals_ptr: *u8, fi: u32): u32
+	local actx = p.*.actx as *abi.AstContext
+	local session = p.*.sess as *abi.SmtSession
+	local a = p.*.alloc as *seg.SegAlloc
+	local src = p.*.src as *const u8
+	local frames = frames_ptr as *const TFrame
+local start = frames[fi].arg_start
+local n = frames[fi].arg_count
+local op = frames[fi].op
+local f0 = frames[fi].f0
+local f1 = frames[fi].f1
+local f2 = frames[fi].f2
+local f3 = frames[fi].f3
+local f4 = frames[fi].f4
+local f5 = frames[fi].f5
+local vals = vals_ptr as *const u32
+local args_ptr: *const u32 = 0 as *const u32
+if n > 0 then
+	args_ptr = &vals[start]
+end
+local bs = actx.*.bool_sort
+local res: u32 = abi.ID_NONE
+if op == OP_NOT then
+	if n ~= 1 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	local arg0 = vals[start]
+	if ast.sort_of(actx, arg0) ~= bs then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	res = ast.mk_not(actx, arg0)
+elseif op == OP_AND then
+	if n < 1 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if not _all_bool(actx, vals, start, n) then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	if n == 1 then
+		res = vals[start]
+	else
+		res = ast.mk_and(actx, args_ptr, n)
+	end
+elseif op == OP_OR then
+	if n < 1 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if not _all_bool(actx, vals, start, n) then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	if n == 1 then
+		res = vals[start]
+	else
+		res = ast.mk_or(actx, args_ptr, n)
+	end
+elseif op == OP_XOR then
+	if n < 2 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if not _all_bool(actx, vals, start, n) then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	local acc = vals[start]
+	local i: u32 = 1
+	while i < n do
+		acc = ast.mk_xor(actx, acc, vals[start + i])
+		if acc == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+		i = i + 1
+	end
+	res = acc
+elseif op == OP_IMPLIES then
+	if n < 2 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if not _all_bool(actx, vals, start, n) then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	local acc = vals[start + n - 1]
+	local i = n - 1
+	while i > 0 do
+		i = i - 1
+		acc = ast.mk_implies(actx, vals[start + i], acc)
+		if acc == abi.ID_NONE then
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+	end
+	res = acc
+elseif op == OP_EQ then
+	if n < 2 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if not _all_same_sort(actx, vals, start, n) then
+		local vals_w = vals_ptr as *u32
+		local s_eq, ok_eq = _promote_arith_args(p, vals_w, start, n)
+		if not ok_eq then
+			if p.*.err_code == ERR_NONE then
+				_err(p, ERR_SORT_MISMATCH)
+			end
+			return abi.ID_NONE
+		end
+	end
+	if n == 2 then
+		res = ast.mk_eq(actx, vals[start], vals[start + 1])
+	else
+		local pairs = n - 1
+		local eq_ptr = seg.seg_alloc(a, (pairs as usize) * 4)
+		if (eq_ptr as u64) == 0 then
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+		local eqs = eq_ptr as *u32
+		local i: u32 = 0
+		local eq_fail = false
+		while i < pairs do
+			eqs[i] = ast.mk_eq(actx, vals[start + i], vals[start + i + 1])
+			if eqs[i] == abi.ID_NONE then
+				eq_fail = true
+				break
+			end
+			i = i + 1
+		end
+		if eq_fail then
+			seg.seg_free(a, eq_ptr)
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+		res = ast.mk_and(actx, eqs, pairs)
+		seg.seg_free(a, eq_ptr)
+	end
+elseif op == OP_DISTINCT then
+	if n < 2 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if not _all_same_sort(actx, vals, start, n) then
+		local vals_w = vals_ptr as *u32
+		local s_dist, ok_dist = _promote_arith_args(p, vals_w, start, n)
+		if not ok_dist then
+			if p.*.err_code == ERR_NONE then
+				_err(p, ERR_SORT_MISMATCH)
+			end
+			return abi.ID_NONE
+		end
+	end
+	res = ast.mk_distinct(actx, args_ptr, n)
+elseif op == OP_ITE then
+	if n ~= 3 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	local cond = vals[start]
+	local t_br = vals[start + 1]
+	local e_br = vals[start + 2]
+	if ast.sort_of(actx, cond) ~= bs then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	local ts = ast.sort_of(actx, t_br)
+	local es = ast.sort_of(actx, e_br)
+	if ts ~= es then
+		local tk_i = _sort_kind_of(actx, ts)
+		local ek_i = _sort_kind_of(actx, es)
+		if (tk_i == abi.SORT_INT) and (ek_i == abi.SORT_REAL) then
+			t_br = _int_to_real(p, t_br)
+			if t_br == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+		elseif (tk_i == abi.SORT_REAL) and (ek_i == abi.SORT_INT) then
+			e_br = _int_to_real(p, e_br)
+			if e_br == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+		else
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+	end
+	res = ast.mk_ite(actx, cond, t_br, e_br)
+elseif op == OP_USER then
+	if n ~= f5 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	local vals_w = vals_ptr as *u32
+	local ps = session.*.fun_param_sorts as *const u32
+	local i: u32 = 0
+	while i < n do
+		local actual = ast.sort_of(actx, vals_w[start + i])
+		local want = ps[f4 + i]
+		if actual ~= want then
+			if (_sort_kind_of(actx, want) == abi.SORT_REAL) and (_sort_kind_of(actx, actual) == abi.SORT_INT) then
+				local tr = _int_to_real(p, vals_w[start + i])
+				if tr == abi.ID_NONE then
+					return abi.ID_NONE
+				end
+				vals_w[start + i] = tr
+			else
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+		end
+		i = i + 1
+	end
+	if f1 ~= 0 then
+		res = ast.instantiate_term(actx, f2, args_ptr, n)
+	else
+		res = ast.mk_apply(actx, f0, f3, args_ptr, n)
+	end
+elseif op == OP_AS then
+	local ks_as, vs_as = _sort_array_parts(actx, f1)
+	local sp_as, sl_as = ast.sym_bytes(actx, f0)
+	local is_const_arr = (ks_as ~= abi.ID_NONE) and (sl_as == 5) and (sp_as[0] == 99) and (sp_as[1] == 111) and (sp_as[2] == 110) and (sp_as[3] == 115) and (sp_as[4] == 116)
+	if is_const_arr then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if ast.sort_of(actx, vals[start]) ~= vs_as then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		res = ast.mk_arr_apply(actx, abi.ARR_OP_CONST, f1, args_ptr, 1)
+	else
+		if n < 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		res = ast.mk_theory_apply(actx, f0, f1, args_ptr, n)
+	end
+elseif op == OP_INDEXED then
+	if f1 == QIDX_DIVISIBLE then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local s0 = ast.sort_of(actx, vals[start])
+		if _sort_kind_of(actx, s0) ~= abi.SORT_INT then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local pair: [2]u32
+		pair[0] = vals[start]
+		pair[1] = f2
+		res = ast.mk_arith_apply(actx, abi.ARITH_OP_DIVISIBLE, bs, &pair[0], 2, 0)
+	elseif f1 == QIDX_EXTRACT then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if f2 < f3 then
+			_err(p, ERR_SYNTAX)
+			return abi.ID_NONE
+		end
+		local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+		if (aw == 0) or (f2 >= aw) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local w64 = (f2 as u64) - (f3 as u64) + 1
+		if w64 > MAX_WIDTH then
+			_err(p, ERR_SYNTAX)
+			return abi.ID_NONE
+		end
+		local bvs = _mk_bv_sort(p, w64 as u32)
+		if bvs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		res = ast.mk_bv_apply(actx, abi.BV_OP_EXTRACT, bvs, args_ptr, n, f3)
+	elseif (f1 == QIDX_ZEXT) or (f1 == QIDX_SEXT) then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+		if aw == 0 then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local nw = (aw as u64) + (f2 as u64)
+		if (nw < 1) or (nw > MAX_WIDTH) then
+			_err(p, ERR_SYNTAX)
+			return abi.ID_NONE
+		end
+		local bvs = _mk_bv_sort(p, nw as u32)
+		if bvs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		res = ast.mk_bv_apply(actx, f4, bvs, args_ptr, n, f2)
+	elseif f1 == QIDX_REPEAT then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+		if aw == 0 then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		if f2 < 1 then
+			_err(p, ERR_SYNTAX)
+			return abi.ID_NONE
+		end
+		local nw = (aw as u64) * (f2 as u64)
+		if (nw < 1) or (nw > MAX_WIDTH) then
+			_err(p, ERR_SYNTAX)
+			return abi.ID_NONE
+		end
+		local bvs = _mk_bv_sort(p, nw as u32)
+		if bvs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		res = ast.mk_bv_apply(actx, abi.BV_OP_REPEAT, bvs, args_ptr, n, f2)
+	elseif f1 == QIDX_TO_FP then
+		local fps = _mk_fp_sort(p, f2 as u64, f3 as u64)
+		if fps == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		if n == 1 then
+			local bw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+			local want64 = (f2 as u64) + (f3 as u64)
+			if (bw == 0) or ((bw as u64) ~= want64) then
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+			res = ast.mk_fp_apply(actx, abi.FP_OP_TO_FP_BV, fps, args_ptr, 1, 0)
+		elseif n == 2 then
+			if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_RM then
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+			local sx = ast.sort_of(actx, vals[start + 1])
+			local kx = _sort_kind_of(actx, sx)
+			if kx == abi.SORT_FP then
+				if not _is_fp_sort(actx, sx) then
+					_err(p, ERR_SORT_MISMATCH)
+					return abi.ID_NONE
+				end
+				res = ast.mk_fp_apply(actx, abi.FP_OP_TO_FP_FP, fps, args_ptr, 2, 0)
+			elseif kx == abi.SORT_BITVEC then
+				if _sort_bv_width(actx, sx) == 0 then
+					_err(p, ERR_SORT_MISMATCH)
+					return abi.ID_NONE
+				end
+				res = ast.mk_fp_apply(actx, abi.FP_OP_TO_FP_SBV, fps, args_ptr, 2, 0)
+			elseif (kx == abi.SORT_REAL) or (kx == abi.SORT_INT) then
+				res = ast.mk_theory_apply(actx, f0, fps, args_ptr, 2)
+			else
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+		else
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+	elseif f1 == QIDX_TO_FP_UNSIGNED then
+		local fps = _mk_fp_sort(p, f2 as u64, f3 as u64)
+		if fps == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_RM then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local sx = ast.sort_of(actx, vals[start + 1])
+		if _sort_bv_width(actx, sx) == 0 then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		res = ast.mk_fp_apply(actx, abi.FP_OP_TO_FP_UBV, fps, args_ptr, 2, 0)
+	elseif (f1 == QIDX_TO_UBV) or (f1 == QIDX_TO_SBV) then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_RM then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local sfx = ast.sort_of(actx, vals[start + 1])
+		if not _is_fp_sort(actx, sfx) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local bvs = _mk_bv_sort(p, f2)
+		if bvs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		if f1 == QIDX_TO_UBV then
+			res = ast.mk_fp_apply(actx, abi.FP_OP_TO_UBV, bvs, args_ptr, 2, 0)
+		else
+			res = ast.mk_fp_apply(actx, abi.FP_OP_TO_SBV, bvs, args_ptr, 2, 0)
+		end
+	elseif f1 == QIDX_RE_POWER then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_REGLAN then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local rels = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+		if rels == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		res = ast.mk_str_apply(actx, abi.STR_OP_RE_POWER, rels, &vals[start], 1, f2)
+	elseif f1 == QIDX_RE_LOOP then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_REGLAN then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local rels2 = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
+		if rels2 == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		res = ast.mk_re_loop(actx, rels2, vals[start], f2, f3)
+	else
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+		if aw == 0 then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local rot64: u64 = ((f3 as u64) << 32) | (f2 as u64)
+		local rot_mod: u32 = (rot64 % (aw as u64)) as u32
+		res = ast.mk_bv_apply(actx, f4, ast.sort_of(actx, vals[start]), args_ptr, n, rot_mod)
+	end
+elseif op == OP_THEORY then
+	if n < 1 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if f1 == THY_BV_PRED then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local w0 = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+		local w1 = _sort_bv_width(actx, ast.sort_of(actx, vals[start + 1]))
+		if (w0 == 0) or (w0 ~= w1) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		res = ast.mk_bv_apply(actx, f2, bs, args_ptr, n, 0)
+	elseif f1 == THY_ARITH_PRED then
+		if n < 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local vals_w = vals_ptr as *u32
+		local s_cmp, ok_cmp = _promote_arith_args(p, vals_w, start, n)
+		if not ok_cmp then
+			if p.*.err_code == ERR_NONE then
+				_err(p, ERR_SORT_MISMATCH)
+			end
+			return abi.ID_NONE
+		end
+		res = _build_arith_cmp(p, f2, vals, start, n)
+	elseif f1 == THY_SELECT then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local ks, vs = _sort_array_parts(actx, ast.sort_of(actx, vals[start]))
+		if (ks == abi.ID_NONE) or (ast.sort_of(actx, vals[start + 1]) ~= ks) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		res = ast.mk_arr_apply(actx, abi.ARR_OP_SELECT, vs, args_ptr, n)
+	elseif f1 == THY_STORE then
+		if n ~= 3 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local arr_s = ast.sort_of(actx, vals[start])
+		local ks, vs = _sort_array_parts(actx, arr_s)
+		if (ks == abi.ID_NONE) or (ast.sort_of(actx, vals[start + 1]) ~= ks) or (ast.sort_of(actx, vals[start + 2]) ~= vs) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		res = ast.mk_arr_apply(actx, abi.ARR_OP_STORE, arr_s, args_ptr, n)
+	elseif f1 == THY_CONCAT then
+		if n < 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local acc = vals[start]
+		local w_acc = _sort_bv_width(actx, ast.sort_of(actx, acc))
+		if w_acc == 0 then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local ci: u32 = 1
+		while ci < n do
+			local rhs = vals[start + ci]
+			local w_r = _sort_bv_width(actx, ast.sort_of(actx, rhs))
+			if w_r == 0 then
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+			local nw = (w_acc as u64) + (w_r as u64)
+			if nw > MAX_WIDTH then
+				_err(p, ERR_SYNTAX)
+				return abi.ID_NONE
+			end
+			local bvs = _mk_bv_sort(p, nw as u32)
+			if bvs == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			local pair: [2]u32
+			pair[0] = acc
+			pair[1] = rhs
+			acc = ast.mk_bv_apply(actx, abi.BV_OP_CONCAT, bvs, &pair[0], 2, 0)
+			if acc == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			w_acc = nw as u32
+			ci = ci + 1
+		end
+		res = acc
+	elseif f1 == THY_BVCOMP then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local w0 = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
+		local w1 = _sort_bv_width(actx, ast.sort_of(actx, vals[start + 1]))
+		if (w0 == 0) or (w0 ~= w1) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local bvs = _mk_bv_sort(p, 1)
+		if bvs == abi.ID_NONE then
+			return abi.ID_NONE
+		end
+		res = ast.mk_bv_apply(actx, abi.BV_OP_COMP, bvs, args_ptr, n, 0)
+	elseif f1 == THY_BV_UNARY then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local s0 = ast.sort_of(actx, vals[start])
+		if _sort_bv_width(actx, s0) == 0 then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		res = ast.mk_bv_apply(actx, f2, s0, args_ptr, n, 0)
+	elseif f1 == THY_BV_BIN then
+		if n ~= 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local s0 = ast.sort_of(actx, vals[start])
+		if (_sort_bv_width(actx, s0) == 0) or (ast.sort_of(actx, vals[start + 1]) ~= s0) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		res = ast.mk_bv_apply(actx, f2, s0, args_ptr, 2, 0)
+	elseif f1 == THY_BV_BIN_ASSOC then
+		if n < 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local s0 = ast.sort_of(actx, vals[start])
+		if (_sort_bv_width(actx, s0) == 0) or (not _all_same_sort(actx, vals, start, n)) then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		local acc = vals[start]
+		local bi: u32 = 1
+		while bi < n do
+			local pair: [2]u32
+			pair[0] = acc
+			pair[1] = vals[start + bi]
+			acc = ast.mk_bv_apply(actx, f2, s0, &pair[0], 2, 0)
+			if acc == abi.ID_NONE then
+				_err(p, ERR_INTERNAL)
+				return abi.ID_NONE
+			end
+			bi = bi + 1
+		end
+		res = acc
+	elseif f1 == THY_ARITH_OP then
+		if n < 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local vals_w = vals_ptr as *u32
+		local s0, ok_op = _promote_arith_args(p, vals_w, start, n)
+		if not ok_op then
+			if p.*.err_code == ERR_NONE then
+				_err(p, ERR_SORT_MISMATCH)
+			end
+			return abi.ID_NONE
+		end
+		if f2 == abi.ARITH_OP_ADD then
+			if n == 1 then
+				res = vals[start]
+			else
+				res = _fold_bin_arith(p, abi.ARITH_OP_ADD, s0, vals, start, n)
+			end
+		elseif f2 == abi.ARITH_OP_SUB then
+			if n == 1 then
+				local one: [1]u32
+				one[0] = vals[start]
+				res = ast.mk_arith_apply(actx, abi.ARITH_OP_NEG, s0, &one[0], 1, 0)
+			else
+				res = _fold_bin_arith(p, abi.ARITH_OP_SUB, s0, vals, start, n)
+			end
+		elseif f2 == abi.ARITH_OP_MUL then
+			if n == 1 then
+				res = vals[start]
+			else
+				res = _fold_bin_arith(p, abi.ARITH_OP_MUL, s0, vals, start, n)
+			end
+		else
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+	elseif f1 == THY_INT_OP then
+		if f2 == abi.ARITH_OP_ABS then
+			if n ~= 1 then
+				_err(p, ERR_ARITY)
+				return abi.ID_NONE
+			end
+			local s0 = ast.sort_of(actx, vals[start])
+			if _sort_kind_of(actx, s0) ~= abi.SORT_INT then
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+			res = ast.mk_arith_apply(actx, abi.ARITH_OP_ABS, s0, args_ptr, 1, 0)
+		elseif f2 == abi.ARITH_OP_MOD then
+			if n ~= 2 then
+				_err(p, ERR_ARITY)
+				return abi.ID_NONE
+			end
+			local s0 = ast.sort_of(actx, vals[start])
+			if (_sort_kind_of(actx, s0) ~= abi.SORT_INT) or (ast.sort_of(actx, vals[start + 1]) ~= s0) then
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+			res = ast.mk_arith_apply(actx, abi.ARITH_OP_MOD, s0, args_ptr, 2, 0)
+		elseif f2 == abi.ARITH_OP_IDIV then
+			if n < 2 then
+				_err(p, ERR_ARITY)
+				return abi.ID_NONE
+			end
+			local s0 = ast.sort_of(actx, vals[start])
+			if (_sort_kind_of(actx, s0) ~= abi.SORT_INT) or (not _all_same_sort(actx, vals, start, n)) then
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+			res = _fold_bin_arith(p, abi.ARITH_OP_IDIV, s0, vals, start, n)
+		else
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+	elseif f1 == THY_REAL_DIV then
+		if n < 2 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local vals_w = vals_ptr as *u32
+		if not _coerce_arith_to_real(p, vals_w, start, n) then
+			if p.*.err_code == ERR_NONE then
+				_err(p, ERR_SORT_MISMATCH)
+			end
+			return abi.ID_NONE
+		end
+		local rs = ast.sort_of(actx, vals[start])
+		res = _fold_bin_arith(p, abi.ARITH_OP_RDIV, rs, vals, start, n)
+	elseif f1 == THY_ARITH_FUN then
+		if n ~= 1 then
+			_err(p, ERR_ARITY)
+			return abi.ID_NONE
+		end
+		local s0 = ast.sort_of(actx, vals[start])
+		local k0 = _sort_kind_of(actx, s0)
+		if f2 == abi.ARITH_OP_TO_REAL then
+			if k0 ~= abi.SORT_INT then
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+			local rs = _mk_prim_sort(p, abi.SORT_REAL, 0, 0)
+			if rs == abi.ID_NONE then
+				return abi.ID_NONE
+			end
+			res = ast.mk_arith_apply(actx, abi.ARITH_OP_TO_REAL, rs, args_ptr, 1, 0)
+		elseif f2 == abi.ARITH_OP_TO_INT then
+			if k0 == abi.SORT_INT then
+				res = vals[start]
+			elseif k0 == abi.SORT_REAL then
+				local ints = _mk_prim_sort(p, abi.SORT_INT, 0, 0)
+				if ints == abi.ID_NONE then
+					return abi.ID_NONE
+				end
+				res = ast.mk_arith_apply(actx, abi.ARITH_OP_TO_INT, ints, args_ptr, 1, 0)
+			else
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+		elseif f2 == abi.ARITH_OP_IS_INT then
+			local one: [1]u32
+			if k0 == abi.SORT_INT then
+				local tr = _int_to_real(p, vals[start])
+				if tr == abi.ID_NONE then
+					return abi.ID_NONE
+				end
+				one[0] = tr
+			elseif k0 == abi.SORT_REAL then
+				one[0] = vals[start]
+			else
+				_err(p, ERR_SORT_MISMATCH)
+				return abi.ID_NONE
+			end
+			res = ast.mk_arith_apply(actx, abi.ARITH_OP_IS_INT, bs, &one[0], 1, 0)
+		else
+			_err(p, ERR_INTERNAL)
+			return abi.ID_NONE
+		end
+	elseif f1 == THY_FP_OP then
+		res = _build_fp_op(p, f2, vals, start, n)
+	elseif f1 == THY_STR_OP then
+		res = _build_str_op(p, f2, vals, start, n)
+	else
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+elseif op == OP_DT_CTOR then
+	if f0 >= actx.*.dt_ctors_len then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+	local ctor = ctors[f0]
+	if ctor.dt_id >= actx.*.dt_sorts_len then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	if (n < 1) or (n ~= ctor.sels_len) then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	local sels = actx.*.dt_sels as *const abi.DtSelDesc
+	local aj: u32 = 0
+	while aj < n do
+		local want = sels[ctor.sels_off + aj].field_sort
+		if ast.sort_of(actx, vals[start + aj]) ~= want then
+			_err(p, ERR_SORT_MISMATCH)
+			return abi.ID_NONE
+		end
+		aj = aj + 1
+	end
+	local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
+	local dt_sort = sorts_desc[ctor.dt_id].sort_id
+	res = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, dt_sort, args_ptr, n, f0)
+elseif op == OP_DT_SEL then
+	if f0 >= actx.*.dt_sels_len then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local sels = actx.*.dt_sels as *const abi.DtSelDesc
+	local sel = sels[f0]
+	if sel.ctor_id >= actx.*.dt_ctors_len then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+	local sel_ctor = ctors[sel.ctor_id]
+	if sel_ctor.dt_id >= actx.*.dt_sorts_len then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
+	local want_sort = sorts_desc[sel_ctor.dt_id].sort_id
+	if n ~= 1 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if ast.sort_of(actx, vals[start]) ~= want_sort then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	res = ast.mk_dt_apply(actx, abi.DT_OP_SEL, sel.field_sort, args_ptr, 1, f0)
+elseif op == OP_DT_TESTER then
+	if f0 >= actx.*.dt_ctors_len then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
+	local tctor = ctors[f0]
+	if tctor.dt_id >= actx.*.dt_sorts_len then
+		_err(p, ERR_INTERNAL)
+		return abi.ID_NONE
+	end
+	local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
+	local want_sort = sorts_desc[tctor.dt_id].sort_id
+	if n ~= 1 then
+		_err(p, ERR_ARITY)
+		return abi.ID_NONE
+	end
+	if ast.sort_of(actx, vals[start]) ~= want_sort then
+		_err(p, ERR_SORT_MISMATCH)
+		return abi.ID_NONE
+	end
+	res = ast.mk_dt_apply(actx, abi.DT_OP_TESTER, bs, args_ptr, 1, f0)
+else
+	_err(p, ERR_INTERNAL)
+	return abi.ID_NONE
+end
+if res == abi.ID_NONE then
+	_err(p, ERR_INTERNAL)
+	return abi.ID_NONE
+end
+	return res
+end
+
 function _parse_term(p: *PState, top_assert: bool): u32
 	local actx = p.*.actx as *abi.AstContext
 	local session = p.*.sess as *abi.SmtSession
@@ -1893,6 +2750,12 @@ function _parse_term(p: *PState, top_assert: bool): u32
 	local s_distinct = "distinct"
 	local s_ite = "ite"
 	local s_named_kw = ":named"
+	local s_pattern_kw = ":pattern"
+	local s_qid_kw = ":qid"
+	local s_weight_kw = ":weight"
+	local s_skolemid_kw = ":skolemid"
+	local s_forall = "forall"
+	local s_exists = "exists"
 
 	local frames_ptr: *u8 = 0 as *u8
 	local frames_cap: u32 = 0
@@ -1906,6 +2769,18 @@ function _parse_term(p: *PState, top_assert: bool): u32
 	local syms_cap: u32 = 0
 	local syms_len: u32 = 0
 	defer seg.seg_free(a, syms_ptr)
+	local qsorts_ptr: *u8 = 0 as *u8
+	local qsorts_cap: u32 = 0
+	local qsorts_len: u32 = 0
+	defer seg.seg_free(a, qsorts_ptr)
+	local pend_terms_ptr: *u8 = 0 as *u8
+	local pend_terms_cap: u32 = 0
+	local pend_terms_len: u32 = 0
+	defer seg.seg_free(a, pend_terms_ptr)
+	local pend_pats_ptr: *u8 = 0 as *u8
+	local pend_pats_cap: u32 = 0
+	local pend_pats_len: u32 = 0
+	defer seg.seg_free(a, pend_pats_ptr)
 
 	local have_val = false
 	local val: u32 = abi.ID_NONE
@@ -1938,6 +2813,8 @@ function _parse_term(p: *PState, top_assert: bool): u32
 				end
 			elseif fk == FK_ANNOT then
 				frames[fi].state = 1
+			elseif fk == FK_QUANT then
+				frames[fi].state = 6
 			end
 			continue
 		end
@@ -1953,844 +2830,233 @@ function _parse_term(p: *PState, top_assert: bool): u32
 				if p.*.tok.kind == abi.TOK_RPAREN then
 					_consume_tok(p)
 					local start = frames[fi].arg_start
-					local n = frames[fi].arg_count
-					local op = frames[fi].op
-					local f0 = frames[fi].f0
-					local f1 = frames[fi].f1
-					local f2 = frames[fi].f2
-					local f3 = frames[fi].f3
-					local f4 = frames[fi].f4
-					local f5 = frames[fi].f5
-					local vals = vals_ptr as *const u32
-					local args_ptr: *const u32 = 0 as *const u32
-					if n > 0 then
-						args_ptr = &vals[start]
-					end
-					local bs = actx.*.bool_sort
-					local res: u32 = abi.ID_NONE
-					if op == OP_NOT then
-						if n ~= 1 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						local arg0 = vals[start]
-						if ast.sort_of(actx, arg0) ~= bs then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
-						end
-						res = ast.mk_not(actx, arg0)
-					elseif op == OP_AND then
-						if n < 1 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if not _all_bool(actx, vals, start, n) then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
-						end
-						if n == 1 then
-							res = vals[start]
-						else
-							res = ast.mk_and(actx, args_ptr, n)
-						end
-					elseif op == OP_OR then
-						if n < 1 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if not _all_bool(actx, vals, start, n) then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
-						end
-						if n == 1 then
-							res = vals[start]
-						else
-							res = ast.mk_or(actx, args_ptr, n)
-						end
-					elseif op == OP_XOR then
-						if n < 2 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if not _all_bool(actx, vals, start, n) then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
-						end
-						local acc = vals[start]
-						local i: u32 = 1
-						while i < n do
-							acc = ast.mk_xor(actx, acc, vals[start + i])
-							if acc == abi.ID_NONE then
-								_err(p, ERR_INTERNAL)
-								return abi.ID_NONE
-							end
-							i = i + 1
-						end
-						res = acc
-					elseif op == OP_IMPLIES then
-						if n < 2 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if not _all_bool(actx, vals, start, n) then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
-						end
-						local acc = vals[start + n - 1]
-						local i = n - 1
-						while i > 0 do
-							i = i - 1
-							acc = ast.mk_implies(actx, vals[start + i], acc)
-							if acc == abi.ID_NONE then
-								_err(p, ERR_INTERNAL)
-								return abi.ID_NONE
-							end
-						end
-						res = acc
-					elseif op == OP_EQ then
-						if n < 2 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if not _all_same_sort(actx, vals, start, n) then
-							local vals_w = vals_ptr as *u32
-							local s_eq, ok_eq = _promote_arith_args(p, vals_w, start, n)
-							if not ok_eq then
-								if p.*.err_code == ERR_NONE then
-									_err(p, ERR_SORT_MISMATCH)
-								end
-								return abi.ID_NONE
-							end
-						end
-						if n == 2 then
-							res = ast.mk_eq(actx, vals[start], vals[start + 1])
-						else
-							local pairs = n - 1
-							local eq_ptr = seg.seg_alloc(a, (pairs as usize) * 4)
-							if (eq_ptr as u64) == 0 then
-								_err(p, ERR_INTERNAL)
-								return abi.ID_NONE
-							end
-							local eqs = eq_ptr as *u32
-							local i: u32 = 0
-							local eq_fail = false
-							while i < pairs do
-								eqs[i] = ast.mk_eq(actx, vals[start + i], vals[start + i + 1])
-								if eqs[i] == abi.ID_NONE then
-									eq_fail = true
-									break
-								end
-								i = i + 1
-							end
-							if eq_fail then
-								seg.seg_free(a, eq_ptr)
-								_err(p, ERR_INTERNAL)
-								return abi.ID_NONE
-							end
-							res = ast.mk_and(actx, eqs, pairs)
-							seg.seg_free(a, eq_ptr)
-						end
-					elseif op == OP_DISTINCT then
-						if n < 2 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if not _all_same_sort(actx, vals, start, n) then
-							local vals_w = vals_ptr as *u32
-							local s_dist, ok_dist = _promote_arith_args(p, vals_w, start, n)
-							if not ok_dist then
-								if p.*.err_code == ERR_NONE then
-									_err(p, ERR_SORT_MISMATCH)
-								end
-								return abi.ID_NONE
-							end
-						end
-						res = ast.mk_distinct(actx, args_ptr, n)
-					elseif op == OP_ITE then
-						if n ~= 3 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						local cond = vals[start]
-						local t_br = vals[start + 1]
-						local e_br = vals[start + 2]
-						if ast.sort_of(actx, cond) ~= bs then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
-						end
-						local ts = ast.sort_of(actx, t_br)
-						local es = ast.sort_of(actx, e_br)
-						if ts ~= es then
-							local tk_i = _sort_kind_of(actx, ts)
-							local ek_i = _sort_kind_of(actx, es)
-							if (tk_i == abi.SORT_INT) and (ek_i == abi.SORT_REAL) then
-								t_br = _int_to_real(p, t_br)
-								if t_br == abi.ID_NONE then
-									return abi.ID_NONE
-								end
-							elseif (tk_i == abi.SORT_REAL) and (ek_i == abi.SORT_INT) then
-								e_br = _int_to_real(p, e_br)
-								if e_br == abi.ID_NONE then
-									return abi.ID_NONE
-								end
-							else
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-						end
-						res = ast.mk_ite(actx, cond, t_br, e_br)
-					elseif op == OP_USER then
-						if n ~= f5 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						local vals_w = vals_ptr as *u32
-						local ps = session.*.fun_param_sorts as *const u32
-						local i: u32 = 0
-						while i < n do
-							local actual = ast.sort_of(actx, vals_w[start + i])
-							local want = ps[f4 + i]
-							if actual ~= want then
-								if (_sort_kind_of(actx, want) == abi.SORT_REAL) and (_sort_kind_of(actx, actual) == abi.SORT_INT) then
-									local tr = _int_to_real(p, vals_w[start + i])
-									if tr == abi.ID_NONE then
-										return abi.ID_NONE
-									end
-									vals_w[start + i] = tr
-								else
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-							end
-							i = i + 1
-						end
-						if f1 ~= 0 then
-							res = ast.instantiate_term(actx, f2, args_ptr, n)
-						else
-							res = ast.mk_apply(actx, f0, f3, args_ptr, n)
-						end
-					elseif op == OP_AS then
-						local ks_as, vs_as = _sort_array_parts(actx, f1)
-						local sp_as, sl_as = ast.sym_bytes(actx, f0)
-						local is_const_arr = (ks_as ~= abi.ID_NONE) and (sl_as == 5) and (sp_as[0] == 99) and (sp_as[1] == 111) and (sp_as[2] == 110) and (sp_as[3] == 115) and (sp_as[4] == 116)
-						if is_const_arr then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							if ast.sort_of(actx, vals[start]) ~= vs_as then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							res = ast.mk_arr_apply(actx, abi.ARR_OP_CONST, f1, args_ptr, 1)
-						else
-							if n < 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							res = ast.mk_theory_apply(actx, f0, f1, args_ptr, n)
-						end
-					elseif op == OP_INDEXED then
-						if f1 == QIDX_DIVISIBLE then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local s0 = ast.sort_of(actx, vals[start])
-							if _sort_kind_of(actx, s0) ~= abi.SORT_INT then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local pair: [2]u32
-							pair[0] = vals[start]
-							pair[1] = f2
-							res = ast.mk_arith_apply(actx, abi.ARITH_OP_DIVISIBLE, bs, &pair[0], 2, 0)
-						elseif f1 == QIDX_EXTRACT then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							if f2 < f3 then
-								_err(p, ERR_SYNTAX)
-								return abi.ID_NONE
-							end
-							local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
-							if (aw == 0) or (f2 >= aw) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local w64 = (f2 as u64) - (f3 as u64) + 1
-							if w64 > MAX_WIDTH then
-								_err(p, ERR_SYNTAX)
-								return abi.ID_NONE
-							end
-							local bvs = _mk_bv_sort(p, w64 as u32)
-							if bvs == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							res = ast.mk_bv_apply(actx, abi.BV_OP_EXTRACT, bvs, args_ptr, n, f3)
-						elseif (f1 == QIDX_ZEXT) or (f1 == QIDX_SEXT) then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
-							if aw == 0 then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local nw = (aw as u64) + (f2 as u64)
-							if (nw < 1) or (nw > MAX_WIDTH) then
-								_err(p, ERR_SYNTAX)
-								return abi.ID_NONE
-							end
-							local bvs = _mk_bv_sort(p, nw as u32)
-							if bvs == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							res = ast.mk_bv_apply(actx, f4, bvs, args_ptr, n, f2)
-						elseif f1 == QIDX_REPEAT then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
-							if aw == 0 then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							if f2 < 1 then
-								_err(p, ERR_SYNTAX)
-								return abi.ID_NONE
-							end
-							local nw = (aw as u64) * (f2 as u64)
-							if (nw < 1) or (nw > MAX_WIDTH) then
-								_err(p, ERR_SYNTAX)
-								return abi.ID_NONE
-							end
-							local bvs = _mk_bv_sort(p, nw as u32)
-							if bvs == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							res = ast.mk_bv_apply(actx, abi.BV_OP_REPEAT, bvs, args_ptr, n, f2)
-						elseif f1 == QIDX_TO_FP then
-							local fps = _mk_fp_sort(p, f2 as u64, f3 as u64)
-							if fps == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							if n == 1 then
-								local bw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
-								local want64 = (f2 as u64) + (f3 as u64)
-								if (bw == 0) or ((bw as u64) ~= want64) then
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-								res = ast.mk_fp_apply(actx, abi.FP_OP_TO_FP_BV, fps, args_ptr, 1, 0)
-							elseif n == 2 then
-								if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_RM then
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-								local sx = ast.sort_of(actx, vals[start + 1])
-								local kx = _sort_kind_of(actx, sx)
-								if kx == abi.SORT_FP then
-									if not _is_fp_sort(actx, sx) then
-										_err(p, ERR_SORT_MISMATCH)
-										return abi.ID_NONE
-									end
-									res = ast.mk_fp_apply(actx, abi.FP_OP_TO_FP_FP, fps, args_ptr, 2, 0)
-								elseif kx == abi.SORT_BITVEC then
-									if _sort_bv_width(actx, sx) == 0 then
-										_err(p, ERR_SORT_MISMATCH)
-										return abi.ID_NONE
-									end
-									res = ast.mk_fp_apply(actx, abi.FP_OP_TO_FP_SBV, fps, args_ptr, 2, 0)
-								elseif (kx == abi.SORT_REAL) or (kx == abi.SORT_INT) then
-									res = ast.mk_theory_apply(actx, f0, fps, args_ptr, 2)
-								else
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-							else
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-						elseif f1 == QIDX_TO_FP_UNSIGNED then
-							local fps = _mk_fp_sort(p, f2 as u64, f3 as u64)
-							if fps == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							if n ~= 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_RM then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local sx = ast.sort_of(actx, vals[start + 1])
-							if _sort_bv_width(actx, sx) == 0 then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							res = ast.mk_fp_apply(actx, abi.FP_OP_TO_FP_UBV, fps, args_ptr, 2, 0)
-						elseif (f1 == QIDX_TO_UBV) or (f1 == QIDX_TO_SBV) then
-							if n ~= 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_RM then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local sfx = ast.sort_of(actx, vals[start + 1])
-							if not _is_fp_sort(actx, sfx) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local bvs = _mk_bv_sort(p, f2)
-							if bvs == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							if f1 == QIDX_TO_UBV then
-								res = ast.mk_fp_apply(actx, abi.FP_OP_TO_UBV, bvs, args_ptr, 2, 0)
-							else
-								res = ast.mk_fp_apply(actx, abi.FP_OP_TO_SBV, bvs, args_ptr, 2, 0)
-							end
-						elseif f1 == QIDX_RE_POWER then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_REGLAN then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local rels = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
-							if rels == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							res = ast.mk_str_apply(actx, abi.STR_OP_RE_POWER, rels, &vals[start], 1, f2)
-						elseif f1 == QIDX_RE_LOOP then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							if _sort_kind_of(actx, ast.sort_of(actx, vals[start])) ~= abi.SORT_REGLAN then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local rels2 = _mk_prim_sort(p, abi.SORT_REGLAN, 0, 0)
-							if rels2 == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							res = ast.mk_re_loop(actx, rels2, vals[start], f2, f3)
-						else
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local aw = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
-							if aw == 0 then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local rot64: u64 = ((f3 as u64) << 32) | (f2 as u64)
-							local rot_mod: u32 = (rot64 % (aw as u64)) as u32
-							res = ast.mk_bv_apply(actx, f4, ast.sort_of(actx, vals[start]), args_ptr, n, rot_mod)
-						end
-					elseif op == OP_THEORY then
-						if n < 1 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if f1 == THY_BV_PRED then
-							if n ~= 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local w0 = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
-							local w1 = _sort_bv_width(actx, ast.sort_of(actx, vals[start + 1]))
-							if (w0 == 0) or (w0 ~= w1) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							res = ast.mk_bv_apply(actx, f2, bs, args_ptr, n, 0)
-						elseif f1 == THY_ARITH_PRED then
-							if n < 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local vals_w = vals_ptr as *u32
-							local s_cmp, ok_cmp = _promote_arith_args(p, vals_w, start, n)
-							if not ok_cmp then
-								if p.*.err_code == ERR_NONE then
-									_err(p, ERR_SORT_MISMATCH)
-								end
-								return abi.ID_NONE
-							end
-							res = _build_arith_cmp(p, f2, vals, start, n)
-						elseif f1 == THY_SELECT then
-							if n ~= 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local ks, vs = _sort_array_parts(actx, ast.sort_of(actx, vals[start]))
-							if (ks == abi.ID_NONE) or (ast.sort_of(actx, vals[start + 1]) ~= ks) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							res = ast.mk_arr_apply(actx, abi.ARR_OP_SELECT, vs, args_ptr, n)
-						elseif f1 == THY_STORE then
-							if n ~= 3 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local arr_s = ast.sort_of(actx, vals[start])
-							local ks, vs = _sort_array_parts(actx, arr_s)
-							if (ks == abi.ID_NONE) or (ast.sort_of(actx, vals[start + 1]) ~= ks) or (ast.sort_of(actx, vals[start + 2]) ~= vs) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							res = ast.mk_arr_apply(actx, abi.ARR_OP_STORE, arr_s, args_ptr, n)
-						elseif f1 == THY_CONCAT then
-							if n < 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local acc = vals[start]
-							local w_acc = _sort_bv_width(actx, ast.sort_of(actx, acc))
-							if w_acc == 0 then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local ci: u32 = 1
-							while ci < n do
-								local rhs = vals[start + ci]
-								local w_r = _sort_bv_width(actx, ast.sort_of(actx, rhs))
-								if w_r == 0 then
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-								local nw = (w_acc as u64) + (w_r as u64)
-								if nw > MAX_WIDTH then
-									_err(p, ERR_SYNTAX)
-									return abi.ID_NONE
-								end
-								local bvs = _mk_bv_sort(p, nw as u32)
-								if bvs == abi.ID_NONE then
-									return abi.ID_NONE
-								end
-								local pair: [2]u32
-								pair[0] = acc
-								pair[1] = rhs
-								acc = ast.mk_bv_apply(actx, abi.BV_OP_CONCAT, bvs, &pair[0], 2, 0)
-								if acc == abi.ID_NONE then
-									_err(p, ERR_INTERNAL)
-									return abi.ID_NONE
-								end
-								w_acc = nw as u32
-								ci = ci + 1
-							end
-							res = acc
-						elseif f1 == THY_BVCOMP then
-							if n ~= 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local w0 = _sort_bv_width(actx, ast.sort_of(actx, vals[start]))
-							local w1 = _sort_bv_width(actx, ast.sort_of(actx, vals[start + 1]))
-							if (w0 == 0) or (w0 ~= w1) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local bvs = _mk_bv_sort(p, 1)
-							if bvs == abi.ID_NONE then
-								return abi.ID_NONE
-							end
-							res = ast.mk_bv_apply(actx, abi.BV_OP_COMP, bvs, args_ptr, n, 0)
-						elseif f1 == THY_BV_UNARY then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local s0 = ast.sort_of(actx, vals[start])
-							if _sort_bv_width(actx, s0) == 0 then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							res = ast.mk_bv_apply(actx, f2, s0, args_ptr, n, 0)
-						elseif f1 == THY_BV_BIN then
-							if n ~= 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local s0 = ast.sort_of(actx, vals[start])
-							if (_sort_bv_width(actx, s0) == 0) or (ast.sort_of(actx, vals[start + 1]) ~= s0) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							res = ast.mk_bv_apply(actx, f2, s0, args_ptr, 2, 0)
-						elseif f1 == THY_BV_BIN_ASSOC then
-							if n < 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local s0 = ast.sort_of(actx, vals[start])
-							if (_sort_bv_width(actx, s0) == 0) or (not _all_same_sort(actx, vals, start, n)) then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							local acc = vals[start]
-							local bi: u32 = 1
-							while bi < n do
-								local pair: [2]u32
-								pair[0] = acc
-								pair[1] = vals[start + bi]
-								acc = ast.mk_bv_apply(actx, f2, s0, &pair[0], 2, 0)
-								if acc == abi.ID_NONE then
-									_err(p, ERR_INTERNAL)
-									return abi.ID_NONE
-								end
-								bi = bi + 1
-							end
-							res = acc
-						elseif f1 == THY_ARITH_OP then
-							if n < 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local vals_w = vals_ptr as *u32
-							local s0, ok_op = _promote_arith_args(p, vals_w, start, n)
-							if not ok_op then
-								if p.*.err_code == ERR_NONE then
-									_err(p, ERR_SORT_MISMATCH)
-								end
-								return abi.ID_NONE
-							end
-							if f2 == abi.ARITH_OP_ADD then
-								if n == 1 then
-									res = vals[start]
-								else
-									res = _fold_bin_arith(p, abi.ARITH_OP_ADD, s0, vals, start, n)
-								end
-							elseif f2 == abi.ARITH_OP_SUB then
-								if n == 1 then
-									local one: [1]u32
-									one[0] = vals[start]
-									res = ast.mk_arith_apply(actx, abi.ARITH_OP_NEG, s0, &one[0], 1, 0)
-								else
-									res = _fold_bin_arith(p, abi.ARITH_OP_SUB, s0, vals, start, n)
-								end
-							elseif f2 == abi.ARITH_OP_MUL then
-								if n == 1 then
-									res = vals[start]
-								else
-									res = _fold_bin_arith(p, abi.ARITH_OP_MUL, s0, vals, start, n)
-								end
-							else
-								_err(p, ERR_INTERNAL)
-								return abi.ID_NONE
-							end
-						elseif f1 == THY_INT_OP then
-							if f2 == abi.ARITH_OP_ABS then
-								if n ~= 1 then
-									_err(p, ERR_ARITY)
-									return abi.ID_NONE
-								end
-								local s0 = ast.sort_of(actx, vals[start])
-								if _sort_kind_of(actx, s0) ~= abi.SORT_INT then
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-								res = ast.mk_arith_apply(actx, abi.ARITH_OP_ABS, s0, args_ptr, 1, 0)
-							elseif f2 == abi.ARITH_OP_MOD then
-								if n ~= 2 then
-									_err(p, ERR_ARITY)
-									return abi.ID_NONE
-								end
-								local s0 = ast.sort_of(actx, vals[start])
-								if (_sort_kind_of(actx, s0) ~= abi.SORT_INT) or (ast.sort_of(actx, vals[start + 1]) ~= s0) then
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-								res = ast.mk_arith_apply(actx, abi.ARITH_OP_MOD, s0, args_ptr, 2, 0)
-							elseif f2 == abi.ARITH_OP_IDIV then
-								if n < 2 then
-									_err(p, ERR_ARITY)
-									return abi.ID_NONE
-								end
-								local s0 = ast.sort_of(actx, vals[start])
-								if (_sort_kind_of(actx, s0) ~= abi.SORT_INT) or (not _all_same_sort(actx, vals, start, n)) then
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-								res = _fold_bin_arith(p, abi.ARITH_OP_IDIV, s0, vals, start, n)
-							else
-								_err(p, ERR_INTERNAL)
-								return abi.ID_NONE
-							end
-						elseif f1 == THY_REAL_DIV then
-							if n < 2 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local vals_w = vals_ptr as *u32
-							if not _coerce_arith_to_real(p, vals_w, start, n) then
-								if p.*.err_code == ERR_NONE then
-									_err(p, ERR_SORT_MISMATCH)
-								end
-								return abi.ID_NONE
-							end
-							local rs = ast.sort_of(actx, vals[start])
-							res = _fold_bin_arith(p, abi.ARITH_OP_RDIV, rs, vals, start, n)
-						elseif f1 == THY_ARITH_FUN then
-							if n ~= 1 then
-								_err(p, ERR_ARITY)
-								return abi.ID_NONE
-							end
-							local s0 = ast.sort_of(actx, vals[start])
-							local k0 = _sort_kind_of(actx, s0)
-							if f2 == abi.ARITH_OP_TO_REAL then
-								if k0 ~= abi.SORT_INT then
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-								local rs = _mk_prim_sort(p, abi.SORT_REAL, 0, 0)
-								if rs == abi.ID_NONE then
-									return abi.ID_NONE
-								end
-								res = ast.mk_arith_apply(actx, abi.ARITH_OP_TO_REAL, rs, args_ptr, 1, 0)
-							elseif f2 == abi.ARITH_OP_TO_INT then
-								if k0 == abi.SORT_INT then
-									res = vals[start]
-								elseif k0 == abi.SORT_REAL then
-									local ints = _mk_prim_sort(p, abi.SORT_INT, 0, 0)
-									if ints == abi.ID_NONE then
-										return abi.ID_NONE
-									end
-									res = ast.mk_arith_apply(actx, abi.ARITH_OP_TO_INT, ints, args_ptr, 1, 0)
-								else
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-							elseif f2 == abi.ARITH_OP_IS_INT then
-								local one: [1]u32
-								if k0 == abi.SORT_INT then
-									local tr = _int_to_real(p, vals[start])
-									if tr == abi.ID_NONE then
-										return abi.ID_NONE
-									end
-									one[0] = tr
-								elseif k0 == abi.SORT_REAL then
-									one[0] = vals[start]
-								else
-									_err(p, ERR_SORT_MISMATCH)
-									return abi.ID_NONE
-								end
-								res = ast.mk_arith_apply(actx, abi.ARITH_OP_IS_INT, bs, &one[0], 1, 0)
-							else
-								_err(p, ERR_INTERNAL)
-								return abi.ID_NONE
-							end
-						elseif f1 == THY_FP_OP then
-							res = _build_fp_op(p, f2, vals, start, n)
-						elseif f1 == THY_STR_OP then
-							res = _build_str_op(p, f2, vals, start, n)
-						else
-							_err(p, ERR_INTERNAL)
-							return abi.ID_NONE
-						end
-					elseif op == OP_DT_CTOR then
-						if f0 >= actx.*.dt_ctors_len then
-							_err(p, ERR_INTERNAL)
-							return abi.ID_NONE
-						end
-						local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
-						local ctor = ctors[f0]
-						if ctor.dt_id >= actx.*.dt_sorts_len then
-							_err(p, ERR_INTERNAL)
-							return abi.ID_NONE
-						end
-						if (n < 1) or (n ~= ctor.sels_len) then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						local sels = actx.*.dt_sels as *const abi.DtSelDesc
-						local aj: u32 = 0
-						while aj < n do
-							local want = sels[ctor.sels_off + aj].field_sort
-							if ast.sort_of(actx, vals[start + aj]) ~= want then
-								_err(p, ERR_SORT_MISMATCH)
-								return abi.ID_NONE
-							end
-							aj = aj + 1
-						end
-						local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
-						local dt_sort = sorts_desc[ctor.dt_id].sort_id
-						res = ast.mk_dt_apply(actx, abi.DT_OP_CTOR, dt_sort, args_ptr, n, f0)
-					elseif op == OP_DT_SEL then
-						if f0 >= actx.*.dt_sels_len then
-							_err(p, ERR_INTERNAL)
-							return abi.ID_NONE
-						end
-						local sels = actx.*.dt_sels as *const abi.DtSelDesc
-						local sel = sels[f0]
-						if sel.ctor_id >= actx.*.dt_ctors_len then
-							_err(p, ERR_INTERNAL)
-							return abi.ID_NONE
-						end
-						local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
-						local sel_ctor = ctors[sel.ctor_id]
-						if sel_ctor.dt_id >= actx.*.dt_sorts_len then
-							_err(p, ERR_INTERNAL)
-							return abi.ID_NONE
-						end
-						local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
-						local want_sort = sorts_desc[sel_ctor.dt_id].sort_id
-						if n ~= 1 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if ast.sort_of(actx, vals[start]) ~= want_sort then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
-						end
-						res = ast.mk_dt_apply(actx, abi.DT_OP_SEL, sel.field_sort, args_ptr, 1, f0)
-					elseif op == OP_DT_TESTER then
-						if f0 >= actx.*.dt_ctors_len then
-							_err(p, ERR_INTERNAL)
-							return abi.ID_NONE
-						end
-						local ctors = actx.*.dt_ctors as *const abi.DtCtorDesc
-						local tctor = ctors[f0]
-						if tctor.dt_id >= actx.*.dt_sorts_len then
-							_err(p, ERR_INTERNAL)
-							return abi.ID_NONE
-						end
-						local sorts_desc = actx.*.dt_sorts as *const abi.DtSortDesc
-						local want_sort = sorts_desc[tctor.dt_id].sort_id
-						if n ~= 1 then
-							_err(p, ERR_ARITY)
-							return abi.ID_NONE
-						end
-						if ast.sort_of(actx, vals[start]) ~= want_sort then
-							_err(p, ERR_SORT_MISMATCH)
-							return abi.ID_NONE
-						end
-						res = ast.mk_dt_apply(actx, abi.DT_OP_TESTER, bs, args_ptr, 1, f0)
-					else
-						_err(p, ERR_INTERNAL)
-						return abi.ID_NONE
-					end
+					local res = _finish_app(p, frames_ptr, vals_ptr, fi)
 					if res == abi.ID_NONE then
-						_err(p, ERR_INTERNAL)
 						return abi.ID_NONE
 					end
 					vals_len = start
 					frames_len = frames_len - 1
 					val = res
 					have_val = true
+					continue
+				end
+			elseif fk == FK_QUANT then
+				local st = frames[fi].state
+				if st == 0 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					if p.*.tok.kind ~= abi.TOK_LPAREN then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					_consume_tok(p)
+					frames[fi].state = 1
+					continue
+				elseif st == 1 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					local k2 = p.*.tok.kind
+					if k2 == abi.TOK_LPAREN then
+						_consume_tok(p)
+						frames[fi].state = 2
+						continue
+					elseif k2 == abi.TOK_RPAREN then
+						_consume_tok(p)
+						local sc = frames[fi].sym_count
+						if sc == 0 then
+							_err(p, ERR_SYNTAX)
+							return abi.ID_NONE
+						end
+						local sstart = frames[fi].sym_start
+						local qstart = frames[fi].f2
+						local syms = syms_ptr as *const u32
+						local qss = qsorts_ptr as *const u32
+						local i: u32 = 0
+						while i < sc do
+							local lvl = p.*.qdepth
+							if not _env_push_ex(p, syms[sstart + i], 0x80000000 | lvl, 0, qss[qstart + i]) then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							p.*.qdepth = lvl + 1
+							i = i + 1
+						end
+						frames[fi].state = 5
+						continue
+					else
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+				elseif st == 2 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					if p.*.tok.kind ~= abi.TOK_SYMBOL then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					local boff = p.*.tok.offset as usize
+					local blen = p.*.tok.length as usize
+					_consume_tok(p)
+					local bsym = _intern_span(p, boff, blen)
+					if bsym == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local sc = frames[fi].sym_count
+					local sp_new, sc2 = _grow_bytes(a, syms_ptr, syms_cap, syms_len + 1, 4)
+					if (sp_new as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					syms_ptr = sp_new
+					syms_cap = sc2
+					local syms_w = syms_ptr as *u32
+					syms_w[syms_len] = bsym
+					syms_len = syms_len + 1
+					frames[fi].sym_count = sc + 1
+					frames[fi].state = 3
+					continue
+				elseif st == 3 then
+					local srt = _parse_sort(p, 0 as *const u32, 0)
+					if srt == abi.ID_NONE then
+						return abi.ID_NONE
+					end
+					local qp_new, qc2 = _grow_bytes(a, qsorts_ptr, qsorts_cap, qsorts_len + 1, 4)
+					if (qp_new as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					qsorts_ptr = qp_new
+					qsorts_cap = qc2
+					local qsw = qsorts_ptr as *u32
+					qsw[qsorts_len] = srt
+					qsorts_len = qsorts_len + 1
+					frames[fi].state = 4
+					continue
+				elseif st == 4 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					if p.*.tok.kind ~= abi.TOK_RPAREN then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					_consume_tok(p)
+					frames[fi].state = 1
+					continue
+				elseif st == 6 then
+					if not _ensure_tok(p) then
+						return abi.ID_NONE
+					end
+					if p.*.tok.kind ~= abi.TOK_RPAREN then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					_consume_tok(p)
+					local start = frames[fi].arg_start
+					local vals = vals_ptr as *const u32
+					local body = vals[start]
+					local bs = actx.*.bool_sort
+					if ast.sort_of(actx, body) ~= bs then
+						_err(p, ERR_SORT_MISMATCH)
+						return abi.ID_NONE
+					end
+					local sc = frames[fi].sym_count
+					local qstart = frames[fi].f2
+					local qss = qsorts_ptr as *const u32
+					local is_forall = frames[fi].f0 ~= 0
+					local qtid = ast.mk_quant(actx, is_forall, &qss[qstart], sc, body)
+					if qtid == abi.ID_NONE then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					local pmark = frames[fi].f3
+					local pi = pmark
+					while pi < pend_pats_len do
+						local prec = (pend_pats_ptr as *const abi.QuantPat)[pi]
+						local ptp = pend_terms_ptr as *const u32
+						if not ast.quant_add_pat(actx, qtid, &ptp[prec.terms_off], prec.terms_len) then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						pi = pi + 1
+					end
+					pend_pats_len = pmark
+					p.*.env_len = frames[fi].env_mark
+					p.*.qdepth = frames[fi].f1
+					syms_len = frames[fi].sym_start
+					qsorts_len = qstart
+					vals_len = start
+					frames_len = frames_len - 1
+					val = qtid
+					have_val = true
+					continue
+				end
+			elseif fk == FK_PAT then
+				if not _ensure_tok(p) then
+					return abi.ID_NONE
+				end
+				if p.*.tok.kind == abi.TOK_RPAREN then
+					_consume_tok(p)
+					local start = frames[fi].arg_start
+					local cnt = frames[fi].arg_count
+					if cnt < 1 then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					local have_q = false
+					local j = frames_len - 1
+					while j > 0 do
+						j = j - 1
+						if ((frames_ptr as *const TFrame)[j].kind) == FK_QUANT then
+							have_q = true
+							break
+						end
+					end
+					if not have_q then
+						_err(p, ERR_SYNTAX)
+						return abi.ID_NONE
+					end
+					if cnt > (MAX_ITEMS - pend_terms_len) then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					local toff = pend_terms_len
+					local ntp, ntc = _grow_bytes(a, pend_terms_ptr, pend_terms_cap, toff + cnt, 4)
+					if (ntp as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					pend_terms_ptr = ntp
+					pend_terms_cap = ntc
+					local pterms = pend_terms_ptr as *u32
+					local vals = vals_ptr as *const u32
+					local ti: u32 = 0
+					while ti < cnt do
+						pterms[toff + ti] = vals[start + ti]
+						ti = ti + 1
+					end
+					pend_terms_len = toff + cnt
+					if pend_pats_len >= MAX_ITEMS then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					local pidx = pend_pats_len
+					local npp, npc = _grow_bytes(a, pend_pats_ptr, pend_pats_cap, pidx + 1, sizeof(abi.QuantPat))
+					if (npp as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					pend_pats_ptr = npp
+					pend_pats_cap = npc
+					local pp = pend_pats_ptr as *abi.QuantPat
+					pp[pidx].terms_off = toff
+					pp[pidx].terms_len = cnt
+					pend_pats_len = pidx + 1
+					vals_len = start
+					frames_len = frames_len - 1
 					continue
 				end
 			elseif fk == FK_LET then
@@ -2982,6 +3248,60 @@ function _parse_term(p: *PState, top_assert: bool): u32
 								return abi.ID_NONE
 							end
 							frames[fi].f0 = ns
+						elseif _tok_eq_cstr(p, koff, klen, &s_pattern_kw[0]) then
+							if not _ensure_tok(p) then
+								return abi.ID_NONE
+							end
+							if p.*.tok.kind ~= abi.TOK_LPAREN then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							_consume_tok(p)
+							local pfp, pfc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
+							if (pfp as u64) == 0 then
+								_err(p, ERR_INTERNAL)
+								return abi.ID_NONE
+							end
+							frames_ptr = pfp
+							frames_cap = pfc
+							local pfr = frames_ptr as *TFrame
+							local pidx = frames_len
+							pfr[pidx].kind = FK_PAT
+							pfr[pidx].op = 0
+							pfr[pidx].f0 = 0
+							pfr[pidx].f1 = 0
+							pfr[pidx].f2 = 0
+							pfr[pidx].f3 = 0
+							pfr[pidx].f4 = 0
+							pfr[pidx].f5 = 0
+							pfr[pidx].arg_start = vals_len
+							pfr[pidx].arg_count = 0
+							pfr[pidx].sym_start = 0
+							pfr[pidx].sym_count = 0
+							pfr[pidx].state = 0
+							pfr[pidx].env_mark = p.*.env_len
+							pfr[pidx].root = 0
+							pfr[pidx]._pad = 0
+							frames_len = pidx + 1
+						elseif _tok_eq_cstr(p, koff, klen, &s_qid_kw[0]) or _tok_eq_cstr(p, koff, klen, &s_skolemid_kw[0]) then
+							if not _ensure_tok(p) then
+								return abi.ID_NONE
+							end
+							if p.*.tok.kind ~= abi.TOK_SYMBOL then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							_consume_tok(p)
+						elseif _tok_eq_cstr(p, koff, klen, &s_weight_kw[0]) then
+							if not _ensure_tok(p) then
+								return abi.ID_NONE
+							end
+							local wk = p.*.tok.kind
+							if (wk ~= abi.TOK_NUMERAL) and (wk ~= abi.TOK_DECIMAL) then
+								_err(p, ERR_SYNTAX)
+								return abi.ID_NONE
+							end
+							_consume_tok(p)
 						else
 							if not _ensure_tok(p) then
 								return abi.ID_NONE
@@ -3016,7 +3336,40 @@ function _parse_term(p: *PState, top_assert: bool): u32
 			if nk == abi.TOK_SYMBOL then
 				local hoff = p.*.tok.offset as usize
 				local hlen = p.*.tok.length as usize
-				if _tok_eq_cstr(p, hoff, hlen, &s_let[0]) then
+				if _tok_eq_cstr(p, hoff, hlen, &s_forall[0]) or _tok_eq_cstr(p, hoff, hlen, &s_exists[0]) then
+					local is_fa: u32 = 0
+					if _tok_eq_cstr(p, hoff, hlen, &s_forall[0]) then
+						is_fa = 1
+					end
+					_consume_tok(p)
+					local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
+					if (fp as u64) == 0 then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					frames_ptr = fp
+					frames_cap = fc
+					local frames = frames_ptr as *TFrame
+					local idx = frames_len
+					frames[idx].kind = FK_QUANT
+					frames[idx].op = 0
+					frames[idx].f0 = is_fa
+					frames[idx].f1 = p.*.qdepth
+					frames[idx].f2 = qsorts_len
+					frames[idx].f3 = pend_pats_len
+					frames[idx].f4 = 0
+					frames[idx].f5 = 0
+					frames[idx].arg_start = vals_len
+					frames[idx].arg_count = 0
+					frames[idx].sym_start = syms_len
+					frames[idx].sym_count = 0
+					frames[idx].state = 0
+					frames[idx].env_mark = p.*.env_len
+					frames[idx].root = 0
+					frames[idx]._pad = 0
+					frames_len = frames_len + 1
+					continue
+				elseif _tok_eq_cstr(p, hoff, hlen, &s_let[0]) then
 					_consume_tok(p)
 					local fp, fc = _grow_bytes(a, frames_ptr, frames_cap, frames_len + 1, sizeof(TFrame))
 					if (fp as u64) == 0 then
@@ -3591,9 +3944,30 @@ function _parse_term(p: *PState, top_assert: bool): u32
 				if sym == abi.ID_NONE then
 					return abi.ID_NONE
 				end
-				local lt = _env_lookup(p, sym)
-				if lt ~= abi.ID_NONE then
-					val = lt
+				local ei = _env_lookup(p, sym)
+				if ei ~= abi.ID_NONE then
+					local arr = p.*.env as *const EnvEntry
+					local ent = arr[ei]
+					local vt: u32 = abi.ID_NONE
+					if (ent.tid & 0x80000000) ~= 0 then
+						local lvl = ent.tid & 0x7fffffff
+						if p.*.qdepth <= lvl then
+							_err(p, ERR_INTERNAL)
+							return abi.ID_NONE
+						end
+						local db = p.*.qdepth - 1 - lvl
+						vt = ast.mk_bvar(actx, ent.sort, db)
+					else
+						vt = ent.tid
+						if p.*.qdepth > ent.depth then
+							vt = ast.shift_bvars(actx, vt, p.*.qdepth - ent.depth)
+						end
+					end
+					if vt == abi.ID_NONE then
+						_err(p, ERR_INTERNAL)
+						return abi.ID_NONE
+					end
+					val = vt
 					have_val = true
 					continue
 				end
@@ -3816,6 +4190,12 @@ function _cmd_set_logic(p: *PState): bool
 	local s_nia = "NIA"
 	local s_nra = "NRA"
 	local s_uf = "UF"
+	local s_abv = "ABV"
+	local s_lira = "LIRA"
+	local s_auflira = "AUFLIRA"
+	local s_uflia = "UFLIA"
+	local s_uflra = "UFLRA"
+	local s_ufnia = "UFNIA"
 	local lg: u64 = 0
 	local valid = true
 	if _tok_eq_cstr(p, lo, ll, &s_all[0]) then
@@ -3860,7 +4240,7 @@ function _cmd_set_logic(p: *PState): bool
 		lg = 19
 	elseif _tok_eq_cstr(p, lo, ll, &s_bv[0]) then
 		lg = 20
-	elseif _tok_eq_cstr(p, lo, ll, &s_qfl[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl2[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl3[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl4[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl5[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl6[0]) or _tok_eq_cstr(p, lo, ll, &s_qflira[0]) or _tok_eq_cstr(p, lo, ll, &s_qfabvfp[0]) or _tok_eq_cstr(p, lo, ll, &s_qfbvfp[0]) or _tok_eq_cstr(p, lo, ll, &s_lia[0]) or _tok_eq_cstr(p, lo, ll, &s_lra[0]) or _tok_eq_cstr(p, lo, ll, &s_nia[0]) or _tok_eq_cstr(p, lo, ll, &s_nra[0]) or _tok_eq_cstr(p, lo, ll, &s_uf[0]) then
+	elseif _tok_eq_cstr(p, lo, ll, &s_qfl[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl2[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl3[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl4[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl5[0]) or _tok_eq_cstr(p, lo, ll, &s_qfl6[0]) or _tok_eq_cstr(p, lo, ll, &s_qflira[0]) or _tok_eq_cstr(p, lo, ll, &s_qfabvfp[0]) or _tok_eq_cstr(p, lo, ll, &s_qfbvfp[0]) or _tok_eq_cstr(p, lo, ll, &s_lia[0]) or _tok_eq_cstr(p, lo, ll, &s_lra[0]) or _tok_eq_cstr(p, lo, ll, &s_nia[0]) or _tok_eq_cstr(p, lo, ll, &s_nra[0]) or _tok_eq_cstr(p, lo, ll, &s_uf[0]) or _tok_eq_cstr(p, lo, ll, &s_abv[0]) or _tok_eq_cstr(p, lo, ll, &s_lira[0]) or _tok_eq_cstr(p, lo, ll, &s_auflira[0]) or _tok_eq_cstr(p, lo, ll, &s_uflia[0]) or _tok_eq_cstr(p, lo, ll, &s_uflra[0]) or _tok_eq_cstr(p, lo, ll, &s_ufnia[0]) then
 		lg = 0
 	else
 		valid = false

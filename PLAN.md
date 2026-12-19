@@ -151,10 +151,10 @@ L3 (Standalone CLI & portfolio)
 - **VAPOR Gate:** Differential fuzzing + SMT-COMP `QF_FP`/`QF_S`/`QF_DT` subsets vs Z3 (`0` disagreements).
 
 ### M9 — Optimization (`MaxSMT` / `OMT`), Quantifiers, Unsat Cores, Proofs & CHC
-- **Modules:** `unown/opt/omt.hydro` *(M9A Complete)*, `unown/quant/{ematch,mbqi}.hydro`, `unown/proof/alethe.hydro`, `unown/opt/chc.hydro` *(M9B/M9C Next)*.
+- **Modules:** `unown/opt/omt.hydro` *(M9A Complete)*, `unown/quant/quant.hydro` *(M9B Complete)*, `unown/proof/alethe.hydro`, `unown/opt/chc.hydro` *(M9C Next)*.
 - **Features:**
   - *(M9A Complete)* Optimization Modulo Theories (`maximize`/`minimize`, `get-objectives`, lexicographic multi-objective over `QF_LIA`/`QF_LRA`/`QF_BV`/`QF_ABV` via Primal Simplex `optimize_tableau` with exact `DeltaRat` `v ± epsilon` & `±oo`, LP-guided exponential/binary integer search, O(w) MSB-to-LSB arbitrary-width BV search) + Weighted MaxSMT (`assert-soft :weight :id` via core-guided RC2/OLL + balanced iterative Totalizer across Bool/UF/DT/BV/ABV/LIA/LRA).
-  - Quantifiers: NNF/Skolemization, E-matching trigger compilation (`:pattern`), Model-Based Quantifier Instantiation (`MBQI`), enumerative instantiation.
+  - *(M9B Complete)* First-Order Quantifiers (`forall`/`exists` with De Bruijn AST & capture-free `let` shifting, `:pattern` arbitrary-arity multi-patterns & automatic E-matching, iterative NNF/Skolemization & two-sided proxy elimination, closed finite-universe UF/EPR MBQI, Symbolic MBQI with LRA extreme-vertex snapping for `LIA`/`LRA`/`LIRA`/`BV`/`ABV`, and sound ground Ackermannization for `UFLIA`/`AUFLIA`/`UFLRA`/`UFBV`).
   - Minimal unsat cores (`get-unsat-core` over `:named` assumptions) & Alethe proof certificates (`get-proof`).
   - Constrained Horn Clauses (`PDR` / `IC3`) for automated inductive loop invariant synthesis (directly feeding back into `sapphire prove`!).
 - **VAPOR Gate:** Quantified, MaxSMT, unsat-core, and CHC benchmark suites vs Z3 (`0` disagreements).

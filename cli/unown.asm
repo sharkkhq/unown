@@ -32,6 +32,7 @@ import "build/asm/unown/theory/simplex.asm" as tarith
 import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 import "build/asm/unown/theory/str.asm" as tstr
 import "build/asm/unown/opt/omt.asm" as omt
+import "build/asm/unown/quant/quant.asm" as quant
 import "build/asm/unown/smt2/session.asm" as smtsess
 import "build/asm/unown/smt2/parser.asm" as smtparse
 import "build/asm/cli/main.asm" as climain
@@ -83,6 +84,8 @@ emit nlapoly.rodata
 emit tstr.text
 emit omt.text
 emit omt.rodata
+emit quant.text
+emit quant.rodata
 emit smtsess.text
 emit smtsess.rodata
 emit smtparse.text
