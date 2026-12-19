@@ -1114,5 +1114,57 @@ struct ArithState, layout=c
 	checks_run:      u64
 	pivots_run:      u64
 	gomory_cuts:     u64
+	muls:            u64
+	muls_len:        u32
+	muls_cap:        u32
+	nla_rounds:      u32
+	nla_alg_valid:   u32
+	nla_alg_entries: u64
+	nla_alg_len:     u32
+	nla_alg_cap:     u32
 end
-assert ArithState.SIZE == 264
+assert ArithState.SIZE == 304
+
+// ============================================================================
+// M7: Nonlinear Arithmetic (QF_NRA / QF_NIA / QF_NIRA) — Poly, RealAlg & NLA
+// ============================================================================
+
+// Exact univariate polynomial over BigRat: sum_{i=0..len-1} coeffs[i] * x^i (16 bytes)
+// Invariant: if len > 0 then coeffs[len - 1] != 0; len == 0 is the zero polynomial.
+struct UPoly, layout=c
+	coeffs: u64
+	len:    u32
+	cap:    u32
+end
+assert UPoly.SIZE == 16
+
+// Exact Real Algebraic Number (152 bytes):
+//   - is_rat == 1: exact rational value stored in `lo`
+//   - is_rat == 0: unique real root of square-free `poly` in open interval (lo, hi), poly(lo)*poly(hi) < 0
+struct RealAlg, layout=c
+	is_rat: u32
+	_pad:   u32
+	poly:   u8[16]
+	lo:     u8[64]
+	hi:     u8[64]
+end
+assert RealAlg.SIZE == 152
+
+// Concrete RealAlg assignment for one Real EXPR_CONST term (160 bytes)
+struct RealAlgEntry, layout=c
+	term_id: u32
+	_pad:    u32
+	val:     u8[152]
+end
+assert RealAlgEntry.SIZE == 160
+
+// Nonlinear multiplication monomial record: m_var == x_var * y_var (24 bytes)
+struct MulMonomial, layout=c
+	m_var:  u32
+	x_var:  u32
+	y_var:  u32
+	is_int: u32
+	m_tid:  u32
+	_pad:   u32
+end
+assert MulMonomial.SIZE == 24

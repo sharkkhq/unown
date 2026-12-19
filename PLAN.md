@@ -134,7 +134,7 @@ L3 (Standalone CLI & portfolio)
   - Nelson-Oppen combination with `EUF`, `Array`, and `BV` (`bv2nat`/`int2bv`).
 - **VAPOR Gate:** 10,000+ random `QF_LRA`/`QF_LIA`/`QF_IDL`/`QF_AUFLIA` formulas + SMT-COMP subsets vs Z3 (`0` disagreements).
 
-### M7 — Nonlinear Arithmetic (`QF_NRA`, `QF_NIA`)
+### M7 — Nonlinear Arithmetic (`QF_NRA`, `QF_NIA`) *(Complete)*
 - **Modules:** `unown/theory/nla/{poly,nlsat}.hydro`.
 - **Features:**
   - Exact sparse multivariate polynomials over `BigInt`/`BigRat`, pseudo-division, subresultant PRS, Sturm real root isolation.

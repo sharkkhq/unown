@@ -168,7 +168,7 @@ printf '%s\n' "$OUT5" | grep -qF '(x 5)'
 printf '%s\n' "$OUT5" | grep -qF '(define-fun x () Int 5)'
 echo "  PASS: pigeonhole distinct, unsat core, push/pop, check-sat-assuming & get-model"
 
-echo "=== 6. Fail-Closed Discipline: Nonlinear (* x y), Division by 0 & Mixed BV+Int Return unknown ==="
+echo "=== 6. M7 Nonlinear (* x y), Division by 0 & Mixed BV+Int Fail-Closed Discipline ==="
 OUT6="$("$UNOWN" -smt2 -in <<'EOF'
 (set-logic QF_NIA)
 (declare-const x Int)
@@ -189,8 +189,8 @@ OUT6="$("$UNOWN" -smt2 -in <<'EOF'
 EOF
 )"
 printf '%s\n' "$OUT6"
-test "$(printf '%s\n' "$OUT6" | tr '\n' ' ')" = "unknown unknown unknown "
-echo "  PASS: nonlinear, div-by-0 & mixed BV+Int fail closed cleanly to unknown"
+test "$(printf '%s\n' "$OUT6" | tr '\n' ' ')" = "sat unknown unknown "
+echo "  PASS: nonlinear QF_NIA solved, div-by-0 & mixed BV+Int fail closed cleanly to unknown"
 
 echo "=== 6b. Hydrogen Audit Regression (Nonlinear check-sat-assuming Must Not Poison Later check-sat) ==="
 OUT6B="$("$UNOWN" -smt2 -in <<'EOF'
@@ -204,9 +204,9 @@ OUT6B="$("$UNOWN" -smt2 -in <<'EOF'
 EOF
 )"
 printf '%s\n' "$OUT6B"
-printf '%s\n' "$OUT6B" | head -n 2 | tr '\n' ' ' | grep -qx 'unknown sat '
+printf '%s\n' "$OUT6B" | head -n 2 | tr '\n' ' ' | grep -qx 'unsat sat '
 printf '%s\n' "$OUT6B" | grep -qF '((= (+ x y) 6) true)'
-echo "  PASS: nonlinear assumption does not poison subsequent linear check-sat"
+echo "  PASS: nonlinear assumption solved without poisoning subsequent linear check-sat"
 
 echo "=== 7. VAPOR Differential QF_LRA & QF_LIA/LIRA Fuzzers vs Z3 (1,000 + 1,000 scripts + Z3 model check) ==="
 python3 "$ROOT/tools/vapor_diff.py" --mode lra --unown "$UNOWN" --count 1000 --strict

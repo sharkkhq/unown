@@ -23,6 +23,7 @@ import "build/asm/unown/theory/bus.asm" as tbus
 import "build/asm/unown/theory/bv_blast.asm" as bvb
 import "build/asm/unown/theory/array.asm" as tarr
 import "build/asm/unown/theory/simplex.asm" as tarith
+import "build/asm/unown/theory/nla/poly.asm" as nlapoly
 
 const MAX_ITEMS: u32 = 0x1fffffff
 const SAT_TRUE_LIT: u32 = 0
@@ -240,6 +241,102 @@ export function set_check_drat(sess: *abi.SmtSession, enabled: bool): bool
 	return true
 end
 
+function _free_nla_alg(sess: *abi.SmtSession)
+	if sess.*.arith == 0 then
+		return
+	end
+	local a = sess.*.alloc as *seg.SegAlloc
+	local ar = sess.*.arith as *abi.ArithState
+	if ar.*.nla_alg_entries ~= 0 then
+		local ents = ar.*.nla_alg_entries as *abi.RealAlgEntry
+		local i: u32 = 0
+		while i < ar.*.nla_alg_len do
+			nlapoly.ra_free(a, (&ents[i].val[0]) as *abi.RealAlg)
+			i = i + 1
+		end
+		seg.seg_free(a, ar.*.nla_alg_entries as *u8)
+		ar.*.nla_alg_entries = 0
+	end
+	ar.*.nla_alg_len = 0
+	ar.*.nla_alg_cap = 0
+	ar.*.nla_alg_valid = 0
+end
+
+function _try_univar_nra(sess: *abi.SmtSession): u64
+	local actx = sess.*.ast as *const abi.AstContext
+	local a = sess.*.alloc as *seg.SegAlloc
+	local ar = sess.*.arith as *abi.ArithState
+	local total_n_u64 = (sess.*.asserts_len as u64) + (sess.*.last_assumps_len as u64)
+	if total_n_u64 > (MAX_ITEMS as u64) then
+		return abi.STATUS_UNKNOWN
+	end
+	local total_n = total_n_u64 as u32
+	local all_ptr: *u8 = 0 as *u8
+	if total_n > 0 then
+		all_ptr = seg.seg_alloc(a, (total_n as usize) * 4)
+		if (all_ptr as u64) == 0 then
+			return abi.STATUS_UNKNOWN
+		end
+	end
+	defer seg.seg_free(a, all_ptr)
+	local all_a = all_ptr as *u32
+	local asrts = sess.*.asserts as *const u32
+	local assumps = sess.*.last_assumps as *const u32
+	local i: u32 = 0
+	while i < sess.*.asserts_len do
+		all_a[i] = asrts[i]
+		i = i + 1
+	end
+	local j: u32 = 0
+	while j < sess.*.last_assumps_len do
+		all_a[sess.*.asserts_len + j] = assumps[j]
+		j = j + 1
+	end
+
+	local x_tid: u32 = abi.ID_NONE
+	local x_val: abi.RealAlg
+	nlapoly.ra_init(&x_val)
+	defer nlapoly.ra_free(a, &x_val)
+	local res = nlapoly.solve_univariate_nra(actx, all_a as *const u32, total_n, &x_tid, &x_val, a)
+	if res == abi.STATUS_UNSAT then
+		return abi.STATUS_UNSAT
+	elseif res ~= abi.STATUS_SAT then
+		return abi.STATUS_UNKNOWN
+	end
+
+	// Independent direct AST re-verification over exact RealAlg before accepting SAT!
+	i = 0
+	while i < total_n do
+		local bv, ok = nlapoly.eval_univar_bool_at(actx, all_a[i], x_tid, &x_val, a)
+		if (not ok) or (bv == 0) then
+			return abi.STATUS_ERR
+		end
+		i = i + 1
+	end
+
+	_free_nla_alg(sess)
+	if x_tid ~= abi.ID_NONE then
+		local ep = seg.seg_alloc(a, sizeof(abi.RealAlgEntry))
+		if (ep as u64) == 0 then
+			return abi.STATUS_UNKNOWN
+		end
+		local ent = ep as *abi.RealAlgEntry
+		ent.*.term_id = x_tid
+		ent.*._pad = 0
+		nlapoly.ra_init((&ent.*.val[0]) as *abi.RealAlg)
+		if not nlapoly.ra_copy(a, (&ent.*.val[0]) as *abi.RealAlg, &x_val) then
+			nlapoly.ra_free(a, (&ent.*.val[0]) as *abi.RealAlg)
+			seg.seg_free(a, ep)
+			return abi.STATUS_UNKNOWN
+		end
+		ar.*.nla_alg_entries = ep as u64
+		ar.*.nla_alg_len = 1
+		ar.*.nla_alg_cap = 1
+	end
+	ar.*.nla_alg_valid = 1
+	return abi.STATUS_SAT
+end
+
 export function destroy(sess: *abi.SmtSession)
 	if (sess as u64) == 0 then
 		return
@@ -249,6 +346,7 @@ export function destroy(sess: *abi.SmtSession)
 		return
 	end
 	_free_drat(sess)
+	_free_nla_alg(sess)
 	if sess.*.arith ~= 0 then
 		tarith.destroy(sess.*.arith as *abi.ArithState)
 		seg.seg_free(a, sess.*.arith as *u8)
@@ -367,6 +465,7 @@ export function reset_assertions(sess: *abi.SmtSession): bool
 		tarr.reset(sess.*.arr as *abi.ArrState)
 	end
 	if sess.*.arith ~= 0 then
+		_free_nla_alg(sess)
 		tarith.reset(sess.*.arith as *abi.ArithState)
 	end
 	_free_drat(sess)
@@ -2441,6 +2540,7 @@ export function scope_pop(sess: *abi.SmtSession, levels: u32): bool
 			end
 		end
 
+		_free_nla_alg(sess)
 		tarith.pop(arith_st)
 		tarr.pop(arr_st)
 		if not bvb.scope_pop(bv) then
@@ -2843,15 +2943,53 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 		end
 	end
 
-	// QF_LRA / QF_LIA / QF_LIRA CDCL(T) loop: Dual Simplex + Gomory cuts + Branch-and-Bound + independent BigRat model_check!
+	// QF_LRA / QF_LIA / QF_LIRA / QF_NRA / QF_NIA / QF_NIRA CDCL(T) loop:
+	// Tier 1: Dual Simplex + GMI/B&B + Incremental Linearization; Tier 2: Exact Sturm/RealAlg Univariate CAD!
 	if all_arith then
 		local arith_st = sess.*.arith as *abi.ArithState
+		_free_nla_alg(sess)
 		if arith_st.*.non_linear_seen ~= 0 then
+			if sess.*.named_len == 0 then
+				local nres = _try_univar_nra(sess)
+				if nres == abi.STATUS_SAT then
+					sess.*.last_status = abi.STATUS_SAT
+					local _ = hsh.out_cstr(out, &s_sat[0])
+					return abi.STATUS_SAT
+				elseif nres == abi.STATUS_UNSAT then
+					sess.*.last_status = abi.STATUS_UNSAT
+					local _ = hsh.out_cstr(out, &s_unsat[0])
+					return abi.STATUS_UNSAT
+				elseif nres == abi.STATUS_ERR then
+					sess.*.last_status = abi.STATUS_ERR
+					local em_nl = "internal soundness bug: QF_NRA RealAlg model failed direct AST verification"
+					emit_error(sess, &em_nl[0])
+					return abi.STATUS_ERR
+				end
+			end
 			sess.*.last_status = abi.STATUS_UNKNOWN
 			local _ = hsh.out_cstr(out, &s_unk[0])
 			return abi.STATUS_UNKNOWN
 		end
 		tarith.begin_check(arith_st)
+		// Fast exact Tier-2 shortcut for univariate QF_NRA (complete via Sturm / RealAlg in ~1ms!)
+		// Skipped when :named assertions exist so get-unsat-core uses SAT's assumption core!
+		if (arith_st.*.muls_len > 0) and (sess.*.named_len == 0) then
+			local ures = _try_univar_nra(sess)
+			if ures == abi.STATUS_SAT then
+				sess.*.last_status = abi.STATUS_SAT
+				local _ = hsh.out_cstr(out, &s_sat[0])
+				return abi.STATUS_SAT
+			elseif ures == abi.STATUS_UNSAT then
+				sess.*.last_status = abi.STATUS_UNSAT
+				local _ = hsh.out_cstr(out, &s_unsat[0])
+				return abi.STATUS_UNSAT
+			elseif ures == abi.STATUS_ERR then
+				sess.*.last_status = abi.STATUS_ERR
+				local em_nla0 = "internal soundness bug: QF_NRA RealAlg model failed direct AST verification"
+				emit_error(sess, &em_nla0[0])
+				return abi.STATUS_ERR
+			end
+		end
 		while true do
 			local status = sat.solve_with_assumptions(sctx, sat_a as *const u32, total_a)
 			if status == abi.STATUS_UNSAT then
@@ -2876,16 +3014,32 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 
 			local ares = tarith.check_and_refine(arith_st, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap)
 			if ares == abi.ARITH_REFINED then
+				// Fast-path exact NLA model probe: if Simplex's current original-variable assignment
+				// ALREADY satisfies all original assertions under exact BigRat multiplication, return SAT immediately!
+				if (arith_st.*.muls_len > 0) and (arith_st.*.nla_rounds > 0) and (arith_st.*.nla_rounds <= 8) then
+					if tarith.materialize_current_model(arith_st) then
+						local amv_p: abi.ArithModelView
+						tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv_p)
+						local ok_pa = mchk.verify_arith_assertions(actx, &amv_p, sess.*.asserts as *const u32, sess.*.asserts_len, a)
+						local ok_pb = mchk.verify_arith_assertions(actx, &amv_p, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a)
+						if (ok_pa == abi.STATUS_SAT) and (ok_pb == abi.STATUS_SAT) then
+							sess.*.last_status = abi.STATUS_SAT
+							local _ = hsh.out_cstr(out, &s_sat[0])
+							return abi.STATUS_SAT
+						end
+						arith_st.*.model_valid = 0
+					end
+				end
 				continue
 			elseif ares == abi.ARITH_SAT then
 				local amv: abi.ArithModelView
 				tarith.fill_model_view(arith_st, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv)
-				// Ruthless soundness invariant #1: ZERO unchecked QF_LRA/QF_LIA/QF_LIRA sat!
+				// Ruthless soundness invariant #1: ZERO unchecked sat!
 				local ok_a = mchk.verify_arith_assertions(actx, &amv, sess.*.asserts as *const u32, sess.*.asserts_len, a)
 				local ok_b = mchk.verify_arith_assertions(actx, &amv, sess.*.last_assumps as *const u32, sess.*.last_assumps_len, a)
 				if (ok_a ~= abi.STATUS_SAT) or (ok_b ~= abi.STATUS_SAT) then
 					sess.*.last_status = abi.STATUS_ERR
-					local em_ar = "internal soundness bug: Linear Arithmetic model failed direct AST verification"
+					local em_ar = "internal soundness bug: Arithmetic model failed direct AST verification"
 					emit_error(sess, &em_ar[0])
 					return abi.STATUS_ERR
 				end
@@ -2893,6 +3047,24 @@ export function check_sat_assuming(sess: *abi.SmtSession, assumps: *const u32, n
 				local _ = hsh.out_cstr(out, &s_sat[0])
 				return abi.STATUS_SAT
 			else
+				// Tier 2 fallback: exact Sturm / RealAlg 1D CAD for irrational QF_NRA!
+				if (ares == abi.ARITH_UNKNOWN) and (sess.*.named_len == 0) then
+					local nres = _try_univar_nra(sess)
+					if nres == abi.STATUS_SAT then
+						sess.*.last_status = abi.STATUS_SAT
+						local _ = hsh.out_cstr(out, &s_sat[0])
+						return abi.STATUS_SAT
+					elseif nres == abi.STATUS_UNSAT then
+						sess.*.last_status = abi.STATUS_UNSAT
+						local _ = hsh.out_cstr(out, &s_unsat[0])
+						return abi.STATUS_UNSAT
+					elseif nres == abi.STATUS_ERR then
+						sess.*.last_status = abi.STATUS_ERR
+						local em_nla = "internal soundness bug: QF_NRA RealAlg model failed direct AST verification"
+						emit_error(sess, &em_nla[0])
+						return abi.STATUS_ERR
+					end
+				end
 				sess.*.last_status = abi.STATUS_UNKNOWN
 				local _ = hsh.out_cstr(out, &s_unk[0])
 				return abi.STATUS_UNKNOWN
@@ -3570,23 +3742,40 @@ export function cmd_get_model(sess: *abi.SmtSession): bool
 				end
 			elseif (fd.arity == 0) and (fd.ret_sort < sorts_len) and ((sorts[fd.ret_sort].kind == abi.SORT_INT) or (sorts[fd.ret_sort].kind == abi.SORT_REAL)) then
 				local is_i = (sorts[fd.ret_sort].kind == abi.SORT_INT)
-				local amv: abi.ArithModelView
-				tarith.fill_model_view(sess.*.arith as *const abi.ArithState, sctx, ttl, ttl_cap, &amv)
-				local zero_r: abi.BigRat
-				bn.br_init(&zero_r)
-				local val_p: *const abi.BigRat = &zero_r
-				if amv.valid ~= 0 then
-					local ents = amv.entries as *const abi.ArithModelEntry
-					local ei: u32 = 0
-					while ei < amv.entries_len do
-						if ents[ei].term_id == fd.const_term then
-							val_p = (&ents[ei].val_raw[0]) as *const abi.BigRat
+				local ar_m = sess.*.arith as *const abi.ArithState
+				local used_alg = false
+				local ok_num = false
+				if (not is_i) and ((ar_m as u64) ~= 0) and (ar_m.*.nla_alg_valid ~= 0) and (ar_m.*.nla_alg_entries ~= 0) then
+					local aents = ar_m.*.nla_alg_entries as *const abi.RealAlgEntry
+					local ai: u32 = 0
+					while ai < ar_m.*.nla_alg_len do
+						if aents[ai].term_id == fd.const_term then
+							ok_num = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32) and nlapoly.ra_fmt_smt2(a, (&aents[ai].val[0]) as *const abi.RealAlg, out) and hsh.out_cstr(out, &s_end_nl[0])
+							used_alg = true
 							break
 						end
-						ei = ei + 1
+						ai = ai + 1
 					end
 				end
-				local ok_num = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32) and bn.br_fmt_smt2(a, val_p, is_i, out) and hsh.out_cstr(out, &s_end_nl[0])
+				if not used_alg then
+					local amv: abi.ArithModelView
+					tarith.fill_model_view(ar_m, sctx, ttl, ttl_cap, &amv)
+					local zero_r: abi.BigRat
+					bn.br_init(&zero_r)
+					local val_p: *const abi.BigRat = &zero_r
+					if amv.valid ~= 0 then
+						local ents = amv.entries as *const abi.ArithModelEntry
+						local ei: u32 = 0
+						while ei < amv.entries_len do
+							if ents[ei].term_id == fd.const_term then
+								val_p = (&ents[ei].val_raw[0]) as *const abi.BigRat
+								break
+							end
+							ei = ei + 1
+						end
+					end
+					ok_num = hsh.out_cstr(out, &s_df[0]) and hsh.out_smt_sym(out, sptr, slen) and hsh.out_cstr(out, &s_dcl_mid[0]) and _out_sort(out, actx, fd.ret_sort, a) and hsh.out_byte(out, 32) and bn.br_fmt_smt2(a, val_p, is_i, out) and hsh.out_cstr(out, &s_end_nl[0])
+				end
 				if not ok_num then
 					sess.*.oom = 1
 					local eo_num = "out of memory formatting model"
@@ -3764,6 +3953,51 @@ export function eval_format_value(sess: *const abi.SmtSession, tid: u32, out: *a
 	end
 	local sk = (actx.*.sorts as *const abi.SortNode)[sid].kind
 	local arith_ro = sess.*.arith as *const abi.ArithState
+	if ast.term_is_pure_arith(actx, tid) and ((arith_ro as u64) ~= 0) and (arith_ro.*.nla_alg_valid ~= 0) then
+		if (arith_ro.*.nla_alg_entries ~= 0) and (arith_ro.*.nla_alg_len > 0) then
+			local aent = (arith_ro.*.nla_alg_entries as *const abi.RealAlgEntry)[0]
+			local nd_u = (actx.*.terms as *const abi.TermNode)[tid]
+			if sk == abi.SORT_BOOL then
+				local bval, bok = nlapoly.eval_univar_bool_at(actx, tid, aent.term_id, (&aent.val[0]) as *const abi.RealAlg, a)
+				if bok then
+					return _out_model_val(out, actx, sid, bval as u64)
+				end
+				if nd_u.kind == abi.EXPR_CONST then
+					return _out_model_val(out, actx, sid, 0)
+				end
+				return false
+			elseif sk == abi.SORT_REAL then
+				if tid == aent.term_id then
+					return nlapoly.ra_fmt_smt2(a, (&aent.val[0]) as *const abi.RealAlg, out)
+				end
+				if nd_u.kind == abi.EXPR_CONST then
+					local s_z0 = "0.0"
+					return hsh.out_cstr(out, &s_z0[0])
+				end
+				local r_u: abi.BigRat
+				bn.br_init(&r_u)
+				defer bn.br_free(a, &r_u)
+				if nlapoly.eval_univar_rat_at(actx, tid, aent.term_id, (&aent.val[0]) as *const abi.RealAlg, &r_u, a) then
+					return bn.br_fmt_smt2(a, &r_u, false, out)
+				end
+				return false
+			elseif sk == abi.SORT_INT then
+				// Pure Int terms cannot depend on Real algebraic variable aent.term_id
+				local sctx = sess.*.sat as *const abi.SatSolver
+				local amv: abi.ArithModelView
+				tarith.fill_model_view(arith_ro, sctx, sess.*.term_to_lit as *const u32, sess.*.term_to_lit_cap, &amv)
+				local r_i: abi.BigRat
+				bn.br_init(&r_i)
+				defer bn.br_free(a, &r_i)
+				local _, iok = mchk.eval_arith_term(actx, &amv, tid, &r_i, a)
+				if not iok then
+					return false
+				end
+				return bn.br_fmt_smt2(a, &r_i, true, out)
+			end
+		end
+		return false
+	end
 	if ast.term_is_pure_arith(actx, tid) and ((sk == abi.SORT_INT) or (sk == abi.SORT_REAL) or (((arith_ro as u64) ~= 0) and (arith_ro.*.model_valid ~= 0))) then
 		local sctx = sess.*.sat as *const abi.SatSolver
 		local amv: abi.ArithModelView

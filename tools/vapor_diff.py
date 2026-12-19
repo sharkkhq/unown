@@ -2151,6 +2151,195 @@ def gen_arith_script(rng: random.Random, idx: int, kind: str) -> Tuple[str, str,
     return _ArithGen(rng, idx, kind).build_script()
 
 
+def _fmt_i(v: int) -> str:
+    return f"(- {-v})" if v < 0 else str(v)
+
+
+def _fmt_r(v: int) -> str:
+    return f"(- {-v}.0)" if v < 0 else f"{v}.0"
+
+
+def _gen_upoly_expr(rng: random.Random, var: str, deg: int, is_real: bool) -> str:
+    fmt = _fmt_r if is_real else _fmt_i
+    terms = []
+    for d in range(deg + 1):
+        c = rng.randint(-5, 5)
+        if d == deg and c == 0:
+            c = rng.choice([-2, -1, 1, 2])
+        if c == 0:
+            continue
+        if d == 0:
+            terms.append(fmt(c))
+        elif d == 1:
+            terms.append(f"(* {fmt(c)} {var})")
+        else:
+            pw = " ".join([var] * d)
+            terms.append(f"(* {fmt(c)} {pw})")
+    if not terms:
+        return fmt(0)
+    if len(terms) == 1:
+        return terms[0]
+    return f"(+ {' '.join(terms)})"
+
+
+def gen_nla_script(rng: random.Random, idx: int, kind: str) -> Tuple[str, str, bool]:
+    """Generate randomized QF_NRA (univariate Sturm/CAD + multivariate bilinear/quadratic)
+    and QF_NIA (bounded/unbounded products, squares, Diophantine, push/pop) scripts."""
+    mode = idx % 6
+    if kind == "nra":
+        lines = ["(set-logic QF_NRA)"]
+        if mode in (0, 1, 2):
+            # Univariate QF_NRA (degree 2..4 polynomials, irrational roots, multiple roots, Boolean combos!)
+            lines.append("(declare-const x Real)")
+            deg = rng.choice([2, 2, 3, 4])
+            n_as = rng.randint(1, 3)
+            for _ in range(n_as):
+                p1 = _gen_upoly_expr(rng, "x", deg, True)
+                p2 = _gen_upoly_expr(rng, "x", rng.randint(0, 2), True)
+                op = rng.choice(["=", "<", "<=", ">", ">=", "distinct"])
+                atom = f"({op} {p1} {p2})"
+                if rng.random() < 0.30:
+                    p3 = _gen_upoly_expr(rng, "x", rng.randint(1, 2), True)
+                    op2 = rng.choice(["<", "<=", ">", ">=", "="])
+                    comb = rng.choice(["or", "and", "=>"])
+                    atom = f"({comb} {atom} ({op2} {p3} 0.0))"
+                lines.append(f"(assert {atom})")
+            if mode == 2:
+                # Incremental push/pop on univariate QF_NRA
+                lines.append("(check-sat)")
+                lines.append("(push 1)")
+                lo = rng.randint(-3, 2)
+                hi = lo + rng.randint(1, 3)
+                lines.append(f"(assert (> x {_fmt_r(lo)}))")
+                lines.append(f"(assert (< x {_fmt_r(hi)}))")
+                lines.append("(check-sat)")
+                lines.append("(pop 1)")
+                lines.append("(check-sat)")
+                return f"nra_uinc_{idx}", "\n".join(lines) + "\n", False
+            lines.append("(check-sat)")
+            # Note: root-obj in get-model uses Z3-only syntax; verify rational models with Z3, skip root-obj model re-parse
+            return f"nra_uni_{idx}", "\n".join(lines) + "\n", False
+
+        if mode == 3:
+            # Univariate exact multiple roots & near-tangent squares: (x - a)^2 * (x - b) op 0
+            lines.append("(declare-const x Real)")
+            a = rng.randint(-4, 4)
+            b = rng.randint(-4, 4)
+            fa = f"(- x {_fmt_r(a)})"
+            fb = f"(- x {_fmt_r(b)})"
+            prod = f"(* {fa} {fa} {fb})"
+            op = rng.choice(["=", "<", "<=", ">", ">="])
+            rhs = rng.choice([0, 0, -1, 1])
+            lines.append(f"(assert ({op} {prod} {_fmt_r(rhs)}))")
+            if rng.getrandbits(1):
+                lines.append(f"(assert (not (= x {_fmt_r(a)})))")
+            lines.append("(check-sat)")
+            return f"nra_mult_{idx}", "\n".join(lines) + "\n", False
+
+        # mode 4, 5: Multivariate QF_NRA (squares, bilinear products, boxes, sum-of-squares)
+        lines.append("(declare-const x Real)")
+        lines.append("(declare-const y Real)")
+        lx = rng.randint(-5, 2)
+        ux = lx + rng.randint(1, 6)
+        ly = rng.randint(-5, 2)
+        uy = ly + rng.randint(1, 6)
+        lines.append(f"(assert (>= x {_fmt_r(lx)}))")
+        lines.append(f"(assert (<= x {_fmt_r(ux)}))")
+        lines.append(f"(assert (>= y {_fmt_r(ly)}))")
+        lines.append(f"(assert (<= y {_fmt_r(uy)}))")
+        if mode == 4:
+            # Sum of squares / circle / shifted parabola
+            rhs = rng.randint(-4, 25)
+            op = rng.choice(["<", "<=", ">", ">=", "="])
+            lines.append(f"(assert ({op} (+ (* x x) (* y y)) {_fmt_r(rhs)}))")
+        else:
+            # Bilinear constraint
+            rhs = rng.randint(-15, 15)
+            op = rng.choice(["<", "<=", ">", ">=", "="])
+            lines.append(f"(assert ({op} (+ (* x y) (* {_fmt_r(rng.randint(-3, 3))} x)) {_fmt_r(rhs)}))")
+        lines.append("(check-sat)")
+        return f"nra_multi_{idx}", "\n".join(lines) + "\n", True
+
+    # kind == "nia": QF_NIA
+    lines = ["(set-logic QF_NIA)"]
+    lines.append("(declare-const a Int)")
+    lines.append("(declare-const b Int)")
+    if mode in (0, 1):
+        # Bounded bilinear product a * b op c
+        la = rng.randint(-4, 3)
+        ua = la + rng.randint(1, 6)
+        lb = rng.randint(-4, 3)
+        ub = lb + rng.randint(1, 6)
+        lines.append(f"(assert (>= a {_fmt_i(la)}))")
+        lines.append(f"(assert (<= a {_fmt_i(ua)}))")
+        lines.append(f"(assert (>= b {_fmt_i(lb)}))")
+        lines.append(f"(assert (<= b {_fmt_i(ub)}))")
+        rhs = rng.randint(-18, 24)
+        op = rng.choice(["=", "<", "<=", ">", ">=", "distinct"])
+        lines.append(f"(assert ({op} (* a b) {_fmt_i(rhs)}))")
+        if mode == 1:
+            lines.append(f"(assert ({rng.choice(['<=', '>=', '='])} (+ a b) {_fmt_i(rng.randint(-6, 10))}))")
+        lines.append("(check-sat)")
+        return f"nia_prod_{idx}", "\n".join(lines) + "\n", True
+
+    if mode == 2:
+        # Squares & sum-of-squares over Z
+        la = rng.randint(-5, 2)
+        ua = la + rng.randint(1, 7)
+        lb = rng.randint(-5, 2)
+        ub = lb + rng.randint(1, 7)
+        lines.append(f"(assert (>= a {_fmt_i(la)}))")
+        lines.append(f"(assert (<= a {_fmt_i(ua)}))")
+        lines.append(f"(assert (>= b {_fmt_i(lb)}))")
+        lines.append(f"(assert (<= b {_fmt_i(ub)}))")
+        rhs = rng.randint(-5, 30)
+        op = rng.choice(["=", "<", "<=", ">", ">="])
+        lines.append(f"(assert ({op} (+ (* a a) (* b b)) {_fmt_i(rhs)}))")
+        lines.append("(check-sat)")
+        return f"nia_sq_{idx}", "\n".join(lines) + "\n", True
+
+    if mode == 3:
+        # Univariate integer polynomial
+        la = rng.randint(-6, 0)
+        ua = la + rng.randint(2, 10)
+        lines.append(f"(assert (>= a {_fmt_i(la)}))")
+        lines.append(f"(assert (<= a {_fmt_i(ua)}))")
+        p = _gen_upoly_expr(rng, "a", rng.choice([2, 3]), False)
+        op = rng.choice(["=", "<", "<=", ">", ">="])
+        lines.append(f"(assert ({op} {p} {_fmt_i(rng.randint(-5, 5))}))")
+        lines.append("(check-sat)")
+        return f"nia_uni_{idx}", "\n".join(lines) + "\n", True
+
+    if mode == 4:
+        # Incremental push/pop over QF_NIA
+        lines.append("(assert (>= a 0))")
+        lines.append("(assert (<= a 6))")
+        lines.append("(assert (>= b 0))")
+        lines.append("(assert (<= b 6))")
+        rhs = rng.randint(0, 20)
+        lines.append(f"(assert (= (* a b) {_fmt_i(rhs)}))")
+        lines.append("(check-sat)")
+        lines.append("(push 1)")
+        lines.append(f"(assert (> a {_fmt_i(rng.randint(1, 5))}))")
+        lines.append("(check-sat)")
+        lines.append("(pop 1)")
+        lines.append("(check-sat)")
+        return f"nia_inc_{idx}", "\n".join(lines) + "\n", False
+
+    # mode 5: Sign & zero-annihilation & 3-var bounded
+    lines.append("(declare-const c Int)")
+    lines.append("(assert (>= a (- 4)))")
+    lines.append("(assert (<= a 4))")
+    lines.append("(assert (>= b (- 4)))")
+    lines.append("(assert (<= b 4))")
+    lines.append("(assert (>= c (- 4)))")
+    lines.append("(assert (<= c 4))")
+    op = rng.choice(["=", "<=", ">="])
+    lines.append(f"(assert ({op} (+ (* a b) (* c c)) {_fmt_i(rng.randint(-6, 15))}))")
+    lines.append("(check-sat)")
+    return f"nia_3v_{idx}", "\n".join(lines) + "\n", True
+
+
 def save_regression(name: str, text: str, ext: str = ".cnf") -> str:
     reg_dir = os.path.join("tests", "regressions")
     os.makedirs(reg_dir, exist_ok=True)
@@ -2954,6 +3143,96 @@ def run_arith_mode(args: argparse.Namespace, z3_path: str, kind: str) -> int:
     return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
 
 
+def run_nla_mode(args: argparse.Namespace, z3_path: str, kind: str) -> int:
+    rng = random.Random(args.seed)
+    cases = [gen_nla_script(rng, i, kind) for i in range(args.count)]
+    unown_cmd = [args.unown, "-smt2", "-in"]
+    z3_cmd = [z3_path, "-smt2", "-in"]
+
+    sat_cnt = 0
+    unsat_cnt = 0
+    unk_cnt = 0
+    soundness_bugs = 0
+    model_bugs = 0
+    errors = 0
+    total_u_ms = 0.0
+    total_z_ms = 0.0
+
+    def eval_one(item: Tuple[str, str, bool]):
+        name, script, check_model = item
+        u_st, u_out, u_ms, u_rc = run_smt_script(unown_cmd, script, args.timeout)
+        z_st, z_out, z_ms, z_rc = run_smt_script(z3_cmd, script, args.timeout)
+        if z_rc != 0 or "(error" in z_out:
+            return name, script, u_st, u_out, u_ms, u_rc, ["z3_err:" + z_out.strip()[:60]], z_ms, z_rc, False
+        model_ok = True
+        if check_model and u_rc == 0 and u_st == ["sat"]:
+            m_st, m_out, _, m_rc = run_smt_script(
+                unown_cmd, script + "(get-model)\n", args.timeout
+            )
+            if m_rc != 0 or m_st != ["sat"]:
+                model_ok = False
+            elif "(root-obj" not in m_out:
+                model_ok = verify_bv_model_with_z3(z3_path, script, m_out, args.timeout)
+        return name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, z_rc, model_ok
+
+    t_wall0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = [ex.submit(eval_one, item) for item in cases]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            name, script, u_st, u_out, u_ms, u_rc, z_st, z_ms, _z_rc, model_ok = fut.result()
+            total_u_ms += u_ms
+            total_z_ms += z_ms
+
+            if u_rc != 0 or len(u_st) != len(z_st) or any(s not in ("sat", "unsat", "unknown") for s in u_st):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[ERROR        ] {name}: unown={u_st} (rc={u_rc}, out={u_out.strip()[:80]!r}) "
+                    f"vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                errors += 1
+            elif any(
+                u in ("sat", "unsat") and z in ("sat", "unsat") and u != z
+                for u, z in zip(u_st, z_st)
+            ):
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[SOUNDNESS-BUG] {name}: unown={u_st} vs z3={z_st} -> saved {path}",
+                    flush=True,
+                )
+                soundness_bugs += 1
+            elif not model_ok:
+                path = save_regression(name, script, ".smt2")
+                print(
+                    f"[MODEL-BUG    ] {name}: Z3 rejected Unown's {kind.upper()} get-model -> saved {path}",
+                    flush=True,
+                )
+                model_bugs += 1
+            else:
+                sat_cnt += sum(1 for s in u_st if s == "sat")
+                unsat_cnt += sum(1 for s in u_st if s == "unsat")
+                unk_cnt += sum(1 for s in u_st if s == "unknown")
+
+            if args.verbose or (done % 500 == 0 and done < len(cases)):
+                print(
+                    f"# progress: {done}/{len(cases)} (sat={sat_cnt}, unsat={unsat_cnt}, unk={unk_cnt}, "
+                    f"bugs={soundness_bugs + model_bugs}, errs={errors})",
+                    flush=True,
+                )
+
+    wall_s = time.monotonic() - t_wall0
+    n = max(1, len(cases))
+    tag = "QF_NRA" if kind == "nra" else "QF_NIA"
+    print(
+        f"# vapor {tag} summary: {len(cases)} scripts ({sat_cnt} sat, {unsat_cnt} unsat, {unk_cnt} unk), "
+        f"{soundness_bugs} soundness_bugs, {model_bugs} model_bugs, {errors} errors | "
+        f"wall={wall_s:.2f}s | avg unown={total_u_ms / n:.2f}ms vs z3={total_z_ms / n:.2f}ms"
+    )
+    return 0 if (soundness_bugs == 0 and model_bugs == 0 and errors == 0 and (not args.strict or unk_cnt == 0)) else 1
+
+
 def run_sat_mode(args: argparse.Namespace, z3_path: str) -> int:
     cases = build_sat_corpus(args.count, args.seed)
     unown_cmd = [args.unown, "--dimacs", "-in"]
@@ -3077,7 +3356,7 @@ def run_smt_mode(args: argparse.Namespace, z3_path: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VAPOR differential verifier: Unown vs Z3")
-    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia"], default="smt2", help="Verification mode")
+    ap.add_argument("--mode", choices=["smt2", "sat", "bool", "uf", "bv", "abv", "lra", "lia", "nra", "nia"], default="smt2", help="Verification mode")
     ap.add_argument("--unown", default="build/unown", help="Path to unown binary")
     ap.add_argument("--z3", default=None, help="Path to z3 binary")
     ap.add_argument("--corpus", default=None, help="Directory of .smt2 files to test (smt2 mode)")
@@ -3106,6 +3385,10 @@ def main() -> int:
         return run_arith_mode(args, z3_path, "lra")
     if args.mode == "lia":
         return run_arith_mode(args, z3_path, "lia")
+    if args.mode == "nra":
+        return run_nla_mode(args, z3_path, "nra")
+    if args.mode == "nia":
+        return run_nla_mode(args, z3_path, "nia")
     return run_smt_mode(args, z3_path)
 
 

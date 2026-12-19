@@ -24,6 +24,9 @@ const LIT_FALSE: u32 = 1
 const DEFAULT_SPLIT_BUDGET: u32 = 2000
 const MAX_PIVOTS_PER_CHECK: u32 = 250000
 const MAX_GOMORY_CUTS: u32 = 16
+const MAX_NLA_ROUNDS: u32 = 400
+const MAX_REAL_NLA_ROUNDS: u32 = 48
+const MAX_NLA_LIMBS: u32 = 4
 
 // Simplex variable (non-basic or basic)
 struct ArithVar
@@ -91,7 +94,21 @@ struct ArithScope
 	splits_len:     u32
 	lowered_tr_len: u32
 	non_linear:     u32
+	muls_len:       u32
 	_pad:           u32
+end
+
+// Linear plane expression for nonlinear refinement lemmas:
+//   mv + cx * xv + cy * yv + cc  <op>  0
+// Any variable slot may be abi.ID_NONE to omit it.
+struct NlaPlane
+	mv:   u32
+	xv:   u32
+	yv:   u32
+	_pad: u32
+	cx:   abi.BigRat
+	cy:   abi.BigRat
+	cc:   abi.BigRat
 end
 
 // Transient linear expression: constant + sum(coeff_i * x_{var_i})
@@ -341,6 +358,7 @@ function _free_contents(st: *abi.ArithState)
 	seg.seg_free(a, st.*.scopes as *u8)
 	seg.seg_free(a, st.*.term_lowered as *u8)
 	seg.seg_free(a, st.*.lowered_trail as *u8)
+	seg.seg_free(a, st.*.muls as *u8)
 end
 
 export function destroy(st: *abi.ArithState)
@@ -373,6 +391,7 @@ end
 export function begin_check(st: *abi.ArithState)
 	st.*.split_count = 0
 	st.*.gomory_cuts = 0
+	st.*.nla_rounds = 0
 end
 
 export function push(st: *abi.ArithState): bool
@@ -394,6 +413,7 @@ export function push(st: *abi.ArithState): bool
 	sc[idx].splits_len = st.*.splits_len
 	sc[idx].lowered_tr_len = st.*.lowered_tr_len
 	sc[idx].non_linear = st.*.non_linear_seen
+	sc[idx].muls_len = st.*.muls_len
 	sc[idx]._pad = 0
 	st.*.scopes_len = idx + 1
 	return true
@@ -437,6 +457,8 @@ export function pop(st: *abi.ArithState)
 	end
 
 	st.*.non_linear_seen = sc.non_linear
+	st.*.muls_len = sc.muls_len
+	st.*.nla_rounds = 0
 	st.*.model_valid = 0
 	st.*.split_count = 0
 end
@@ -1069,6 +1091,64 @@ function _mk_eq_zero_lit(st: *abi.ArithState, e_in: *const LinExpr): u32
 	return eq_l
 end
 
+// Convert a lowered linear expression into a single variable:
+// returns v directly for `1 * v` with zero constant, else allocates a fresh
+// variable s constrained unconditionally by s == e.c + sum(e.terms).
+function _lin_to_var(st: *abi.ArithState, e: *const LinExpr, is_int: u32): u32
+	local a = st.*.alloc as *seg.SegAlloc
+	if (e.*.len == 1) and bn.br_is_zero(&e.*.c) then
+		local t0 = (e.*.terms as *const RowEntry)[0]
+		local c0 = t0.coeff
+		if bn.br_is_int(&c0) and (bn.br_sign(&c0) > 0) and bn.bi_is_one(bn.br_num_c(&c0)) then
+			return t0.var_id
+		end
+	end
+	local s = _new_var(st, abi.ID_NONE, is_int)
+	if s == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	local one: abi.BigRat
+	local neg_one: abi.BigRat
+	bn.br_init(&one)
+	bn.br_init(&neg_one)
+	defer bn.br_free(a, &one)
+	defer bn.br_free(a, &neg_one)
+	local ok = bn.br_set_i64(a, &one, 1, 1)
+	if ok then
+		ok = bn.br_set_i64(a, &neg_one, -1, 1)
+	end
+	local le: LinExpr
+	_lin_init(&le)
+	defer _lin_free(a, &le)
+	if ok then
+		ok = _lin_add_term(a, &le, s, &one)
+	end
+	if ok then
+		ok = _lin_add_scaled(a, &le, e, &neg_one)
+	end
+	if not ok then
+		st.*.oom = 1
+		return abi.ID_NONE
+	end
+	// Constant is carried by the equality bound below, not the slack row.
+	bn.br_set_zero(&le.c)
+	local dr: abi.DeltaRat
+	bn.dr_init(&dr)
+	defer bn.dr_free(a, &dr)
+	if not bn.dr_set_rat(a, &dr, &e.*.c, 0) then
+		st.*.oom = 1
+		return abi.ID_NONE
+	end
+	local rv = _add_slack_var(st, &le, is_int)
+	if rv == abi.ID_NONE then
+		return abi.ID_NONE
+	end
+	if not (_add_uncond_bound(st, rv, 0, &dr) and _add_uncond_bound(st, rv, 1, &dr)) then
+		return abi.ID_NONE
+	end
+	return s
+end
+
 // ============================================================================
 // Iterative Linear Term Lowering (AST -> LinExpr)
 // ============================================================================
@@ -1308,8 +1388,73 @@ function _lower_to_lin(st: *abi.ArithState, root: u32, out: *LinExpr): bool
 				elseif memo[a1].len == 0 then
 					ok_all = _lin_add_scaled(a, &memo[tid], &memo[a0], &memo[a1].c)
 				else
-					st.*.non_linear_seen = 1
-					ok_all = false
+					// Nonlinear product: m_var == x_var * y_var (refined incrementally)
+					local m_vid = _get_aux_var(st, tid)
+					if m_vid == abi.ID_NONE then
+						local xv: u32 = abi.ID_NONE
+						local yv: u32 = abi.ID_NONE
+						if a0 == a1 then
+							xv = _lin_to_var(st, &memo[a0], is_int)
+							yv = xv
+						else
+							xv = _lin_to_var(st, &memo[a0], is_int)
+							if xv ~= abi.ID_NONE then
+								yv = _lin_to_var(st, &memo[a1], is_int)
+							end
+						end
+						if (xv == abi.ID_NONE) or (yv == abi.ID_NONE) then
+							ok_all = false
+						else
+							if xv > yv then
+								local tmp = xv
+								xv = yv
+								yv = tmp
+							end
+							m_vid = _new_var(st, abi.ID_NONE, is_int)
+							if (m_vid == abi.ID_NONE) or (not _set_aux_var(st, tid, m_vid)) then
+								ok_all = false
+							else
+								local np, nc = _grow_bytes(a, st.*.muls as *u8, st.*.muls_cap, st.*.muls_len + 1, sizeof(abi.MulMonomial))
+								if (np as u64) == 0 then
+									st.*.oom = 1
+									ok_all = false
+								else
+									st.*.muls = np as u64
+									st.*.muls_cap = nc
+									local ms = np as *abi.MulMonomial
+									local midx = st.*.muls_len
+									ms[midx].m_var = m_vid
+									ms[midx].x_var = xv
+									ms[midx].y_var = yv
+									ms[midx].is_int = is_int
+									ms[midx].m_tid = tid
+									ms[midx]._pad = 0
+									st.*.muls_len = midx + 1
+									ok_all = true
+									if xv == yv then
+										// Unconditional square axiom: m >= 0
+										local zr: abi.BigRat
+										local dz: abi.DeltaRat
+										bn.br_init(&zr)
+										bn.dr_init(&dz)
+										local okz = bn.br_set_i64(a, &zr, 0, 1) and bn.dr_set_rat(a, &dz, &zr, 0)
+										if okz then
+											okz = _add_uncond_bound(st, m_vid, 0, &dz)
+										end
+										bn.br_free(a, &zr)
+										bn.dr_free(a, &dz)
+										ok_all = okz
+										if not ok_all then
+											st.*.oom = 1
+										end
+									end
+								end
+							end
+						end
+					end
+					if ok_all then
+						ok_all = _lin_add_term(a, &memo[tid], m_vid, &one)
+					end
 				end
 			elseif op == abi.ARITH_OP_RDIV then
 				local a0 = targs[nd.args_off]
@@ -2667,39 +2812,892 @@ end
 // Exact Rational Model Materialization (DeltaRat -> Exact BigRat)
 // ============================================================================
 
-function _materialize_model(st: *abi.ArithState): bool
-	local a = st.*.alloc as *seg.SegAlloc
-	local vs = st.*.vars as *const ArithVar
+// ============================================================================
+// Incremental Linearization (M7 Tier-1 Nonlinear Arithmetic)
+// ============================================================================
 
-	// Free previous model entries
-	if st.*.model_entries ~= 0 then
-		local old_m = st.*.model_entries as *abi.ArithModelEntry
-		local mi: u32 = 0
-		while mi < st.*.model_ent_len do
-			bn.br_free(a, (&old_m[mi].val_raw[0]) as *abi.BigRat)
-			mi = mi + 1
+function _plane_reset(p: *NlaPlane)
+	p.*.mv = abi.ID_NONE
+	p.*.xv = abi.ID_NONE
+	p.*.yv = abi.ID_NONE
+	bn.br_set_zero(&p.*.cx)
+	bn.br_set_zero(&p.*.cy)
+	bn.br_set_zero(&p.*.cc)
+end
+
+function _plane_mk_lit(st: *abi.ArithState, p: *const NlaPlane, op: u32): u32
+	local a = st.*.alloc as *seg.SegAlloc
+	local e: LinExpr
+	_lin_init(&e)
+	defer _lin_free(a, &e)
+	local one: abi.BigRat
+	bn.br_init(&one)
+	defer bn.br_free(a, &one)
+	if not bn.br_set_i64(a, &one, 1, 1) then
+		st.*.oom = 1
+		return abi.LIT_NONE
+	end
+	local ok = bn.br_copy(a, &e.c, &p.*.cc)
+	if ok and (p.*.mv ~= abi.ID_NONE) then
+		ok = _lin_add_term(a, &e, p.*.mv, &one)
+	end
+	if ok and (p.*.xv ~= abi.ID_NONE) then
+		ok = _lin_add_term(a, &e, p.*.xv, &p.*.cx)
+	end
+	if ok and (p.*.yv ~= abi.ID_NONE) then
+		ok = _lin_add_term(a, &e, p.*.yv, &p.*.cy)
+	end
+	if not ok then
+		st.*.oom = 1
+		return abi.LIT_NONE
+	end
+	return _mk_ineq_atom(st, &e, op)
+end
+
+// Fill plane coefficients for  m - cx*x - cy*y + cx*cy
+function _plane_set_bilin(a: *seg.SegAlloc, p: *NlaPlane, cx: *const abi.BigRat, cy: *const abi.BigRat): bool
+	local ok = bn.br_copy(a, &p.*.cx, cx)
+	if ok then
+		bn.br_neg(&p.*.cx)
+	end
+	if ok then
+		ok = bn.br_copy(a, &p.*.cy, cy)
+	end
+	if ok then
+		bn.br_neg(&p.*.cy)
+	end
+	if ok then
+		ok = bn.br_mul(a, &p.*.cc, cx, cy)
+	end
+	return ok
+end
+
+// Single-variable linear atom: coeff * vid + cc  <op>  0
+function _nla_lit_lin1(st: *abi.ArithState, pl: *NlaPlane, vid: u32, coeff: *const abi.BigRat, cc: *const abi.BigRat, op: u32): u32
+	local a = st.*.alloc as *seg.SegAlloc
+	_plane_reset(pl)
+	pl.*.xv = vid
+	if (not bn.br_copy(a, &pl.*.cx, coeff)) or (not bn.br_copy(a, &pl.*.cc, cc)) then
+		st.*.oom = 1
+		return abi.LIT_NONE
+	end
+	return _plane_mk_lit(st, pl, op)
+end
+
+function _guard_add(gs: *u32, pg: *u32, cond: u32): bool
+	if cond == LIT_TRUE then
+		return true
+	end
+	if (cond == abi.LIT_NONE) or (cond == LIT_FALSE) then
+		return false
+	end
+	local g = cond ^ 1
+	local n = pg.*
+	local i: u32 = 0
+	while i < n do
+		if gs[i] == g then
+			return true
+		end
+		i = i + 1
+	end
+	if n >= 8 then
+		return false
+	end
+	gs[n] = g
+	pg.* = n + 1
+	return true
+end
+
+function _emit_guarded(st: *abi.ArithState, gs: *const u32, ng: u32, lit: u32): bool
+	if lit == abi.LIT_NONE then
+		return false
+	end
+	if lit == LIT_TRUE then
+		return true
+	end
+	local cl: [8]u32
+	local n = ng
+	local i: u32 = 0
+	while i < ng do
+		cl[i] = gs[i]
+		i = i + 1
+	end
+	if lit ~= LIT_FALSE then
+		cl[n] = lit
+		n = n + 1
+	end
+	if n == 0 then
+		return false
+	end
+	return _add_clause(st, &cl[0], n)
+end
+
+function _emit_g0(st: *abi.ArithState, lit: u32): bool
+	return _emit_guarded(st, 0 as *const u32, 0, lit)
+end
+
+function _emit_g1(st: *abi.ArithState, c1: u32, lit: u32): bool
+	local gs: [8]u32
+	local ng: u32 = 0
+	if not _guard_add(&gs[0], &ng, c1) then
+		return false
+	end
+	return _emit_guarded(st, &gs[0], ng, lit)
+end
+
+function _emit_g2(st: *abi.ArithState, c1: u32, c2: u32, lit: u32): bool
+	local gs: [8]u32
+	local ng: u32 = 0
+	if not _guard_add(&gs[0], &ng, c1) then
+		return false
+	end
+	if not _guard_add(&gs[0], &ng, c2) then
+		return false
+	end
+	return _emit_guarded(st, &gs[0], ng, lit)
+end
+
+function _emit_g2_pair(st: *abi.ArithState, c1: u32, c2: u32, l1: u32, l2: u32): bool
+	if (l1 == abi.LIT_NONE) or (l2 == abi.LIT_NONE) then
+		return false
+	end
+	if (l1 == LIT_TRUE) or (l2 == LIT_TRUE) then
+		return true
+	end
+	local gs: [8]u32
+	local ng: u32 = 0
+	if not _guard_add(&gs[0], &ng, c1) then
+		return false
+	end
+	if not _guard_add(&gs[0], &ng, c2) then
+		return false
+	end
+	local cl: [8]u32
+	local i: u32 = 0
+	while i < ng do
+		cl[i] = gs[i]
+		i = i + 1
+	end
+	local n = ng
+	if l1 ~= LIT_FALSE then
+		cl[n] = l1
+		n = n + 1
+	end
+	if l2 ~= LIT_FALSE then
+		cl[n] = l2
+		n = n + 1
+	end
+	if n == 0 then
+		return false
+	end
+	return _add_clause(st, &cl[0], n)
+end
+
+function _emit_disj2(st: *abi.ArithState, l1: u32, l2: u32): bool
+	if (l1 == abi.LIT_NONE) or (l2 == abi.LIT_NONE) then
+		return false
+	end
+	if (l1 == LIT_TRUE) or (l2 == LIT_TRUE) then
+		return true
+	end
+	local cl: [2]u32
+	local n: u32 = 0
+	if l1 ~= LIT_FALSE then
+		cl[n] = l1
+		n = n + 1
+	end
+	if l2 ~= LIT_FALSE then
+		cl[n] = l2
+		n = n + 1
+	end
+	if n == 0 then
+		return false
+	end
+	return _add_clause(st, &cl[0], n)
+end
+
+function _rat_limb_ok(r: *const abi.BigRat): bool
+	if bn.br_num_c(r).*.len > MAX_NLA_LIMBS then
+		return false
+	end
+	if bn.br_den_c(r).*.len > MAX_NLA_LIMBS then
+		return false
+	end
+	return true
+end
+
+function _eval_var_rat(st: *abi.ArithState, vid: u32, delta0: *const abi.BigRat, out: *abi.BigRat): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	if (vid == abi.ID_NONE) or (vid >= st.*.vars_len) then
+		return false
+	end
+	local vs = st.*.vars as *const ArithVar
+	if not bn.br_copy(a, out, bn.dr_v_c(&vs[vid].val)) then
+		return false
+	end
+	if not bn.br_add_mul(a, out, bn.dr_d_c(&vs[vid].val), delta0) then
+		return false
+	end
+	return true
+end
+
+function _monomial_cmp(st: *abi.ArithState, m: *const abi.MulMonomial, delta0: *const abi.BigRat): (i32, bool)
+	local a = st.*.alloc as *seg.SegAlloc
+	local xv: abi.BigRat
+	local yv: abi.BigRat
+	local mvv: abi.BigRat
+	local ab: abi.BigRat
+	bn.br_init(&xv)
+	bn.br_init(&yv)
+	bn.br_init(&mvv)
+	bn.br_init(&ab)
+	defer bn.br_free(a, &xv)
+	defer bn.br_free(a, &yv)
+	defer bn.br_free(a, &mvv)
+	defer bn.br_free(a, &ab)
+	if (not _eval_var_rat(st, m.*.x_var, delta0, &xv)) or (not _eval_var_rat(st, m.*.y_var, delta0, &yv)) or (not _eval_var_rat(st, m.*.m_var, delta0, &mvv)) then
+		return 0, false
+	end
+	if not bn.br_mul(a, &ab, &xv, &yv) then
+		return 0, false
+	end
+	local c, ok = bn.br_cmp(a, &mvv, &ab)
+	if not ok then
+		return 0, false
+	end
+	return c, true
+end
+
+function _nla_refine_monomial(st: *abi.ArithState, m: *const abi.MulMonomial, delta0: *const abi.BigRat): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	local mv = m.*.m_var
+	local xv = m.*.x_var
+	local yv = m.*.y_var
+	local is_int = m.*.is_int
+
+	local av: abi.BigRat
+	local bv: abi.BigRat
+	local mvv: abi.BigRat
+	local ab: abi.BigRat
+	bn.br_init(&av)
+	bn.br_init(&bv)
+	bn.br_init(&mvv)
+	bn.br_init(&ab)
+	defer bn.br_free(a, &av)
+	defer bn.br_free(a, &bv)
+	defer bn.br_free(a, &mvv)
+	defer bn.br_free(a, &ab)
+	local ok = _eval_var_rat(st, xv, delta0, &av)
+	if ok then
+		ok = _eval_var_rat(st, yv, delta0, &bv)
+	end
+	if ok then
+		ok = _eval_var_rat(st, mv, delta0, &mvv)
+	end
+	if not ok then
+		st.*.oom = 1
+		return false
+	end
+	if not bn.br_mul(a, &ab, &av, &bv) then
+		st.*.oom = 1
+		return false
+	end
+	local cmp, okc = bn.br_cmp(a, &mvv, &ab)
+	if not okc then
+		st.*.oom = 1
+		return false
+	end
+	if cmp == 0 then
+		return true
+	end
+	local is_lt = cmp < 0
+
+	// Real or Int square with m < a^2: unconditional global tangent plane
+	// m - 2*a*x + a^2 >= 0 holds for all x in R (and Z!) and immediately excludes the current model!
+	if (xv == yv) and is_lt then
+		local one_e: abi.BigRat
+		local neg_2a_e: abi.BigRat
+		bn.br_init(&one_e)
+		bn.br_init(&neg_2a_e)
+		defer bn.br_free(a, &one_e)
+		defer bn.br_free(a, &neg_2a_e)
+		local oke = bn.br_set_i64(a, &one_e, 1, 1)
+		if oke then
+			oke = bn.br_copy(a, &neg_2a_e, &av)
+		end
+		if oke then
+			bn.br_neg(&neg_2a_e)
+		end
+		if oke then
+			oke = bn.br_add(a, &neg_2a_e, &neg_2a_e, &neg_2a_e)
+		end
+		local ple: NlaPlane
+		ple.mv = mv
+		ple.xv = xv
+		ple.yv = abi.ID_NONE
+		ple._pad = 0
+		bn.br_init(&ple.cx)
+		bn.br_init(&ple.cy)
+		bn.br_init(&ple.cc)
+		defer bn.br_free(a, &ple.cx)
+		defer bn.br_free(a, &ple.cy)
+		defer bn.br_free(a, &ple.cc)
+		if oke then
+			oke = bn.br_copy(a, &ple.cx, &neg_2a_e)
+		end
+		if oke then
+			oke = bn.br_copy(a, &ple.cc, &ab)
+		end
+		if not oke then
+			st.*.oom = 1
+			return false
+		end
+		local lite = _plane_mk_lit(st, &ple, 2)
+		if not _emit_g0(st, lite) then
+			return false
+		end
+		return true
+	end
+
+	// Snapshot finite exact bounds (d == 0) and reasons before atoms grow vars.
+	local lx: abi.BigRat
+	local ux: abi.BigRat
+	local ly: abi.BigRat
+	local uy: abi.BigRat
+	bn.br_init(&lx)
+	bn.br_init(&ux)
+	bn.br_init(&ly)
+	bn.br_init(&uy)
+	defer bn.br_free(a, &lx)
+	defer bn.br_free(a, &ux)
+	defer bn.br_free(a, &ly)
+	defer bn.br_free(a, &uy)
+	local x_has_lo: u32 = 0
+	local x_has_hi: u32 = 0
+	local y_has_lo: u32 = 0
+	local y_has_hi: u32 = 0
+	local x_lo_reason: u32 = LIT_TRUE
+	local x_hi_reason: u32 = LIT_TRUE
+	local y_lo_reason: u32 = LIT_TRUE
+	local y_hi_reason: u32 = LIT_TRUE
+	local vs = st.*.vars as *const ArithVar
+	ok = true
+	if vs[xv].has_lo ~= 0 then
+		if bn.br_is_zero(bn.dr_d_c(&vs[xv].lo)) then
+			if bn.br_copy(a, &lx, bn.dr_v_c(&vs[xv].lo)) then
+				x_has_lo = 1
+				x_lo_reason = vs[xv].lo_reason
+			else
+				ok = false
+			end
 		end
 	end
-	st.*.model_ent_len = 0
+	if ok and (vs[xv].has_hi ~= 0) then
+		if bn.br_is_zero(bn.dr_d_c(&vs[xv].hi)) then
+			if bn.br_copy(a, &ux, bn.dr_v_c(&vs[xv].hi)) then
+				x_has_hi = 1
+				x_hi_reason = vs[xv].hi_reason
+			else
+				ok = false
+			end
+		end
+	end
+	if ok and (vs[yv].has_lo ~= 0) then
+		if bn.br_is_zero(bn.dr_d_c(&vs[yv].lo)) then
+			if bn.br_copy(a, &ly, bn.dr_v_c(&vs[yv].lo)) then
+				y_has_lo = 1
+				y_lo_reason = vs[yv].lo_reason
+			else
+				ok = false
+			end
+		end
+	end
+	if ok and (vs[yv].has_hi ~= 0) then
+		if bn.br_is_zero(bn.dr_d_c(&vs[yv].hi)) then
+			if bn.br_copy(a, &uy, bn.dr_v_c(&vs[yv].hi)) then
+				y_has_hi = 1
+				y_hi_reason = vs[yv].hi_reason
+			else
+				ok = false
+			end
+		end
+	end
+	if not ok then
+		st.*.oom = 1
+		return false
+	end
 
-	// Compute strictly positive rational delta0 satisfying ALL active strict & non-strict bounds!
+	local one: abi.BigRat
+	local zero: abi.BigRat
+	local neg_a: abi.BigRat
+	local neg_b: abi.BigRat
+	bn.br_init(&one)
+	bn.br_init(&zero)
+	bn.br_init(&neg_a)
+	bn.br_init(&neg_b)
+	defer bn.br_free(a, &one)
+	defer bn.br_free(a, &zero)
+	defer bn.br_free(a, &neg_a)
+	defer bn.br_free(a, &neg_b)
+	ok = bn.br_set_i64(a, &one, 1, 1)
+	if ok then
+		ok = bn.br_copy(a, &neg_a, &av)
+	end
+	if ok then
+		bn.br_neg(&neg_a)
+	end
+	if ok then
+		ok = bn.br_copy(a, &neg_b, &bv)
+	end
+	if ok then
+		bn.br_neg(&neg_b)
+	end
+	if not ok then
+		st.*.oom = 1
+		return false
+	end
+
+	local pl: NlaPlane
+	pl.mv = abi.ID_NONE
+	pl.xv = abi.ID_NONE
+	pl.yv = abi.ID_NONE
+	pl._pad = 0
+	bn.br_init(&pl.cx)
+	bn.br_init(&pl.cy)
+	bn.br_init(&pl.cc)
+	defer bn.br_free(a, &pl.cx)
+	defer bn.br_free(a, &pl.cy)
+	defer bn.br_free(a, &pl.cc)
+
+	// Shared branch atoms around (a, b)
+	local le_xa = _nla_lit_lin1(st, &pl, xv, &one, &neg_a, 0)
+	local ge_xa = _nla_lit_lin1(st, &pl, xv, &one, &neg_a, 2)
+	if (le_xa == abi.LIT_NONE) or (ge_xa == abi.LIT_NONE) then
+		return false
+	end
+	local le_yb = le_xa
+	local ge_yb = ge_xa
+	if xv ~= yv then
+		le_yb = _nla_lit_lin1(st, &pl, yv, &one, &neg_b, 0)
+		ge_yb = _nla_lit_lin1(st, &pl, yv, &one, &neg_b, 2)
+		if (le_yb == abi.LIT_NONE) or (ge_yb == abi.LIT_NONE) then
+			return false
+		end
+	end
+	local a_zero = bn.br_is_zero(&av)
+	local b_zero = bn.br_is_zero(&bv)
+	local m_zero = bn.br_is_zero(&mvv)
+	local le_m0: u32 = abi.LIT_NONE
+	local ge_m0: u32 = abi.LIT_NONE
+	local need_m0 = ((not m_zero) and (a_zero or b_zero)) or (m_zero and (not a_zero) and (not b_zero))
+	if need_m0 then
+		le_m0 = _nla_lit_lin1(st, &pl, mv, &one, &zero, 0)
+		ge_m0 = _nla_lit_lin1(st, &pl, mv, &one, &zero, 2)
+		if (le_m0 == abi.LIT_NONE) or (ge_m0 == abi.LIT_NONE) then
+			return false
+		end
+	end
+
+	// 1. Zero annihilation
+	if a_zero and (not m_zero) then
+		if (not _emit_g2(st, le_xa, ge_xa, le_m0)) or (not _emit_g2(st, le_xa, ge_xa, ge_m0)) then
+			return false
+		end
+	end
+	if b_zero and (not m_zero) and (xv ~= yv) then
+		if (not _emit_g2(st, le_yb, ge_yb, le_m0)) or (not _emit_g2(st, le_yb, ge_yb, ge_m0)) then
+			return false
+		end
+	end
+	if m_zero and (not a_zero) and (not b_zero) then
+		local le_x0 = _nla_lit_lin1(st, &pl, xv, &one, &zero, 0)
+		local ge_x0 = _nla_lit_lin1(st, &pl, xv, &one, &zero, 2)
+		local le_y0 = le_x0
+		local ge_y0 = ge_x0
+		if xv ~= yv then
+			le_y0 = _nla_lit_lin1(st, &pl, yv, &one, &zero, 0)
+			ge_y0 = _nla_lit_lin1(st, &pl, yv, &one, &zero, 2)
+		end
+		if (le_x0 == abi.LIT_NONE) or (ge_x0 == abi.LIT_NONE) or (le_y0 == abi.LIT_NONE) or (ge_y0 == abi.LIT_NONE) then
+			return false
+		end
+		// (m = 0) => (x = 0 \/ y = 0), distributed over <=/>= pairs
+		if (not _emit_g2_pair(st, le_m0, ge_m0, le_x0, le_y0)) or (not _emit_g2_pair(st, le_m0, ge_m0, le_x0, ge_y0)) or (not _emit_g2_pair(st, le_m0, ge_m0, ge_x0, le_y0)) or (not _emit_g2_pair(st, le_m0, ge_m0, ge_x0, ge_y0)) then
+			return false
+		end
+	end
+
+	// 2. Sign lemma
+	if (not a_zero) and (not b_zero) then
+		local sx = bn.br_sign(&av)
+		local sy = bn.br_sign(&bv)
+		local sm = bn.br_sign(&mvv)
+		local expected = sx * sy
+		if sm ~= expected then
+			local x_op: u32 = 1
+			if sx > 0 then
+				x_op = 3
+			end
+			local y_op: u32 = 1
+			if sy > 0 then
+				y_op = 3
+			end
+			local m_op: u32 = 3
+			if expected < 0 then
+				m_op = 1
+			end
+			local lx_sign = _nla_lit_lin1(st, &pl, xv, &one, &zero, x_op)
+			local ly_sign: u32 = lx_sign
+			if xv ~= yv then
+				ly_sign = _nla_lit_lin1(st, &pl, yv, &one, &zero, y_op)
+			end
+			local lm_sign = _nla_lit_lin1(st, &pl, mv, &one, &zero, m_op)
+			if (lx_sign == abi.LIT_NONE) or (ly_sign == abi.LIT_NONE) or (lm_sign == abi.LIT_NONE) then
+				return false
+			end
+			if not _emit_g2(st, lx_sign, ly_sign, lm_sign) then
+				return false
+			end
+		end
+	end
+
+	// 3. Square secant on bounded interval (note: xv == yv && is_lt already handled above!)
+	if (xv == yv) and (not is_lt) then
+		if (x_has_lo ~= 0) and (x_has_hi ~= 0) then
+			local lpu: abi.BigRat
+			local neg_lpu: abi.BigRat
+			local lu: abi.BigRat
+			bn.br_init(&lpu)
+			bn.br_init(&neg_lpu)
+			bn.br_init(&lu)
+			defer bn.br_free(a, &lpu)
+			defer bn.br_free(a, &neg_lpu)
+			defer bn.br_free(a, &lu)
+			ok = bn.br_add(a, &lpu, &lx, &ux)
+			if ok then
+				ok = bn.br_copy(a, &neg_lpu, &lpu)
+			end
+			if ok then
+				bn.br_neg(&neg_lpu)
+			end
+			if ok then
+				ok = bn.br_mul(a, &lu, &lx, &ux)
+			end
+			if not ok then
+				st.*.oom = 1
+				return false
+			end
+			_plane_reset(&pl)
+			pl.mv = mv
+			pl.xv = xv
+			ok = bn.br_copy(a, &pl.cx, &neg_lpu)
+			if ok then
+				ok = bn.br_copy(a, &pl.cc, &lu)
+			end
+			if not ok then
+				st.*.oom = 1
+				return false
+			end
+			local lit = _plane_mk_lit(st, &pl, 0)
+			if not _emit_g2(st, x_lo_reason, x_hi_reason, lit) then
+				return false
+			end
+		end
+	end
+
+	// 4. Exact constant-factor substitution and 4-quadrant tangent planes
+	_plane_reset(&pl)
+	pl.mv = mv
+	pl.xv = yv
+	ok = bn.br_copy(a, &pl.cx, &neg_a)
+	if not ok then
+		st.*.oom = 1
+		return false
+	end
+	local le_my = _plane_mk_lit(st, &pl, 0)
+	local ge_my = _plane_mk_lit(st, &pl, 2)
+	if (le_my == abi.LIT_NONE) or (ge_my == abi.LIT_NONE) then
+		return false
+	end
+	if (not _emit_g2(st, le_xa, ge_xa, le_my)) or (not _emit_g2(st, le_xa, ge_xa, ge_my)) then
+		return false
+	end
+	if xv ~= yv then
+		_plane_reset(&pl)
+		pl.mv = mv
+		pl.xv = xv
+		ok = bn.br_copy(a, &pl.cx, &neg_b)
+		if not ok then
+			st.*.oom = 1
+			return false
+		end
+		local le_mx = _plane_mk_lit(st, &pl, 0)
+		local ge_mx = _plane_mk_lit(st, &pl, 2)
+		if (le_mx == abi.LIT_NONE) or (ge_mx == abi.LIT_NONE) then
+			return false
+		end
+		if (not _emit_g2(st, le_yb, ge_yb, le_mx)) or (not _emit_g2(st, le_yb, ge_yb, ge_mx)) then
+			return false
+		end
+	end
+
+	if xv ~= yv then
+		_plane_reset(&pl)
+		pl.mv = mv
+		pl.xv = xv
+		pl.yv = yv
+		ok = _plane_set_bilin(a, &pl, &bv, &av)
+		if not ok then
+			st.*.oom = 1
+			return false
+		end
+		if is_lt then
+			local lit = _plane_mk_lit(st, &pl, 2)
+			if lit == abi.LIT_NONE then
+				return false
+			end
+			if (not _emit_g2(st, ge_xa, ge_yb, lit)) or (not _emit_g2(st, le_xa, le_yb, lit)) then
+				return false
+			end
+		else
+			local lit = _plane_mk_lit(st, &pl, 0)
+			if lit == abi.LIT_NONE then
+				return false
+			end
+			if (not _emit_g2(st, ge_xa, le_yb, lit)) or (not _emit_g2(st, le_xa, ge_yb, lit)) then
+				return false
+			end
+		end
+	end
+
+	// McCormick envelopes on finite boxes (general bilinear; squares use secant above)
+	if (xv ~= yv) and (x_has_lo ~= 0) and (x_has_hi ~= 0) and (y_has_lo ~= 0) and (y_has_hi ~= 0) then
+		if not is_lt then
+			// m - uy*x - lx*y + lx*uy <= 0  (x >= lx, y <= uy)
+			_plane_reset(&pl)
+			pl.mv = mv
+			pl.xv = xv
+			pl.yv = yv
+			ok = _plane_set_bilin(a, &pl, &uy, &lx)
+			if not ok then
+				st.*.oom = 1
+				return false
+			end
+			local lit = _plane_mk_lit(st, &pl, 0)
+			if not _emit_g2(st, x_lo_reason, y_hi_reason, lit) then
+				return false
+			end
+			// m - ly*x - ux*y + ux*ly <= 0  (x <= ux, y >= ly)
+			_plane_reset(&pl)
+			pl.mv = mv
+			pl.xv = xv
+			pl.yv = yv
+			ok = _plane_set_bilin(a, &pl, &ly, &ux)
+			if not ok then
+				st.*.oom = 1
+				return false
+			end
+			lit = _plane_mk_lit(st, &pl, 0)
+			if not _emit_g2(st, x_hi_reason, y_lo_reason, lit) then
+				return false
+			end
+		else
+			// m - ly*x - lx*y + lx*ly >= 0  (x >= lx, y >= ly)
+			_plane_reset(&pl)
+			pl.mv = mv
+			pl.xv = xv
+			pl.yv = yv
+			ok = _plane_set_bilin(a, &pl, &ly, &lx)
+			if not ok then
+				st.*.oom = 1
+				return false
+			end
+			local lit = _plane_mk_lit(st, &pl, 2)
+			if not _emit_g2(st, x_lo_reason, y_lo_reason, lit) then
+				return false
+			end
+			// m - uy*x - ux*y + ux*uy >= 0  (x <= ux, y <= uy)
+			_plane_reset(&pl)
+			pl.mv = mv
+			pl.xv = xv
+			pl.yv = yv
+			ok = _plane_set_bilin(a, &pl, &uy, &ux)
+			if not ok then
+				st.*.oom = 1
+				return false
+			end
+			lit = _plane_mk_lit(st, &pl, 2)
+			if not _emit_g2(st, x_hi_reason, y_hi_reason, lit) then
+				return false
+			end
+		end
+	end
+
+	// 5. Domain branching around (a, b)
+	if (not _emit_disj2(st, le_xa, ge_xa)) then
+		return false
+	end
+	if xv ~= yv then
+		if not _emit_disj2(st, le_yb, ge_yb) then
+			return false
+		end
+	end
+	if is_int ~= 0 then
+		local split_v = xv
+		local use_b = false
+		if xv ~= yv then
+			if bn.br_is_int(&av) and bn.br_is_int(&bv) then
+				if bn.bi_cmp_abs(bn.br_num_c(&bv), bn.br_num_c(&av)) < 0 then
+					use_b = true
+				end
+			elseif not bn.br_is_int(&av) then
+				use_b = true
+			end
+		end
+		local chosen_int = bn.br_is_int(&av)
+		if use_b then
+			split_v = yv
+			chosen_int = bn.br_is_int(&bv)
+		end
+		if chosen_int then
+			local k_bi: abi.BigInt
+			local km1_bi: abi.BigInt
+			local one_bi: abi.BigInt
+			bn.bi_init(&k_bi)
+			bn.bi_init(&km1_bi)
+			bn.bi_init(&one_bi)
+			defer bn.bi_free(a, &k_bi)
+			defer bn.bi_free(a, &km1_bi)
+			defer bn.bi_free(a, &one_bi)
+			bn.bi_set_u64(&one_bi, 1, 1)
+			if use_b then
+				ok = bn.bi_copy(a, &k_bi, bn.br_num_c(&bv))
+			else
+				ok = bn.bi_copy(a, &k_bi, bn.br_num_c(&av))
+			end
+			if ok then
+				ok = bn.bi_sub(a, &km1_bi, &k_bi, &one_bi)
+			end
+			if not ok then
+				st.*.oom = 1
+				return false
+			end
+			if (not _emit_int_split(st, split_v, &k_bi)) or (not _emit_int_split(st, split_v, &km1_bi)) then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+function _check_nla(st: *abi.ArithState): u32
+	if st.*.muls_len == 0 then
+		return abi.ARITH_SAT
+	end
+	local a = st.*.alloc as *seg.SegAlloc
 	local delta0: abi.BigRat
+	bn.br_init(&delta0)
+	defer bn.br_free(a, &delta0)
+	if not _compute_delta0(st, &delta0) then
+		if st.*.oom ~= 0 then
+			return abi.ARITH_ERR
+		end
+		return abi.ARITH_UNKNOWN
+	end
+	local muls = st.*.muls as *const abi.MulMonomial
+	local violated = false
+	local mi: u32 = 0
+	while mi < st.*.muls_len do
+		local c, ok = _monomial_cmp(st, &muls[mi], &delta0)
+		if not ok then
+			if st.*.oom ~= 0 then
+				return abi.ARITH_ERR
+			end
+			return abi.ARITH_UNKNOWN
+		end
+		if c ~= 0 then
+			violated = true
+			break
+		end
+		mi = mi + 1
+	end
+	if not violated then
+		return abi.ARITH_SAT
+	end
+	if not _rat_limb_ok(&delta0) then
+		return abi.ARITH_UNKNOWN
+	end
+	local vsz = st.*.vars as *const ArithVar
+	local zi: u32 = 0
+	while zi < st.*.vars_len do
+		if (not _rat_limb_ok(bn.dr_v_c(&vsz[zi].val))) or (not _rat_limb_ok(bn.dr_d_c(&vsz[zi].val))) then
+			return abi.ARITH_UNKNOWN
+		end
+		zi = zi + 1
+	end
+	local has_real_viol = false
+	mi = 0
+	while mi < st.*.muls_len do
+		if muls[mi].is_int == 0 then
+			has_real_viol = true
+			break
+		end
+		mi = mi + 1
+	end
+	local round_cap = MAX_NLA_ROUNDS
+	if has_real_viol then
+		round_cap = MAX_REAL_NLA_ROUNDS
+	end
+	if st.*.nla_rounds >= round_cap then
+		return abi.ARITH_UNKNOWN
+	end
+	st.*.nla_rounds = st.*.nla_rounds + 1
+	mi = 0
+	while mi < st.*.muls_len do
+		local c, ok = _monomial_cmp(st, &muls[mi], &delta0)
+		if not ok then
+			if st.*.oom ~= 0 then
+				return abi.ARITH_ERR
+			end
+			return abi.ARITH_UNKNOWN
+		end
+		if c ~= 0 then
+			if not _nla_refine_monomial(st, &muls[mi], &delta0) then
+				if st.*.oom ~= 0 then
+					return abi.ARITH_ERR
+				end
+				return abi.ARITH_UNKNOWN
+			end
+		end
+		mi = mi + 1
+	end
+	return abi.ARITH_REFINED
+end
+
+// ============================================================================
+// Exact Rational Model Materialization (DeltaRat -> Exact BigRat)
+// ============================================================================
+
+// Compute a strictly positive rational delta0 satisfying all active strict bounds.
+function _compute_delta0(st: *abi.ArithState, delta0: *abi.BigRat): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	local vs = st.*.vars as *const ArithVar
 	local two: abi.BigRat
 	local diff: abi.BigRat
 	local denom: abi.BigRat
 	local cand: abi.BigRat
-	bn.br_init(&delta0)
 	bn.br_init(&two)
 	bn.br_init(&diff)
 	bn.br_init(&denom)
 	bn.br_init(&cand)
-	defer bn.br_free(a, &delta0)
 	defer bn.br_free(a, &two)
 	defer bn.br_free(a, &diff)
 	defer bn.br_free(a, &denom)
 	defer bn.br_free(a, &cand)
-	local _d1 = bn.br_set_i64(a, &delta0, 1, 1)
-	local _d2 = bn.br_set_i64(a, &two, 2, 1)
+	if (not bn.br_set_i64(a, delta0, 1, 1)) or (not bn.br_set_i64(a, &two, 2, 1)) then
+		st.*.oom = 1
+		return false
+	end
 
 	local vi: u32 = 0
 	while vi < st.*.vars_len do
@@ -2717,13 +3715,13 @@ function _materialize_model(st: *abi.ArithState): bool
 					st.*.oom = 1
 					return false
 				end
-				local cc, ok2 = bn.br_cmp(a, &cand, &delta0)
+				local cc, ok2 = bn.br_cmp(a, &cand, delta0)
 				if not ok2 then
 					st.*.oom = 1
 					return false
 				end
 				if cc < 0 then
-					if not bn.br_copy(a, &delta0, &cand) then
+					if not bn.br_copy(a, delta0, &cand) then
 						st.*.oom = 1
 						return false
 					end
@@ -2747,13 +3745,13 @@ function _materialize_model(st: *abi.ArithState): bool
 					st.*.oom = 1
 					return false
 				end
-				local cc, ok2 = bn.br_cmp(a, &cand, &delta0)
+				local cc, ok2 = bn.br_cmp(a, &cand, delta0)
 				if not ok2 then
 					st.*.oom = 1
 					return false
 				end
 				if cc < 0 then
-					if not bn.br_copy(a, &delta0, &cand) then
+					if not bn.br_copy(a, delta0, &cand) then
 						st.*.oom = 1
 						return false
 					end
@@ -2762,9 +3760,33 @@ function _materialize_model(st: *abi.ArithState): bool
 		end
 		vi = vi + 1
 	end
+	return true
+end
+
+function _materialize_model(st: *abi.ArithState): bool
+	local a = st.*.alloc as *seg.SegAlloc
+	local vs = st.*.vars as *const ArithVar
+
+	// Free previous model entries
+	if st.*.model_entries ~= 0 then
+		local old_m = st.*.model_entries as *abi.ArithModelEntry
+		local mi: u32 = 0
+		while mi < st.*.model_ent_len do
+			bn.br_free(a, (&old_m[mi].val_raw[0]) as *abi.BigRat)
+			mi = mi + 1
+		end
+	end
+	st.*.model_ent_len = 0
+
+	local delta0: abi.BigRat
+	bn.br_init(&delta0)
+	defer bn.br_free(a, &delta0)
+	if not _compute_delta0(st, &delta0) then
+		return false
+	end
 
 	// Materialize x_v = val.v + delta0 * val.d for every original EXPR_CONST variable!
-	vi = 0
+	local vi: u32 = 0
 	while vi < st.*.vars_len do
 		if vs[vi].term_id ~= abi.ID_NONE then
 			local np, nc = _grow_bytes(a, st.*.model_entries as *u8, st.*.model_ent_cap, st.*.model_ent_len + 1, sizeof(abi.ArithModelEntry))
@@ -2987,6 +4009,10 @@ export function check_and_refine(st: *abi.ArithState, term_to_lit: *const u32, t
 	end
 
 	if frac_v == abi.ID_NONE then
+		local nres = _check_nla(st)
+		if nres ~= abi.ARITH_SAT then
+			return nres
+		end
 		if not _materialize_model(st) then
 			return abi.ARITH_ERR
 		end
@@ -3039,6 +4065,10 @@ export function check_and_refine(st: *abi.ArithState, term_to_lit: *const u32, t
 		return abi.ARITH_ERR
 	end
 	return abi.ARITH_REFINED
+end
+
+export function materialize_current_model(st: *abi.ArithState): bool
+	return _materialize_model(st)
 end
 
 export function fill_model_view(st: *const abi.ArithState, sctx: *const abi.SatSolver, term_to_lit: *const u32, term_to_lit_cap: u32, out: *abi.ArithModelView)

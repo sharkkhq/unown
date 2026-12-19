@@ -1,0 +1,2437 @@
+// unown/theory/nla/poly.hydro — Layer 1: Exact Univariate Polynomials, Sturm Real Root
+// Isolation, Real Algebraic Numbers (RealAlg) & Complete Univariate QF_NRA Solver/Verifier.
+// Features:
+//   - Exact Q[x] arithmetic over uncapped BigRat (add, sub, mul, divmod, monic GCD, sqfree)
+//   - Exact Sturm remainder sequences & Cauchy root bounds
+//   - Iterative root isolation producing strictly ordered exact RealAlg witnesses
+//   - Exact sign evaluation of any Q[x] polynomial at any RealAlg (zero floating point!)
+//   - Complete 1D CAD decision & independent AST verification for univariate QF_NRA
+// Zero OS syscalls, zero global mutable state, zero artificial limits, zero leaks.
+
+module_version 0, 1, 0
+
+import "unown/abi/types.asm" as abi
+import "std/alloc/seg.asm" as seg
+import "std/mem.asm" as smem
+import "build/asm/unown/core/hash.asm" as hsh
+import "build/asm/unown/core/ast.asm" as ast
+import "build/asm/unown/core/bignum.asm" as bn
+
+const MAX_ITEMS: u32 = 0x1fffffff
+
+// Transient Sturm sequence: array of UPoly
+struct SturmSeq
+	polys: u64 // *abi.UPoly
+	len:   u32
+	cap:   u32
+end
+
+// Iterative root-isolation work item
+struct IsoItem
+	lo:          abi.BigRat
+	hi:          abi.BigRat
+	v_lo:        u32
+	v_hi:        u32
+	lo_is_root:  u32
+	hi_is_root:  u32
+end
+
+// Transient work frame for iterative AST -> UPoly conversion
+struct AstPolyFrame
+	tid:   u32
+	stage: u32
+end
+
+struct UnivarInfo
+	x_tid:     u32
+	polys_len: u32
+	polys_ptr: u64 // *abi.UPoly
+end
+
+region text
+
+function _zero(dst: *u8, len: usize)
+	if len > 0 then
+		local _ = smem.zero(dst, len)
+	end
+end
+
+function _grow_bytes(a: *seg.SegAlloc, old: *u8, old_cap: u32, req: u32, elem_sz: usize): (*u8, u32)
+	if req <= old_cap then
+		return old, old_cap
+	end
+	if req > MAX_ITEMS then
+		return 0 as *u8, old_cap
+	end
+	local ncap = old_cap
+	if ncap < 8 then
+		ncap = 8
+	end
+	while ncap < req do
+		if ncap > (MAX_ITEMS >> 1) then
+			ncap = req
+			break
+		end
+		ncap = ncap * 2
+	end
+	local np = seg.seg_realloc(a, old, (ncap as usize) * elem_sz)
+	if (np as u64) == 0 then
+		return 0 as *u8, old_cap
+	end
+	return np, ncap
+end
+
+// ============================================================================
+// UPoly Lifecycle & Basic Operations
+// ============================================================================
+
+export function up_init(p: *abi.UPoly)
+	p.*.coeffs = 0
+	p.*.len = 0
+	p.*.cap = 0
+end
+
+export function up_free(a: *seg.SegAlloc, p: *abi.UPoly)
+	if p.*.coeffs ~= 0 then
+		local cs = p.*.coeffs as *abi.BigRat
+		local i: u32 = 0
+		while i < p.*.len do
+			bn.br_free(a, &cs[i])
+			i = i + 1
+		end
+		seg.seg_free(a, p.*.coeffs as *u8)
+	end
+	up_init(p)
+end
+
+function _up_trim(a: *seg.SegAlloc, p: *abi.UPoly)
+	if p.*.len == 0 then
+		return
+	end
+	local cs = p.*.coeffs as *abi.BigRat
+	local n = p.*.len
+	while (n > 0) and bn.br_is_zero(&cs[n - 1]) do
+		n = n - 1
+		bn.br_free(a, &cs[n])
+	end
+	p.*.len = n
+end
+
+function _up_resize(a: *seg.SegAlloc, p: *abi.UPoly, nlen: u32): bool
+	if nlen < p.*.len then
+		local cs = p.*.coeffs as *abi.BigRat
+		local i = nlen
+		while i < p.*.len do
+			bn.br_free(a, &cs[i])
+			i = i + 1
+		end
+		p.*.len = nlen
+		return true
+	end
+	if nlen > p.*.cap then
+		local np, nc = _grow_bytes(a, p.*.coeffs as *u8, p.*.cap, nlen, sizeof(abi.BigRat))
+		if (np as u64) == 0 then
+			return false
+		end
+		p.*.coeffs = np as u64
+		p.*.cap = nc
+	end
+	local cs = p.*.coeffs as *abi.BigRat
+	local i = p.*.len
+	while i < nlen do
+		bn.br_init(&cs[i])
+		i = i + 1
+	end
+	p.*.len = nlen
+	return true
+end
+
+export function up_copy(a: *seg.SegAlloc, dst: *abi.UPoly, src: *const abi.UPoly): bool
+	if (dst as u64) == (src as u64) then
+		return true
+	end
+	if not _up_resize(a, dst, src.*.len) then
+		return false
+	end
+	local dc = dst.*.coeffs as *abi.BigRat
+	local sc = src.*.coeffs as *const abi.BigRat
+	local i: u32 = 0
+	while i < src.*.len do
+		if not bn.br_copy(a, &dc[i], &sc[i]) then
+			return false
+		end
+		i = i + 1
+	end
+	_up_trim(a, dst)
+	return true
+end
+
+export function up_set_const(a: *seg.SegAlloc, dst: *abi.UPoly, c: *const abi.BigRat): bool
+	if bn.br_is_zero(c) then
+		return _up_resize(a, dst, 0)
+	end
+	if not _up_resize(a, dst, 1) then
+		return false
+	end
+	local dc = dst.*.coeffs as *abi.BigRat
+	return bn.br_copy(a, &dc[0], c)
+end
+
+export function up_set_x(a: *seg.SegAlloc, dst: *abi.UPoly): bool
+	if not _up_resize(a, dst, 2) then
+		return false
+	end
+	local dc = dst.*.coeffs as *abi.BigRat
+	bn.br_set_zero(&dc[0])
+	return bn.br_set_i64(a, &dc[1], 1, 1)
+end
+
+export function up_neg(a: *seg.SegAlloc, p: *abi.UPoly)
+	local cs = p.*.coeffs as *abi.BigRat
+	local i: u32 = 0
+	while i < p.*.len do
+		bn.br_neg(&cs[i])
+		i = i + 1
+	end
+end
+
+export function up_scale(a: *seg.SegAlloc, dst: *abi.UPoly, p: *const abi.UPoly, s: *const abi.BigRat): bool
+	if bn.br_is_zero(s) or (p.*.len == 0) then
+		return _up_resize(a, dst, 0)
+	end
+	local res: abi.UPoly
+	up_init(&res)
+	defer up_free(a, &res)
+	if not _up_resize(a, &res, p.*.len) then
+		return false
+	end
+	local rc = res.coeffs as *abi.BigRat
+	local pc = p.*.coeffs as *const abi.BigRat
+	local i: u32 = 0
+	while i < p.*.len do
+		if not bn.br_mul(a, &rc[i], &pc[i], s) then
+			return false
+		end
+		i = i + 1
+	end
+	_up_trim(a, &res)
+	return up_copy(a, dst, &res)
+end
+
+export function up_make_monic(a: *seg.SegAlloc, p: *abi.UPoly): bool
+	_up_trim(a, p)
+	if p.*.len == 0 then
+		return true
+	end
+	local cs = p.*.coeffs as *const abi.BigRat
+	local lc = cs[p.*.len - 1]
+	if bn.bi_is_one(bn.br_num_c(&lc)) and bn.bi_is_one(bn.br_den_c(&lc)) then
+		return true
+	end
+	local one: abi.BigRat
+	local inv: abi.BigRat
+	bn.br_init(&one)
+	bn.br_init(&inv)
+	defer bn.br_free(a, &inv)
+	local _o = bn.br_set_i64(a, &one, 1, 1)
+	if not bn.br_div(a, &inv, &one, &lc) then
+		return false
+	end
+	return up_scale(a, p, p, &inv)
+end
+
+export function up_add(a: *seg.SegAlloc, dst: *abi.UPoly, x: *const abi.UPoly, y: *const abi.UPoly): bool
+	local m = x.*.len
+	if y.*.len > m then
+		m = y.*.len
+	end
+	local res: abi.UPoly
+	up_init(&res)
+	defer up_free(a, &res)
+	if not _up_resize(a, &res, m) then
+		return false
+	end
+	local rc = res.coeffs as *abi.BigRat
+	local xc = x.*.coeffs as *const abi.BigRat
+	local yc = y.*.coeffs as *const abi.BigRat
+	local i: u32 = 0
+	while i < m do
+		if (i < x.*.len) and (i < y.*.len) then
+			if not bn.br_add(a, &rc[i], &xc[i], &yc[i]) then
+				return false
+			end
+		elseif i < x.*.len then
+			if not bn.br_copy(a, &rc[i], &xc[i]) then
+				return false
+			end
+		else
+			if not bn.br_copy(a, &rc[i], &yc[i]) then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	_up_trim(a, &res)
+	return up_copy(a, dst, &res)
+end
+
+export function up_sub(a: *seg.SegAlloc, dst: *abi.UPoly, x: *const abi.UPoly, y: *const abi.UPoly): bool
+	local ny: abi.UPoly
+	up_init(&ny)
+	defer up_free(a, &ny)
+	if not up_copy(a, &ny, y) then
+		return false
+	end
+	up_neg(a, &ny)
+	return up_add(a, dst, x, &ny)
+end
+
+export function up_mul(a: *seg.SegAlloc, dst: *abi.UPoly, x: *const abi.UPoly, y: *const abi.UPoly): bool
+	if (x.*.len == 0) or (y.*.len == 0) then
+		return _up_resize(a, dst, 0)
+	end
+	local nlen = x.*.len + y.*.len - 1
+	local res: abi.UPoly
+	up_init(&res)
+	defer up_free(a, &res)
+	if not _up_resize(a, &res, nlen) then
+		return false
+	end
+	local rc = res.coeffs as *abi.BigRat
+	local xc = x.*.coeffs as *const abi.BigRat
+	local yc = y.*.coeffs as *const abi.BigRat
+	local i: u32 = 0
+	while i < x.*.len do
+		if not bn.br_is_zero(&xc[i]) then
+			local j: u32 = 0
+			while j < y.*.len do
+				if not bn.br_add_mul(a, &rc[i + j], &xc[i], &yc[j]) then
+					return false
+				end
+				j = j + 1
+			end
+		end
+		i = i + 1
+	end
+	_up_trim(a, &res)
+	return up_copy(a, dst, &res)
+end
+
+// Exact polynomial Euclidean division in Q[x]: x = q * y + r, deg(r) < deg(y).
+export function up_divmod(a: *seg.SegAlloc, q_out: *abi.UPoly, r_out: *abi.UPoly, x: *const abi.UPoly, y: *const abi.UPoly): bool
+	if y.*.len == 0 then
+		return false
+	end
+	local rem: abi.UPoly
+	local quo: abi.UPoly
+	up_init(&rem)
+	up_init(&quo)
+	defer up_free(a, &rem)
+	defer up_free(a, &quo)
+	if not up_copy(a, &rem, x) then
+		return false
+	end
+	if rem.len >= y.*.len then
+		local qlen = rem.len - y.*.len + 1
+		if not _up_resize(a, &quo, qlen) then
+			return false
+		end
+		local yc = y.*.coeffs as *const abi.BigRat
+		local lead_y = yc[y.*.len - 1]
+		local shift: i64 = (qlen - 1) as i64
+		while shift >= 0 do
+			local su = shift as u32
+			local idx = su + y.*.len - 1
+			if idx < rem.len then
+				local rc = rem.coeffs as *abi.BigRat
+				if not bn.br_is_zero(&rc[idx]) then
+					local fac: abi.BigRat
+					bn.br_init(&fac)
+					local ok_f = bn.br_div(a, &fac, &rc[idx], &lead_y)
+					if not ok_f then
+						bn.br_free(a, &fac)
+						return false
+					end
+					local qc = quo.coeffs as *abi.BigRat
+					if not bn.br_copy(a, &qc[su], &fac) then
+						bn.br_free(a, &fac)
+						return false
+					end
+					bn.br_neg(&fac)
+					local j: u32 = 0
+					while j < y.*.len do
+						if not bn.br_add_mul(a, &rc[su + j], &yc[j], &fac) then
+							bn.br_free(a, &fac)
+							return false
+						end
+						j = j + 1
+					end
+					bn.br_free(a, &fac)
+				end
+			end
+			shift = shift - 1
+		end
+		_up_trim(a, &rem)
+		_up_trim(a, &quo)
+	end
+	if (q_out as u64) ~= 0 then
+		if not up_copy(a, q_out, &quo) then
+			return false
+		end
+	end
+	if (r_out as u64) ~= 0 then
+		if not up_copy(a, r_out, &rem) then
+			return false
+		end
+	end
+	return true
+end
+
+// Monic GCD in Q[x]
+export function up_gcd(a: *seg.SegAlloc, dst: *abi.UPoly, x: *const abi.UPoly, y: *const abi.UPoly): bool
+	local u: abi.UPoly
+	local v: abi.UPoly
+	local r: abi.UPoly
+	up_init(&u)
+	up_init(&v)
+	up_init(&r)
+	defer up_free(a, &u)
+	defer up_free(a, &v)
+	defer up_free(a, &r)
+	if (not up_copy(a, &u, x)) or (not up_copy(a, &v, y)) then
+		return false
+	end
+	while v.len > 0 do
+		if not up_divmod(a, 0 as *abi.UPoly, &r, &u, &v) then
+			return false
+		end
+		if (not up_copy(a, &u, &v)) or (not up_copy(a, &v, &r)) then
+			return false
+		end
+		if (v.len > 0) and (not up_make_monic(a, &v)) then
+			return false
+		end
+	end
+	if (u.len > 0) and (not up_make_monic(a, &u)) then
+		return false
+	end
+	return up_copy(a, dst, &u)
+end
+
+export function up_deriv(a: *seg.SegAlloc, dst: *abi.UPoly, p: *const abi.UPoly): bool
+	if p.*.len <= 1 then
+		return _up_resize(a, dst, 0)
+	end
+	local res: abi.UPoly
+	up_init(&res)
+	defer up_free(a, &res)
+	if not _up_resize(a, &res, p.*.len - 1) then
+		return false
+	end
+	local rc = res.coeffs as *abi.BigRat
+	local pc = p.*.coeffs as *const abi.BigRat
+	local i: u32 = 1
+	while i < p.*.len do
+		local k: abi.BigRat
+		bn.br_init(&k)
+		local _k = bn.br_set_i64(a, &k, i as i64, 1)
+		local ok = bn.br_mul(a, &rc[i - 1], &pc[i], &k)
+		bn.br_free(a, &k)
+		if not ok then
+			return false
+		end
+		i = i + 1
+	end
+	_up_trim(a, &res)
+	return up_copy(a, dst, &res)
+end
+
+// Monic square-free part: p / gcd(p, p')
+export function up_sqfree(a: *seg.SegAlloc, dst: *abi.UPoly, p: *const abi.UPoly): bool
+	if p.*.len <= 1 then
+		if p.*.len == 0 then
+			return _up_resize(a, dst, 0)
+		end
+		local one: abi.BigRat
+		bn.br_init(&one)
+		local _o = bn.br_set_i64(a, &one, 1, 1)
+		return up_set_const(a, dst, &one)
+	end
+	local dp: abi.UPoly
+	local g: abi.UPoly
+	local q: abi.UPoly
+	up_init(&dp)
+	up_init(&g)
+	up_init(&q)
+	defer up_free(a, &dp)
+	defer up_free(a, &g)
+	defer up_free(a, &q)
+	if (not up_deriv(a, &dp, p)) or (not up_gcd(a, &g, p, &dp)) or (not up_divmod(a, &q, 0 as *abi.UPoly, p, &g)) then
+		return false
+	end
+	if not up_make_monic(a, &q) then
+		return false
+	end
+	return up_copy(a, dst, &q)
+end
+
+// Exact Horner evaluation of p(x) at rational x
+export function up_eval_rat(a: *seg.SegAlloc, out: *abi.BigRat, p: *const abi.UPoly, x: *const abi.BigRat): bool
+	bn.br_set_zero(out)
+	if p.*.len == 0 then
+		return true
+	end
+	local pc = p.*.coeffs as *const abi.BigRat
+	local i = p.*.len
+	while i > 0 do
+		i = i - 1
+		if (not bn.br_mul(a, out, out, x)) or (not bn.br_add(a, out, out, &pc[i])) then
+			return false
+		end
+	end
+	return true
+end
+
+export function up_sign_at_rat(a: *seg.SegAlloc, p: *const abi.UPoly, x: *const abi.BigRat): (i32, bool)
+	local v: abi.BigRat
+	bn.br_init(&v)
+	defer bn.br_free(a, &v)
+	if not up_eval_rat(a, &v, p, x) then
+		return 0, false
+	end
+	return bn.br_sign(&v), true
+end
+
+// Cauchy upper bound B = 1 + max_{i < d} |c_i / c_d| (strictly larger than all |root|!)
+export function up_cauchy_bound(a: *seg.SegAlloc, out: *abi.BigRat, p: *const abi.UPoly): bool
+	local one: abi.BigRat
+	bn.br_init(&one)
+	local _o = bn.br_set_i64(a, &one, 1, 1)
+	if p.*.len <= 1 then
+		return bn.br_copy(a, out, &one)
+	end
+	local pc = p.*.coeffs as *const abi.BigRat
+	local lead = pc[p.*.len - 1]
+	local mx: abi.BigRat
+	local ratio: abi.BigRat
+	bn.br_init(&mx)
+	bn.br_init(&ratio)
+	defer bn.br_free(a, &mx)
+	defer bn.br_free(a, &ratio)
+
+	local i: u32 = 0
+	while i < (p.*.len - 1) do
+		if not bn.br_div(a, &ratio, &pc[i], &lead) then
+			return false
+		end
+		bn.bi_abs(bn.br_num(&ratio))
+		local c, ok = bn.br_cmp(a, &ratio, &mx)
+		if not ok then
+			return false
+		end
+		if c > 0 then
+			if not bn.br_copy(a, &mx, &ratio) then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	return bn.br_add(a, out, &mx, &one)
+end
+
+// ============================================================================
+// Exact Sturm Sequences & Real Root Isolation
+// ============================================================================
+
+function _sturm_free(a: *seg.SegAlloc, seq: *SturmSeq)
+	if seq.*.polys ~= 0 then
+		local ps = seq.*.polys as *abi.UPoly
+		local i: u32 = 0
+		while i < seq.*.len do
+			up_free(a, &ps[i])
+			i = i + 1
+		end
+		seg.seg_free(a, seq.*.polys as *u8)
+	end
+	seq.*.polys = 0
+	seq.*.len = 0
+	seq.*.cap = 0
+end
+
+function _sturm_push(a: *seg.SegAlloc, seq: *SturmSeq, p: *const abi.UPoly): bool
+	local np, nc = _grow_bytes(a, seq.*.polys as *u8, seq.*.cap, seq.*.len + 1, sizeof(abi.UPoly))
+	if (np as u64) == 0 then
+		return false
+	end
+	seq.*.polys = np as u64
+	seq.*.cap = nc
+	local ps = np as *abi.UPoly
+	local idx = seq.*.len
+	up_init(&ps[idx])
+	if not up_copy(a, &ps[idx], p) then
+		up_free(a, &ps[idx])
+		return false
+	end
+	seq.*.len = idx + 1
+	return true
+end
+
+// Normalize poly by positive leading magnitude |lc| (preserves exact sign everywhere while keeping coeffs compact!)
+function _up_scale_pos_monic(a: *seg.SegAlloc, p: *abi.UPoly): bool
+	_up_trim(a, p)
+	if p.*.len == 0 then
+		return true
+	end
+	local pc = p.*.coeffs as *const abi.BigRat
+	local abs_lc: abi.BigRat
+	local one: abi.BigRat
+	local inv: abi.BigRat
+	bn.br_init(&abs_lc)
+	bn.br_init(&one)
+	bn.br_init(&inv)
+	defer bn.br_free(a, &abs_lc)
+	defer bn.br_free(a, &inv)
+	local _o = bn.br_set_i64(a, &one, 1, 1)
+	if not bn.br_copy(a, &abs_lc, &pc[p.*.len - 1]) then
+		return false
+	end
+	bn.bi_abs(bn.br_num(&abs_lc))
+	if not bn.br_div(a, &inv, &one, &abs_lc) then
+		return false
+	end
+	return up_scale(a, p, p, &inv)
+end
+
+// Build exact Sturm sequence starting from square-free polynomial s0!
+function _sturm_build(a: *seg.SegAlloc, seq: *SturmSeq, p_in: *const abi.UPoly): bool
+	seq.*.polys = 0
+	seq.*.len = 0
+	seq.*.cap = 0
+	local s0: abi.UPoly
+	local s1: abi.UPoly
+	local rem: abi.UPoly
+	up_init(&s0)
+	up_init(&s1)
+	up_init(&rem)
+	defer up_free(a, &s0)
+	defer up_free(a, &s1)
+	defer up_free(a, &rem)
+
+	if not up_sqfree(a, &s0, p_in) then
+		return false
+	end
+	if not _sturm_push(a, seq, &s0) then
+		return false
+	end
+	if s0.len <= 1 then
+		return true
+	end
+	if (not up_deriv(a, &s1, &s0)) or (not _up_scale_pos_monic(a, &s1)) or (not _sturm_push(a, seq, &s1)) then
+		return false
+	end
+	while true do
+		local ps = seq.*.polys as *const abi.UPoly
+		local prev2 = &ps[seq.*.len - 2]
+		local prev1 = &ps[seq.*.len - 1]
+		if prev1.*.len <= 1 then
+			break
+		end
+		if not up_divmod(a, 0 as *abi.UPoly, &rem, prev2, prev1) then
+			return false
+		end
+		if rem.len == 0 then
+			break
+		end
+		up_neg(a, &rem)
+		if (not _up_scale_pos_monic(a, &rem)) or (not _sturm_push(a, seq, &rem)) then
+			return false
+		end
+	end
+	return true
+end
+
+// Count sign variations of Sturm sequence at rational x (skipping zeros).
+// Writes sign(s0(x)) into out_s0_sign when non-null.
+function _sturm_var_at(a: *seg.SegAlloc, seq: *const SturmSeq, x: *const abi.BigRat, out_s0: *i32): (u32, bool)
+	local ps = seq.*.polys as *const abi.UPoly
+	local changes: u32 = 0
+	local last_s: i32 = 0
+	local s0_sign: i32 = 0
+	local i: u32 = 0
+	while i < seq.*.len do
+		local sg, ok = up_sign_at_rat(a, &ps[i], x)
+		if not ok then
+			return 0, false
+		end
+		if i == 0 then
+			s0_sign = sg
+		end
+		if sg ~= 0 then
+			if (last_s ~= 0) and (sg ~= last_s) then
+				changes = changes + 1
+			end
+			last_s = sg
+		end
+		i = i + 1
+	end
+	if (out_s0 as u64) ~= 0 then
+		out_s0.* = s0_sign
+	end
+	return changes, true
+end
+
+// Exact number of distinct real roots of p in open interval (lo, hi) (works even if lo or hi is a root!)
+export function sturm_count_open(a: *seg.SegAlloc, p: *const abi.UPoly, lo: *const abi.BigRat, hi: *const abi.BigRat): (u32, bool)
+	if p.*.len <= 1 then
+		return 0, true
+	end
+	local c_lh, ok_lh = bn.br_cmp(a, lo, hi)
+	if not ok_lh then
+		return 0, false
+	end
+	if c_lh >= 0 then
+		return 0, true
+	end
+	local seq: SturmSeq
+	if not _sturm_build(a, &seq, p) then
+		_sturm_free(a, &seq)
+		return 0, false
+	end
+	defer _sturm_free(a, &seq)
+	local slo: i32 = 0
+	local shi: i32 = 0
+	local vlo, ok1 = _sturm_var_at(a, &seq, lo, &slo)
+	local vhi, ok2 = _sturm_var_at(a, &seq, hi, &shi)
+	if (not ok1) or (not ok2) then
+		return 0, false
+	end
+	// If lo is a root of s0, _sturm_var_at skipped s0(lo)==0 which equals V(lo^+)!
+	// If hi is a root of s0, V(hi^-) = V(hi^+) + 1 = vhi + 1!
+	local v_right_lo = vlo
+	local v_left_hi = vhi
+	if shi == 0 then
+		v_left_hi = vhi + 1
+	end
+	if v_right_lo <= v_left_hi then
+		return 0, true
+	end
+	return v_right_lo - v_left_hi, true
+end
+
+// ============================================================================
+// RealAlg Helpers & Exact Sign Evaluation
+// ============================================================================
+
+export function ra_poly(r: *abi.RealAlg): *abi.UPoly
+	return (&r.*.poly[0]) as *abi.UPoly
+end
+
+export function ra_lo(r: *abi.RealAlg): *abi.BigRat
+	return (&r.*.lo[0]) as *abi.BigRat
+end
+
+export function ra_hi(r: *abi.RealAlg): *abi.BigRat
+	return (&r.*.hi[0]) as *abi.BigRat
+end
+
+export function ra_poly_c(r: *const abi.RealAlg): *const abi.UPoly
+	return (&r.*.poly[0]) as *const abi.UPoly
+end
+
+export function ra_lo_c(r: *const abi.RealAlg): *const abi.BigRat
+	return (&r.*.lo[0]) as *const abi.BigRat
+end
+
+export function ra_hi_c(r: *const abi.RealAlg): *const abi.BigRat
+	return (&r.*.hi[0]) as *const abi.BigRat
+end
+
+export function ra_init(r: *abi.RealAlg)
+	r.*.is_rat = 1
+	r.*._pad = 0
+	up_init(ra_poly(r))
+	bn.br_init(ra_lo(r))
+	bn.br_init(ra_hi(r))
+end
+
+export function ra_free(a: *seg.SegAlloc, r: *abi.RealAlg)
+	up_free(a, ra_poly(r))
+	bn.br_free(a, ra_lo(r))
+	bn.br_free(a, ra_hi(r))
+	r.*.is_rat = 1
+end
+
+export function ra_copy(a: *seg.SegAlloc, dst: *abi.RealAlg, src: *const abi.RealAlg): bool
+	if (dst as u64) == (src as u64) then
+		return true
+	end
+	dst.*.is_rat = src.*.is_rat
+	if (not up_copy(a, ra_poly(dst), ra_poly_c(src))) or (not bn.br_copy(a, ra_lo(dst), ra_lo_c(src))) or (not bn.br_copy(a, ra_hi(dst), ra_hi_c(src))) then
+		return false
+	end
+	return true
+end
+
+export function ra_set_rat(a: *seg.SegAlloc, dst: *abi.RealAlg, v: *const abi.BigRat): bool
+	dst.*.is_rat = 1
+	if (not _up_resize(a, ra_poly(dst), 0)) or (not bn.br_copy(a, ra_lo(dst), v)) or (not bn.br_copy(a, ra_hi(dst), v)) then
+		return false
+	end
+	return true
+end
+
+// Exact sign of ANY univariate polynomial q(x) at RealAlg alpha!
+export function ra_eval_poly_sign(a: *seg.SegAlloc, q: *const abi.UPoly, alpha: *const abi.RealAlg): (i32, bool)
+	if q.*.len == 0 then
+		return 0, true
+	end
+	if q.*.len == 1 then
+		local qc = q.*.coeffs as *const abi.BigRat
+		return bn.br_sign(&qc[0]), true
+	end
+	if alpha.*.is_rat ~= 0 then
+		local sg, ok = up_sign_at_rat(a, q, ra_lo_c(alpha))
+		return sg, ok
+	end
+
+	local p = ra_poly_c(alpha)
+	local g: abi.UPoly
+	up_init(&g)
+	defer up_free(a, &g)
+	if not up_gcd(a, &g, p, q) then
+		return 0, false
+	end
+	if g.len > 1 then
+		local cnt, ok_g = sturm_count_open(a, &g, ra_lo_c(alpha), ra_hi_c(alpha))
+		if not ok_g then
+			return 0, false
+		end
+		if cnt > 0 then
+			return 0, true
+		end
+	end
+
+	// q(alpha) != 0 guaranteed! Refine (lo, hi) until q has 0 roots in [lo, hi]!
+	local qseq: SturmSeq
+	if not _sturm_build(a, &qseq, q) then
+		_sturm_free(a, &qseq)
+		return 0, false
+	end
+	defer _sturm_free(a, &qseq)
+
+	local lo: abi.BigRat
+	local hi: abi.BigRat
+	local mid: abi.BigRat
+	local two: abi.BigRat
+	bn.br_init(&lo)
+	bn.br_init(&hi)
+	bn.br_init(&mid)
+	bn.br_init(&two)
+	defer bn.br_free(a, &lo)
+	defer bn.br_free(a, &hi)
+	defer bn.br_free(a, &mid)
+	local _t2 = bn.br_set_i64(a, &two, 2, 1)
+	if (not bn.br_copy(a, &lo, ra_lo_c(alpha))) or (not bn.br_copy(a, &hi, ra_hi_c(alpha))) then
+		return 0, false
+	end
+	local s_plo, ok_pl = up_sign_at_rat(a, p, &lo)
+	if not ok_pl then
+		return 0, false
+	end
+
+	while true do
+		local slo: i32 = 0
+		local shi: i32 = 0
+		local vlo, ok1 = _sturm_var_at(a, &qseq, &lo, &slo)
+		local vhi, ok2 = _sturm_var_at(a, &qseq, &hi, &shi)
+		if (not ok1) or (not ok2) then
+			return 0, false
+		end
+		if (slo ~= 0) and (shi ~= 0) and (vlo == vhi) then
+			local sg, oks = up_sign_at_rat(a, q, &lo)
+			return sg, oks
+		end
+		// Bisect (lo, hi) using exact sign of p(mid)
+		if (not bn.br_add(a, &mid, &lo, &hi)) or (not bn.br_div(a, &mid, &mid, &two)) then
+			return 0, false
+		end
+		local s_pm, ok_pm = up_sign_at_rat(a, p, &mid)
+		if not ok_pm then
+			return 0, false
+		end
+		if s_pm == 0 then
+			local sg, oks = up_sign_at_rat(a, q, &mid)
+			return sg, oks
+		end
+		if (s_pm * s_plo) < 0 then
+			if not bn.br_copy(a, &hi, &mid) then
+				return 0, false
+			end
+		else
+			if not bn.br_copy(a, &lo, &mid) then
+				return 0, false
+			end
+			s_plo = s_pm
+		end
+	end
+	return 0, false
+end
+
+// Exact comparison of two RealAlgs: -1 if x < y, 0 if x == y, +1 if x > y
+export function ra_cmp(a: *seg.SegAlloc, x: *const abi.RealAlg, y: *const abi.RealAlg): (i32, bool)
+	if (x.*.is_rat ~= 0) and (y.*.is_rat ~= 0) then
+		local c, ok = bn.br_cmp(a, ra_lo_c(x), ra_lo_c(y))
+		return c, ok
+	end
+	// Quick interval disjointness checks
+	local c_hl, ok1 = bn.br_cmp(a, ra_hi_c(x), ra_lo_c(y))
+	if not ok1 then
+		return 0, false
+	end
+	if c_hl <= 0 then
+		if c_hl < 0 then
+			return -1, true
+		end
+		if (x.*.is_rat == 0) or (y.*.is_rat == 0) then
+			return -1, true // at least one interval is strictly open!
+		end
+		return 0, true
+	end
+	local c_lh, ok2 = bn.br_cmp(a, ra_lo_c(x), ra_hi_c(y))
+	if not ok2 then
+		return 0, false
+	end
+	if c_lh >= 0 then
+		if c_lh > 0 then
+			return 1, true
+		end
+		if (x.*.is_rat == 0) or (y.*.is_rat == 0) then
+			return 1, true
+		end
+		return 0, true
+	end
+
+	// Intervals overlap!
+	if x.*.is_rat ~= 0 then
+		// Compare rational x.lo with irrational root y in (y.lo, y.hi)
+		local p = ra_poly_c(y)
+		local sx, oks = up_sign_at_rat(a, p, ra_lo_c(x))
+		local slo, okl = up_sign_at_rat(a, p, ra_lo_c(y))
+		if (not oks) or (not okl) then
+			return 0, false
+		end
+		if sx == 0 then
+			return 0, true
+		end
+		if (sx * slo) > 0 then
+			return -1, true // x.lo is on the left side of root y
+		end
+		return 1, true
+	elseif y.*.is_rat ~= 0 then
+		local c, ok = ra_cmp(a, y, x)
+		return -c, ok
+	end
+
+	// Both irrational: check if gcd(px, py) has a root in intersection (max(lo), min(hi))
+	local ilo: abi.BigRat
+	local ihi: abi.BigRat
+	bn.br_init(&ilo)
+	bn.br_init(&ihi)
+	defer bn.br_free(a, &ilo)
+	defer bn.br_free(a, &ihi)
+	local c_ll, ok3 = bn.br_cmp(a, ra_lo_c(x), ra_lo_c(y))
+	local c_hh, ok4 = bn.br_cmp(a, ra_hi_c(x), ra_hi_c(y))
+	if (not ok3) or (not ok4) then
+		return 0, false
+	end
+	if c_ll >= 0 then
+		if not bn.br_copy(a, &ilo, ra_lo_c(x)) then
+			return 0, false
+		end
+	else
+		if not bn.br_copy(a, &ilo, ra_lo_c(y)) then
+			return 0, false
+		end
+	end
+	if c_hh <= 0 then
+		if not bn.br_copy(a, &ihi, ra_hi_c(x)) then
+			return 0, false
+		end
+	else
+		if not bn.br_copy(a, &ihi, ra_hi_c(y)) then
+			return 0, false
+		end
+	end
+
+	local g: abi.UPoly
+	up_init(&g)
+	defer up_free(a, &g)
+	if not up_gcd(a, &g, ra_poly_c(x), ra_poly_c(y)) then
+		return 0, false
+	end
+	if g.len > 1 then
+		local cnt, ok_g = sturm_count_open(a, &g, &ilo, &ihi)
+		if not ok_g then
+			return 0, false
+		end
+		if cnt > 0 then
+			return 0, true
+		end
+	end
+
+	// Distinct irrational roots with overlapping intervals -> bisect both until intervals separate!
+	local xlo: abi.BigRat
+	local xhi: abi.BigRat
+	local ylo: abi.BigRat
+	local yhi: abi.BigRat
+	local mid: abi.BigRat
+	local two: abi.BigRat
+	bn.br_init(&xlo)
+	bn.br_init(&xhi)
+	bn.br_init(&ylo)
+	bn.br_init(&yhi)
+	bn.br_init(&mid)
+	bn.br_init(&two)
+	defer bn.br_free(a, &xlo)
+	defer bn.br_free(a, &xhi)
+	defer bn.br_free(a, &ylo)
+	defer bn.br_free(a, &yhi)
+	defer bn.br_free(a, &mid)
+	local _t2 = bn.br_set_i64(a, &two, 2, 1)
+	if (not bn.br_copy(a, &xlo, ra_lo_c(x))) or (not bn.br_copy(a, &xhi, ra_hi_c(x))) or (not bn.br_copy(a, &ylo, ra_lo_c(y))) or (not bn.br_copy(a, &yhi, ra_hi_c(y))) then
+		return 0, false
+	end
+	local px = ra_poly_c(x)
+	local py = ra_poly_c(y)
+	local sxlo, okx = up_sign_at_rat(a, px, &xlo)
+	local sylo, oky = up_sign_at_rat(a, py, &ylo)
+	if (not okx) or (not oky) then
+		return 0, false
+	end
+	while true do
+		local c1, okc1 = bn.br_cmp(a, &xhi, &ylo)
+		if not okc1 then
+			return 0, false
+		end
+		if c1 <= 0 then
+			return -1, true
+		end
+		local c2, okc2 = bn.br_cmp(a, &xlo, &yhi)
+		if not okc2 then
+			return 0, false
+		end
+		if c2 >= 0 then
+			return 1, true
+		end
+		// Bisect x if still an open interval
+		local cx_o, okxo = bn.br_cmp(a, &xlo, &xhi)
+		if not okxo then
+			return 0, false
+		end
+		if cx_o < 0 then
+			if (not bn.br_add(a, &mid, &xlo, &xhi)) or (not bn.br_div(a, &mid, &mid, &two)) then
+				return 0, false
+			end
+			local sm, okm = up_sign_at_rat(a, px, &mid)
+			if not okm then
+				return 0, false
+			end
+			if sm == 0 then
+				if (not bn.br_copy(a, &xlo, &mid)) or (not bn.br_copy(a, &xhi, &mid)) then
+					return 0, false
+				end
+			elseif (sm * sxlo) < 0 then
+				if not bn.br_copy(a, &xhi, &mid) then
+					return 0, false
+				end
+			else
+				if not bn.br_copy(a, &xlo, &mid) then
+					return 0, false
+				end
+				sxlo = sm
+			end
+		end
+		// Bisect y if still an open interval
+		local cy_o, okyo = bn.br_cmp(a, &ylo, &yhi)
+		if not okyo then
+			return 0, false
+		end
+		if cy_o < 0 then
+			if (not bn.br_add(a, &mid, &ylo, &yhi)) or (not bn.br_div(a, &mid, &mid, &two)) then
+				return 0, false
+			end
+			local smy, okmy = up_sign_at_rat(a, py, &mid)
+			if not okmy then
+				return 0, false
+			end
+			if smy == 0 then
+				if (not bn.br_copy(a, &ylo, &mid)) or (not bn.br_copy(a, &yhi, &mid)) then
+					return 0, false
+				end
+			elseif (smy * sylo) < 0 then
+				if not bn.br_copy(a, &yhi, &mid) then
+					return 0, false
+				end
+			else
+				if not bn.br_copy(a, &ylo, &mid) then
+					return 0, false
+				end
+				sylo = smy
+			end
+		end
+	end
+	return 0, false
+end
+
+// Isolate ALL distinct real roots of `p` in strictly increasing order into `out_ptr / out_len / out_cap`.
+export function sturm_isolate_roots(
+	a: *seg.SegAlloc,
+	p: *const abi.UPoly,
+	out_ptr: **u8,
+	out_len: *u32,
+	out_cap: *u32
+): bool
+	if p.*.len <= 1 then
+		return true
+	end
+	local seq: SturmSeq
+	if not _sturm_build(a, &seq, p) then
+		_sturm_free(a, &seq)
+		return false
+	end
+	defer _sturm_free(a, &seq)
+
+	local s0 = &(seq.polys as *const abi.UPoly)[0]
+	if s0.*.len <= 1 then
+		return true
+	end
+
+	// Compute strict Cauchy bound B where s0(-B) != 0 and s0(B) != 0
+	local bound: abi.BigRat
+	local neg_b: abi.BigRat
+	local two: abi.BigRat
+	bn.br_init(&bound)
+	bn.br_init(&neg_b)
+	bn.br_init(&two)
+	defer bn.br_free(a, &bound)
+	defer bn.br_free(a, &neg_b)
+	local _t2 = bn.br_set_i64(a, &two, 2, 1)
+	if not up_cauchy_bound(a, &bound, s0) then
+		return false
+	end
+	while true do
+		if not bn.br_copy(a, &neg_b, &bound) then
+			return false
+		end
+		bn.br_neg(&neg_b)
+		local sl, ok1 = up_sign_at_rat(a, s0, &neg_b)
+		local sh, ok2 = up_sign_at_rat(a, s0, &bound)
+		if (not ok1) or (not ok2) then
+			return false
+		end
+		if (sl ~= 0) and (sh ~= 0) then
+			break
+		end
+		if not bn.br_mul(a, &bound, &bound, &two) then
+			return false
+		end
+	end
+
+	local vlo0, okv1 = _sturm_var_at(a, &seq, &neg_b, 0 as *i32)
+	local vhi0, okv2 = _sturm_var_at(a, &seq, &bound, 0 as *i32)
+	if (not okv1) or (not okv2) then
+		return false
+	end
+	if vlo0 <= vhi0 then
+		return true
+	end
+
+	// Iterative bisection stack (LIFO: push right then left => roots emitted strictly ascending!)
+	local stk_ptr: *u8 = 0 as *u8
+	local stk_len: u32 = 0
+	local stk_cap: u32 = 0
+	local sp0, sc0 = _grow_bytes(a, stk_ptr, stk_cap, 1, sizeof(IsoItem))
+	if (sp0 as u64) == 0 then
+		return false
+	end
+	stk_ptr = sp0
+	stk_cap = sc0
+	local stk = stk_ptr as *IsoItem
+	bn.br_init(&stk[0].lo)
+	bn.br_init(&stk[0].hi)
+	if (not bn.br_copy(a, &stk[0].lo, &neg_b)) or (not bn.br_copy(a, &stk[0].hi, &bound)) then
+		bn.br_free(a, &stk[0].lo)
+		bn.br_free(a, &stk[0].hi)
+		seg.seg_free(a, stk_ptr)
+		return false
+	end
+	stk[0].v_lo = vlo0
+	stk[0].v_hi = vhi0
+	stk[0].lo_is_root = 0
+	stk[0].hi_is_root = 0
+	stk_len = 1
+
+	local ok_all = true
+	while (stk_len > 0) and ok_all do
+		stk_len = stk_len - 1
+		stk = stk_ptr as *IsoItem
+		local cur_lo: abi.BigRat
+		local cur_hi: abi.BigRat
+		bn.br_init(&cur_lo)
+		bn.br_init(&cur_hi)
+		local ok_cp = bn.br_copy(a, &cur_lo, &stk[stk_len].lo) and bn.br_copy(a, &cur_hi, &stk[stk_len].hi)
+		local cur_vlo = stk[stk_len].v_lo
+		local cur_vhi = stk[stk_len].v_hi
+		local lo_r = stk[stk_len].lo_is_root
+		local hi_r = stk[stk_len].hi_is_root
+		bn.br_free(a, &stk[stk_len].lo)
+		bn.br_free(a, &stk[stk_len].hi)
+		if not ok_cp then
+			bn.br_free(a, &cur_lo)
+			bn.br_free(a, &cur_hi)
+			ok_all = false
+			break
+		end
+
+		if lo_r == 2 then
+			// Sentinel: emit exact rational root cur_lo immediately (no midpoint/Sturm work!)
+			local np, nc = _grow_bytes(a, out_ptr.*, out_cap.*, out_len.* + 1, sizeof(abi.RealAlg))
+			if (np as u64) == 0 then
+				bn.br_free(a, &cur_lo)
+				bn.br_free(a, &cur_hi)
+				ok_all = false
+				break
+			end
+			out_ptr.* = np
+			out_cap.* = nc
+			local arr = np as *abi.RealAlg
+			local idx = out_len.*
+			ra_init(&arr[idx])
+			if not ra_set_rat(a, &arr[idx], &cur_lo) then
+				ra_free(a, &arr[idx])
+				bn.br_free(a, &cur_lo)
+				bn.br_free(a, &cur_hi)
+				ok_all = false
+				break
+			end
+			out_len.* = idx + 1
+			bn.br_free(a, &cur_lo)
+			bn.br_free(a, &cur_hi)
+			continue
+		end
+
+		if cur_vlo <= cur_vhi then
+			bn.br_free(a, &cur_lo)
+			bn.br_free(a, &cur_hi)
+			continue
+		end
+		local cnt = cur_vlo - cur_vhi
+		if (cnt == 1) and (lo_r == 0) and (hi_r == 0) then
+			// Exact isolated irrational/rational root in open (cur_lo, cur_hi) with s0(cur_lo)*s0(cur_hi) < 0!
+			local np, nc = _grow_bytes(a, out_ptr.*, out_cap.*, out_len.* + 1, sizeof(abi.RealAlg))
+			if (np as u64) == 0 then
+				bn.br_free(a, &cur_lo)
+				bn.br_free(a, &cur_hi)
+				ok_all = false
+				break
+			end
+			out_ptr.* = np
+			out_cap.* = nc
+			local arr = np as *abi.RealAlg
+			local idx = out_len.*
+			ra_init(&arr[idx])
+			arr[idx].is_rat = 0
+			if (not up_copy(a, ra_poly(&arr[idx]), s0)) or (not bn.br_copy(a, ra_lo(&arr[idx]), &cur_lo)) or (not bn.br_copy(a, ra_hi(&arr[idx]), &cur_hi)) then
+				ra_free(a, &arr[idx])
+				bn.br_free(a, &cur_lo)
+				bn.br_free(a, &cur_hi)
+				ok_all = false
+				break
+			end
+			out_len.* = idx + 1
+			bn.br_free(a, &cur_lo)
+			bn.br_free(a, &cur_hi)
+			continue
+		end
+
+		// Bisect at midpoint mid = (cur_lo + cur_hi) / 2
+		local mid: abi.BigRat
+		bn.br_init(&mid)
+		if (not bn.br_add(a, &mid, &cur_lo, &cur_hi)) or (not bn.br_div(a, &mid, &mid, &two)) then
+			bn.br_free(a, &mid)
+			bn.br_free(a, &cur_lo)
+			bn.br_free(a, &cur_hi)
+			ok_all = false
+			break
+		end
+		local smid: i32 = 0
+		local vmid, okm = _sturm_var_at(a, &seq, &mid, &smid)
+		if not okm then
+			bn.br_free(a, &mid)
+			bn.br_free(a, &cur_lo)
+			bn.br_free(a, &cur_hi)
+			ok_all = false
+			break
+		end
+		local v_left_mid = vmid
+		local mid_r: u32 = 0
+		if smid == 0 then
+			v_left_mid = vmid + 1
+			mid_r = 1
+		end
+
+		// Push in reverse order so LIFO pops strictly ascending: right, exact-root sentinel, left!
+		local need_push: u32 = 0
+		if vmid > cur_vhi then
+			need_push = need_push + 1
+		end
+		if smid == 0 then
+			need_push = need_push + 1
+		end
+		if cur_vlo > v_left_mid then
+			need_push = need_push + 1
+		end
+		if need_push > 0 then
+			local np, nc = _grow_bytes(a, stk_ptr, stk_cap, stk_len + need_push, sizeof(IsoItem))
+			if (np as u64) == 0 then
+				bn.br_free(a, &mid)
+				bn.br_free(a, &cur_lo)
+				bn.br_free(a, &cur_hi)
+				ok_all = false
+				break
+			end
+			stk_ptr = np
+			stk_cap = nc
+			stk = stk_ptr as *IsoItem
+			if vmid > cur_vhi then
+				bn.br_init(&stk[stk_len].lo)
+				bn.br_init(&stk[stk_len].hi)
+				if (not bn.br_copy(a, &stk[stk_len].lo, &mid)) or (not bn.br_copy(a, &stk[stk_len].hi, &cur_hi)) then
+					bn.br_free(a, &stk[stk_len].lo)
+					bn.br_free(a, &stk[stk_len].hi)
+					ok_all = false
+				else
+					stk[stk_len].v_lo = vmid
+					stk[stk_len].v_hi = cur_vhi
+					stk[stk_len].lo_is_root = mid_r
+					stk[stk_len].hi_is_root = hi_r
+					stk_len = stk_len + 1
+				end
+			end
+			if ok_all and (smid == 0) then
+				bn.br_init(&stk[stk_len].lo)
+				bn.br_init(&stk[stk_len].hi)
+				if (not bn.br_copy(a, &stk[stk_len].lo, &mid)) or (not bn.br_copy(a, &stk[stk_len].hi, &mid)) then
+					bn.br_free(a, &stk[stk_len].lo)
+					bn.br_free(a, &stk[stk_len].hi)
+					ok_all = false
+				else
+					stk[stk_len].v_lo = 1
+					stk[stk_len].v_hi = 0
+					stk[stk_len].lo_is_root = 2 // sentinel for exact rational root!
+					stk[stk_len].hi_is_root = 2
+					stk_len = stk_len + 1
+				end
+			end
+			if ok_all and (cur_vlo > v_left_mid) then
+				bn.br_init(&stk[stk_len].lo)
+				bn.br_init(&stk[stk_len].hi)
+				if (not bn.br_copy(a, &stk[stk_len].lo, &cur_lo)) or (not bn.br_copy(a, &stk[stk_len].hi, &mid)) then
+					bn.br_free(a, &stk[stk_len].lo)
+					bn.br_free(a, &stk[stk_len].hi)
+					ok_all = false
+				else
+					stk[stk_len].v_lo = cur_vlo
+					stk[stk_len].v_hi = v_left_mid
+					stk[stk_len].lo_is_root = lo_r
+					stk[stk_len].hi_is_root = mid_r
+					stk_len = stk_len + 1
+				end
+			end
+		end
+		bn.br_free(a, &mid)
+		bn.br_free(a, &cur_lo)
+		bn.br_free(a, &cur_hi)
+	end
+
+	// Cleanup any remaining items on stack (on error)
+	stk = stk_ptr as *IsoItem
+	local si: u32 = 0
+	while si < stk_len do
+		bn.br_free(a, &stk[si].lo)
+		bn.br_free(a, &stk[si].hi)
+		si = si + 1
+	end
+	seg.seg_free(a, stk_ptr)
+	return ok_all
+end
+
+// ============================================================================
+// Complete Univariate QF_NRA Solver & Independent RealAlg AST Verifier
+// ============================================================================
+
+// Format a RealAlg in SMT-LIB 2.6 syntax:
+//   - Rational: exact `n.0` / `(/ p.0 q.0)`
+//   - Irrational: Z3-compatible `(root-obj (+ (* c_d (^ x d)) ... c_0) k)` or decimal/interval fallback
+export function ra_fmt_smt2(a: *seg.SegAlloc, alpha: *const abi.RealAlg, out: *abi.OutBuf): bool
+	if alpha.*.is_rat ~= 0 then
+		return bn.br_fmt_smt2(a, ra_lo_c(alpha), false, out)
+	end
+	// Compute 1-based root index k of alpha among all real roots of alpha.poly!
+	local p = ra_poly_c(alpha)
+	local roots_ptr: *u8 = 0 as *u8
+	local roots_len: u32 = 0
+	local roots_cap: u32 = 0
+	local k_idx: u32 = 0
+	local found_k = false
+	if sturm_isolate_roots(a, p, &roots_ptr, &roots_len, &roots_cap) then
+		local rarr = roots_ptr as *const abi.RealAlg
+		local i: u32 = 0
+		while i < roots_len do
+			local c, ok = ra_cmp(a, &rarr[i], alpha)
+			if ok and (c == 0) then
+				k_idx = i + 1
+				found_k = true
+				break
+			end
+			i = i + 1
+		end
+	end
+	if (roots_ptr as u64) ~= 0 then
+		local rarr_m = roots_ptr as *abi.RealAlg
+		local i: u32 = 0
+		while i < roots_len do
+			ra_free(a, &rarr_m[i])
+			i = i + 1
+		end
+		seg.seg_free(a, roots_ptr)
+	end
+	if not found_k then
+		return false
+	end
+
+	// Format `(root-obj (+ (* c_d (^ x d)) ... c_0) k)`
+	local s_ro = "(root-obj (+ "
+	local s_mul = "(* "
+	local s_pow = "(^ x "
+	if not hsh.out_cstr(out, &s_ro[0]) then
+		return false
+	end
+	local pc = p.*.coeffs as *const abi.BigRat
+	local first = true
+	local d = p.*.len
+	while d > 0 do
+		d = d - 1
+		if not bn.br_is_zero(&pc[d]) then
+			if not first then
+				if not hsh.out_byte(out, 32) then
+					return false
+				end
+			end
+			first = false
+			if d == 0 then
+				if not bn.br_fmt_smt2(a, &pc[0], false, out) then
+					return false
+				end
+			elseif d == 1 then
+				if not (hsh.out_cstr(out, &s_mul[0]) and bn.br_fmt_smt2(a, &pc[1], false, out)) then
+					return false
+				end
+				local s_x = " x)"
+				if not hsh.out_cstr(out, &s_x[0]) then
+					return false
+				end
+			else
+				if not (hsh.out_cstr(out, &s_mul[0]) and bn.br_fmt_smt2(a, &pc[d], false, out) and hsh.out_byte(out, 32) and hsh.out_cstr(out, &s_pow[0]) and hsh.out_u64(out, d as u64)) then
+					return false
+				end
+				local s_cc = "))"
+				if not hsh.out_cstr(out, &s_cc[0]) then
+					return false
+				end
+			end
+		end
+	end
+	local s_end = ") "
+	return hsh.out_cstr(out, &s_end[0]) and hsh.out_u64(out, k_idx as u64) and hsh.out_byte(out, 41)
+end
+
+// Convert an arithmetic AST term over at most ONE Real variable `x_tid` into an exact UPoly!
+function _ast_to_upoly(actx: *const abi.AstContext, root: u32, x_tid: u32, out: *abi.UPoly, a: *seg.SegAlloc): bool
+	local n_terms = actx.*.terms_len
+	if root >= n_terms then
+		return false
+	end
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+
+	local memo_ptr = seg.seg_alloc(a, (n_terms as usize) * sizeof(abi.UPoly))
+	local has_ptr = seg.seg_alloc(a, n_terms as usize)
+	local stk_ptr = seg.seg_alloc(a, 64 * sizeof(AstPolyFrame))
+	if ((memo_ptr as u64) == 0) or ((has_ptr as u64) == 0) or ((stk_ptr as u64) == 0) then
+		seg.seg_free(a, memo_ptr)
+		seg.seg_free(a, has_ptr)
+		seg.seg_free(a, stk_ptr)
+		return false
+	end
+	_zero(has_ptr, n_terms as usize)
+	local memo = memo_ptr as *abi.UPoly
+	local has = has_ptr as *u8
+	local stk_cap: u32 = 64
+	local stk_len: u32 = 1
+	local stk = stk_ptr as *AstPolyFrame
+	stk[0].tid = root
+	stk[0].stage = 0
+
+	local ok_all = true
+	while (stk_len > 0) and ok_all do
+		stk_len = stk_len - 1
+		stk = stk_ptr as *AstPolyFrame
+		local tid = stk[stk_len].tid
+		local stage = stk[stk_len].stage
+		if has[tid] ~= 0 then
+			continue
+		end
+		local nd = terms[tid]
+		if stage == 0 then
+			if (nd.kind == abi.EXPR_NUMERAL) or (nd.kind == abi.EXPR_DECIMAL) then
+				up_init(&memo[tid])
+				local r: abi.BigRat
+				bn.br_init(&r)
+				local sptr, slen = ast.sym_bytes(actx, nd.sym)
+				if bn.br_parse_dec(a, &r, sptr, slen) and up_set_const(a, &memo[tid], &r) then
+					has[tid] = 1
+				else
+					up_free(a, &memo[tid])
+					ok_all = false
+				end
+				bn.br_free(a, &r)
+				continue
+			elseif nd.kind == abi.EXPR_CONST then
+				if tid ~= x_tid then
+					ok_all = false
+					break
+				end
+				up_init(&memo[tid])
+				if up_set_x(a, &memo[tid]) then
+					has[tid] = 1
+				else
+					up_free(a, &memo[tid])
+					ok_all = false
+				end
+				continue
+			elseif nd.kind == abi.EXPR_APPLY then
+				local op = nd.aux
+				if (op == abi.ARITH_OP_ADD) or (op == abi.ARITH_OP_SUB) or (op == abi.ARITH_OP_NEG) or (op == abi.ARITH_OP_MUL) or (op == abi.ARITH_OP_RDIV) or (op == abi.ARITH_OP_TO_REAL) then
+					local np, nc = _grow_bytes(a, stk_ptr, stk_cap, stk_len + 1 + nd.args_len, sizeof(AstPolyFrame))
+					if (np as u64) == 0 then
+						ok_all = false
+						break
+					end
+					stk_ptr = np
+					stk_cap = nc
+					stk = stk_ptr as *AstPolyFrame
+					stk[stk_len].tid = tid
+					stk[stk_len].stage = 1
+					stk_len = stk_len + 1
+					local k: u32 = 0
+					while k < nd.args_len do
+						local cid = targs[nd.args_off + k]
+						if has[cid] == 0 then
+							stk[stk_len].tid = cid
+							stk[stk_len].stage = 0
+							stk_len = stk_len + 1
+						end
+						k = k + 1
+					end
+					continue
+				else
+					ok_all = false
+					break
+				end
+			else
+				ok_all = false
+				break
+			end
+		end
+
+		// stage == 1
+		up_init(&memo[tid])
+		local op = nd.aux
+		if op == abi.ARITH_OP_TO_REAL then
+			ok_all = up_copy(a, &memo[tid], &memo[targs[nd.args_off]])
+		elseif op == abi.ARITH_OP_NEG then
+			ok_all = up_copy(a, &memo[tid], &memo[targs[nd.args_off]])
+			if ok_all then
+				up_neg(a, &memo[tid])
+			end
+		elseif op == abi.ARITH_OP_ADD then
+			ok_all = up_add(a, &memo[tid], &memo[targs[nd.args_off]], &memo[targs[nd.args_off + 1]])
+		elseif op == abi.ARITH_OP_SUB then
+			ok_all = up_sub(a, &memo[tid], &memo[targs[nd.args_off]], &memo[targs[nd.args_off + 1]])
+		elseif op == abi.ARITH_OP_MUL then
+			ok_all = up_mul(a, &memo[tid], &memo[targs[nd.args_off]], &memo[targs[nd.args_off + 1]])
+		elseif op == abi.ARITH_OP_RDIV then
+			local denom = &memo[targs[nd.args_off + 1]]
+			if denom.*.len == 1 then
+				local dc = denom.*.coeffs as *const abi.BigRat
+				local one: abi.BigRat
+				local inv: abi.BigRat
+				bn.br_init(&one)
+				bn.br_init(&inv)
+				local _o = bn.br_set_i64(a, &one, 1, 1)
+				if bn.br_div(a, &inv, &one, &dc[0]) then
+					ok_all = up_scale(a, &memo[tid], &memo[targs[nd.args_off]], &inv)
+				else
+					ok_all = false
+				end
+				bn.br_free(a, &inv)
+			else
+				ok_all = false
+			end
+		else
+			ok_all = false
+		end
+		has[tid] = 1
+	end
+
+	if ok_all and (has[root] ~= 0) then
+		ok_all = up_copy(a, out, &memo[root])
+	end
+
+	local mi: u32 = 0
+	while mi < n_terms do
+		if has[mi] ~= 0 then
+			up_free(a, &memo[mi])
+		end
+		mi = mi + 1
+	end
+	seg.seg_free(a, memo_ptr)
+	seg.seg_free(a, has_ptr)
+	seg.seg_free(a, stk_ptr)
+	return ok_all
+end
+
+// Scan assertions to verify strictly univariate QF_NRA (0 Bool consts, <= 1 Real const `x_tid`, 0 Int vars/ops, 0 arith ITE).
+// Also collects all distinct polynomial difference terms P(x) from every comparison/equality atom!
+function _collect_univar_polys(
+	actx: *const abi.AstContext,
+	asserts: *const u32,
+	asserts_len: u32,
+	info: *UnivarInfo,
+	a: *seg.SegAlloc
+): bool
+	local n_terms = actx.*.terms_len
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local sorts = actx.*.sorts as *const abi.SortNode
+	local bs = actx.*.bool_sort
+
+	local vis_ptr = seg.seg_alloc(a, n_terms as usize)
+	local stk_ptr = seg.seg_alloc(a, 64 * 4)
+	if ((vis_ptr as u64) == 0) or ((stk_ptr as u64) == 0) then
+		seg.seg_free(a, vis_ptr)
+		seg.seg_free(a, stk_ptr)
+		return false
+	end
+	defer seg.seg_free(a, vis_ptr)
+	defer seg.seg_free(a, stk_ptr)
+	_zero(vis_ptr, n_terms as usize)
+	local vis = vis_ptr as *u8
+	local stk_cap: u32 = 64
+	local stk_len: u32 = 0
+
+	// First pass: verify structure & find unique Real EXPR_CONST x_tid
+	local x_tid: u32 = abi.ID_NONE
+	local ai: u32 = 0
+	while ai < asserts_len do
+		local np, nc = _grow_bytes(a, stk_ptr, stk_cap, stk_len + 1, 4)
+		if (np as u64) == 0 then
+			return false
+		end
+		stk_ptr = np
+		stk_cap = nc
+		local stk = stk_ptr as *u32
+		stk[stk_len] = asserts[ai]
+		stk_len = stk_len + 1
+		ai = ai + 1
+	end
+
+	local atom_ptr: *u8 = 0 as *u8
+	local atom_len: u32 = 0
+	local atom_cap: u32 = 0
+	defer seg.seg_free(a, atom_ptr)
+
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		local stk = stk_ptr as *u32
+		local tid = stk[stk_len]
+		if (tid >= n_terms) or (vis[tid] ~= 0) then
+			continue
+		end
+		vis[tid] = 1
+		local nd = terms[tid]
+		local sk = sorts[nd.sort].kind
+		if (sk ~= abi.SORT_BOOL) and (sk ~= abi.SORT_REAL) and (sk ~= abi.SORT_INT) then
+			return false
+		end
+		if nd.kind == abi.EXPR_CONST then
+			if sk == abi.SORT_REAL then
+				if (x_tid ~= abi.ID_NONE) and (x_tid ~= tid) then
+					return false // > 1 Real variable
+				end
+				x_tid = tid
+			else
+				return false // Bool or Int constant: leave to Tier 1 / fail closed
+			end
+		elseif (nd.kind == abi.EXPR_ITE) and (sk ~= abi.SORT_BOOL) then
+			return false // arithmetic ITE: defer
+		elseif (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.ARITH_OP_IDIV) or (nd.aux == abi.ARITH_OP_MOD) or (nd.aux == abi.ARITH_OP_ABS) or (nd.aux == abi.ARITH_OP_TO_INT) or (nd.aux == abi.ARITH_OP_IS_INT) or (nd.aux == abi.ARITH_OP_DIVISIBLE)) then
+			return false
+		end
+
+		// Record polynomial comparison / equality atoms
+		if nd.sort == bs then
+			local is_pa = false
+			if (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.ARITH_OP_LT) or (nd.aux == abi.ARITH_OP_LE) or (nd.aux == abi.ARITH_OP_GT) or (nd.aux == abi.ARITH_OP_GE)) then
+				is_pa = true
+			elseif ((nd.kind == abi.EXPR_EQ) or (nd.kind == abi.EXPR_DISTINCT)) and (nd.args_len >= 2) and (terms[targs[nd.args_off]].sort ~= bs) then
+				is_pa = true
+			end
+			if is_pa then
+				local ap, ac = _grow_bytes(a, atom_ptr, atom_cap, atom_len + 1, 4)
+				if (ap as u64) == 0 then
+					return false
+				end
+				atom_ptr = ap
+				atom_cap = ac
+				local aw = ap as *u32
+				aw[atom_len] = tid
+				atom_len = atom_len + 1
+			end
+		end
+
+		if nd.args_len > 0 then
+			local np, nc = _grow_bytes(a, stk_ptr, stk_cap, stk_len + nd.args_len, 4)
+			if (np as u64) == 0 then
+				return false
+			end
+			stk_ptr = np
+			stk_cap = nc
+			stk = stk_ptr as *u32
+			local k: u32 = 0
+			while k < nd.args_len do
+				stk[stk_len] = targs[nd.args_off + k]
+				stk_len = stk_len + 1
+				k = k + 1
+			end
+		end
+	end
+
+	info.*.x_tid = x_tid
+	local polys_cap: u32 = 0
+	local atoms = atom_ptr as *const u32
+	local k: u32 = 0
+	while k < atom_len do
+		local nd = terms[atoms[k]]
+		local pi: u32 = 0
+		while pi < nd.args_len do
+			local pj: u32 = pi + 1
+			while pj < nd.args_len do
+				local pa: abi.UPoly
+				local pb: abi.UPoly
+				local diff: abi.UPoly
+				up_init(&pa)
+				up_init(&pb)
+				up_init(&diff)
+				local ok = _ast_to_upoly(actx, targs[nd.args_off + pi], x_tid, &pa, a) and _ast_to_upoly(actx, targs[nd.args_off + pj], x_tid, &pb, a) and up_sub(a, &diff, &pa, &pb)
+				up_free(a, &pa)
+				up_free(a, &pb)
+				if not ok then
+					up_free(a, &diff)
+					return false
+				end
+				if diff.len > 1 then
+					local np, nc = _grow_bytes(a, info.*.polys_ptr as *u8, polys_cap, info.*.polys_len + 1, sizeof(abi.UPoly))
+					if (np as u64) == 0 then
+						up_free(a, &diff)
+						return false
+					end
+					info.*.polys_ptr = np as u64
+					polys_cap = nc
+					local pw = np as *abi.UPoly
+					local idx = info.*.polys_len
+					up_init(&pw[idx])
+					if not up_copy(a, &pw[idx], &diff) then
+						up_free(a, &pw[idx])
+						up_free(a, &diff)
+						return false
+					end
+					info.*.polys_len = idx + 1
+				end
+				up_free(a, &diff)
+				pj = pj + 1
+			end
+			pi = pi + 1
+		end
+		k = k + 1
+	end
+	return true
+end
+
+// Evaluate a univariate Real AST term at exact RealAlg `alpha` into `out_rat` when the result is rational
+// (exact for any rational alpha, AND reduces p(alpha) mod alpha.poly for irrational alpha, e.g. x^2 at sqrt(2) -> 2.0!).
+export function eval_univar_rat_at(
+	actx: *const abi.AstContext,
+	root: u32,
+	x_tid: u32,
+	alpha: *const abi.RealAlg,
+	out_rat: *abi.BigRat,
+	a: *seg.SegAlloc
+): bool
+	local p: abi.UPoly
+	up_init(&p)
+	defer up_free(a, &p)
+	if not _ast_to_upoly(actx, root, x_tid, &p, a) then
+		return false
+	end
+	if alpha.*.is_rat ~= 0 then
+		return up_eval_rat(a, out_rat, &p, ra_lo_c(alpha))
+	end
+	local rem: abi.UPoly
+	up_init(&rem)
+	defer up_free(a, &rem)
+	if not up_divmod(a, 0 as *abi.UPoly, &rem, &p, ra_poly_c(alpha)) then
+		return false
+	end
+	if rem.len == 0 then
+		bn.br_set_zero(out_rat)
+		return true
+	elseif rem.len == 1 then
+		local rc = rem.coeffs as *const abi.BigRat
+		return bn.br_copy(a, out_rat, &rc[0])
+	end
+	return false
+end
+
+// Independent direct AST evaluator of a univariate QF_NRA Bool term at exact RealAlg `alpha`!
+export function eval_univar_bool_at(actx: *const abi.AstContext, root: u32, x_tid: u32, alpha: *const abi.RealAlg, a: *seg.SegAlloc): (u32, bool)
+	local n_terms = actx.*.terms_len
+	if root >= n_terms then
+		return 0, false
+	end
+	local terms = actx.*.terms as *const abi.TermNode
+	local targs = actx.*.term_args as *const u32
+	local bs = actx.*.bool_sort
+
+	local memo_ptr = seg.seg_alloc(a, n_terms as usize)
+	local stk_ptr = seg.seg_alloc(a, 64 * sizeof(AstPolyFrame))
+	if ((memo_ptr as u64) == 0) or ((stk_ptr as u64) == 0) then
+		seg.seg_free(a, memo_ptr)
+		seg.seg_free(a, stk_ptr)
+		return 0, false
+	end
+	defer seg.seg_free(a, memo_ptr)
+	defer seg.seg_free(a, stk_ptr)
+	// memo: 0 = unvisited, 1 = false, 2 = true
+	_zero(memo_ptr, n_terms as usize)
+	local memo = memo_ptr as *u8
+	local stk_cap: u32 = 64
+	local stk_len: u32 = 1
+	local stk = stk_ptr as *AstPolyFrame
+	stk[0].tid = root
+	stk[0].stage = 0
+
+	while stk_len > 0 do
+		stk_len = stk_len - 1
+		stk = stk_ptr as *AstPolyFrame
+		local tid = stk[stk_len].tid
+		local stage = stk[stk_len].stage
+		if memo[tid] ~= 0 then
+			continue
+		end
+		local nd = terms[tid]
+		if nd.sort ~= bs then
+			return 0, false
+		end
+		if stage == 0 then
+			if nd.kind == abi.EXPR_TRUE then
+				memo[tid] = 2
+				continue
+			elseif nd.kind == abi.EXPR_FALSE then
+				memo[tid] = 1
+				continue
+			elseif (nd.kind == abi.EXPR_APPLY) and ((nd.aux == abi.ARITH_OP_LT) or (nd.aux == abi.ARITH_OP_LE) or (nd.aux == abi.ARITH_OP_GT) or (nd.aux == abi.ARITH_OP_GE)) then
+				local pa: abi.UPoly
+				local pb: abi.UPoly
+				local diff: abi.UPoly
+				up_init(&pa)
+				up_init(&pb)
+				up_init(&diff)
+				local ok = _ast_to_upoly(actx, targs[nd.args_off], x_tid, &pa, a) and _ast_to_upoly(actx, targs[nd.args_off + 1], x_tid, &pb, a) and up_sub(a, &diff, &pa, &pb)
+				up_free(a, &pa)
+				up_free(a, &pb)
+				if not ok then
+					up_free(a, &diff)
+					return 0, false
+				end
+				local sg, oks = ra_eval_poly_sign(a, &diff, alpha)
+				up_free(a, &diff)
+				if not oks then
+					return 0, false
+				end
+				local res_b = false
+				if nd.aux == abi.ARITH_OP_LT then
+					res_b = sg < 0
+				elseif nd.aux == abi.ARITH_OP_LE then
+					res_b = sg <= 0
+				elseif nd.aux == abi.ARITH_OP_GT then
+					res_b = sg > 0
+				else
+					res_b = sg >= 0
+				end
+				if res_b then
+					memo[tid] = 2
+				else
+					memo[tid] = 1
+				end
+				continue
+			elseif ((nd.kind == abi.EXPR_EQ) or (nd.kind == abi.EXPR_DISTINCT)) and (nd.args_len >= 2) and (terms[targs[nd.args_off]].sort ~= bs) then
+				local res_b = true
+				if nd.kind == abi.EXPR_EQ then
+					local k: u32 = 0
+					while (k + 1) < nd.args_len do
+						local pa: abi.UPoly
+						local pb: abi.UPoly
+						local diff: abi.UPoly
+						up_init(&pa)
+						up_init(&pb)
+						up_init(&diff)
+						local ok = _ast_to_upoly(actx, targs[nd.args_off + k], x_tid, &pa, a) and _ast_to_upoly(actx, targs[nd.args_off + k + 1], x_tid, &pb, a) and up_sub(a, &diff, &pa, &pb)
+						up_free(a, &pa)
+						up_free(a, &pb)
+						if not ok then
+							up_free(a, &diff)
+							return 0, false
+						end
+						local sg, oks = ra_eval_poly_sign(a, &diff, alpha)
+						up_free(a, &diff)
+						if not oks then
+							return 0, false
+						end
+						if sg ~= 0 then
+							res_b = false
+							break
+						end
+						k = k + 1
+					end
+				else
+					local pi: u32 = 0
+					while (pi < nd.args_len) and res_b do
+						local pj = pi + 1
+						while pj < nd.args_len do
+							local pa: abi.UPoly
+							local pb: abi.UPoly
+							local diff: abi.UPoly
+							up_init(&pa)
+							up_init(&pb)
+							up_init(&diff)
+							local ok = _ast_to_upoly(actx, targs[nd.args_off + pi], x_tid, &pa, a) and _ast_to_upoly(actx, targs[nd.args_off + pj], x_tid, &pb, a) and up_sub(a, &diff, &pa, &pb)
+							up_free(a, &pa)
+							up_free(a, &pb)
+							if not ok then
+								up_free(a, &diff)
+								return 0, false
+							end
+							local sg, oks = ra_eval_poly_sign(a, &diff, alpha)
+							up_free(a, &diff)
+							if not oks then
+								return 0, false
+							end
+							if sg == 0 then
+								res_b = false
+								break
+							end
+							pj = pj + 1
+						end
+						pi = pi + 1
+					end
+				end
+				if res_b then
+					memo[tid] = 2
+				else
+					memo[tid] = 1
+				end
+				continue
+			else
+				// Boolean connective: push children
+				local np, nc = _grow_bytes(a, stk_ptr, stk_cap, stk_len + 1 + nd.args_len, sizeof(AstPolyFrame))
+				if (np as u64) == 0 then
+					return 0, false
+				end
+				stk_ptr = np
+				stk_cap = nc
+				stk = stk_ptr as *AstPolyFrame
+				stk[stk_len].tid = tid
+				stk[stk_len].stage = 1
+				stk_len = stk_len + 1
+				local k: u32 = 0
+				while k < nd.args_len do
+					local cid = targs[nd.args_off + k]
+					if memo[cid] == 0 then
+						stk[stk_len].tid = cid
+						stk[stk_len].stage = 0
+						stk_len = stk_len + 1
+					end
+					k = k + 1
+				end
+				continue
+			end
+		end
+
+		// stage == 1: Boolean connective
+		local rb = false
+		if nd.kind == abi.EXPR_NOT then
+			rb = memo[targs[nd.args_off]] == 1
+		elseif nd.kind == abi.EXPR_AND then
+			rb = true
+			local k: u32 = 0
+			while k < nd.args_len do
+				if memo[targs[nd.args_off + k]] ~= 2 then
+					rb = false
+					break
+				end
+				k = k + 1
+			end
+		elseif nd.kind == abi.EXPR_OR then
+			rb = false
+			local k: u32 = 0
+			while k < nd.args_len do
+				if memo[targs[nd.args_off + k]] == 2 then
+					rb = true
+					break
+				end
+				k = k + 1
+			end
+		elseif nd.kind == abi.EXPR_XOR then
+			local acc: u32 = 0
+			local k: u32 = 0
+			while k < nd.args_len do
+				if memo[targs[nd.args_off + k]] == 2 then
+					acc = acc ^ 1
+				end
+				k = k + 1
+			end
+			rb = acc == 1
+		elseif nd.kind == abi.EXPR_IMPLIES then
+			// Right-associative: a0 => (a1 => ... => an)
+			local cur = memo[targs[nd.args_off + nd.args_len - 1]] == 2
+			local k = nd.args_len - 1
+			while k > 0 do
+				k = k - 1
+				local lhs_b = memo[targs[nd.args_off + k]] == 2
+				cur = (not lhs_b) or cur
+			end
+			rb = cur
+		elseif nd.kind == abi.EXPR_ITE then
+			if memo[targs[nd.args_off]] == 2 then
+				rb = memo[targs[nd.args_off + 1]] == 2
+			else
+				rb = memo[targs[nd.args_off + 2]] == 2
+			end
+		elseif nd.kind == abi.EXPR_EQ then
+			rb = true
+			local v0 = memo[targs[nd.args_off]]
+			local k: u32 = 1
+			while k < nd.args_len do
+				if memo[targs[nd.args_off + k]] ~= v0 then
+					rb = false
+					break
+				end
+				k = k + 1
+			end
+		elseif nd.kind == abi.EXPR_DISTINCT then
+			if nd.args_len == 2 then
+				rb = memo[targs[nd.args_off]] ~= memo[targs[nd.args_off + 1]]
+			else
+				rb = false // >= 3 Bool args can never all be pairwise distinct!
+			end
+		else
+			return 0, false
+		end
+		if rb then
+			memo[tid] = 2
+		else
+			memo[tid] = 1
+		end
+	end
+
+	if memo[root] == 2 then
+		return 1, true
+	elseif memo[root] == 1 then
+		return 0, true
+	end
+	return 0, false
+end
+
+// Complete 1D CAD Decision Procedure for Univariate QF_NRA!
+// Returns:
+//   - abi.STATUS_SAT (writes certified x_tid & exact RealAlg witness into out_x_tid, out_val!)
+//   - abi.STATUS_UNSAT (mathematically complete over R!)
+//   - abi.STATUS_UNKNOWN (not univariate QF_NRA or resource error)
+export function solve_univariate_nra(
+	actx: *const abi.AstContext,
+	asserts: *const u32,
+	asserts_len: u32,
+	out_x_tid: *u32,
+	out_val: *abi.RealAlg,
+	a: *seg.SegAlloc
+): u64
+	local uinfo: UnivarInfo
+	uinfo.x_tid = abi.ID_NONE
+	uinfo.polys_len = 0
+	uinfo.polys_ptr = 0
+	if not _collect_univar_polys(actx, asserts, asserts_len, &uinfo, a) then
+		if uinfo.polys_ptr ~= 0 then
+			local ps = uinfo.polys_ptr as *abi.UPoly
+			local i: u32 = 0
+			while i < uinfo.polys_len do
+				up_free(a, &ps[i])
+				i = i + 1
+			end
+			seg.seg_free(a, uinfo.polys_ptr as *u8)
+		end
+		return abi.STATUS_UNKNOWN
+	end
+	local x_tid = uinfo.x_tid
+	local polys_ptr = uinfo.polys_ptr as *u8
+	local polys_len = uinfo.polys_len
+
+	// Isolate ALL real roots of all collected polynomials
+	local roots_ptr: *u8 = 0 as *u8
+	local roots_len: u32 = 0
+	local roots_cap: u32 = 0
+	local ok_iso = true
+	local ps = polys_ptr as *abi.UPoly
+	local pi: u32 = 0
+	while pi < polys_len do
+		if ok_iso then
+			if not sturm_isolate_roots(a, &ps[pi], &roots_ptr, &roots_len, &roots_cap) then
+				ok_iso = false
+			end
+		end
+		up_free(a, &ps[pi])
+		pi = pi + 1
+	end
+	seg.seg_free(a, polys_ptr)
+	if not ok_iso then
+		if (roots_ptr as u64) ~= 0 then
+			local ra = roots_ptr as *abi.RealAlg
+			local i: u32 = 0
+			while i < roots_len do
+				ra_free(a, &ra[i])
+				i = i + 1
+			end
+			seg.seg_free(a, roots_ptr)
+		end
+		return abi.STATUS_UNKNOWN
+	end
+
+	// Sort & deduplicate isolated roots via insertion sort using exact ra_cmp!
+	local ra = roots_ptr as *abi.RealAlg
+	local i: u32 = 1
+	while i < roots_len do
+		local key: abi.RealAlg
+		ra_init(&key)
+		if not ra_copy(a, &key, &ra[i]) then
+			ra_free(a, &key)
+			ok_iso = false
+			break
+		end
+		local j: i64 = (i as i64) - 1
+		while j >= 0 do
+			local c, okc = ra_cmp(a, &ra[j as u32], &key)
+			if not okc then
+				ok_iso = false
+				break
+			end
+			if c > 0 then
+				if not ra_copy(a, &ra[(j as u32) + 1], &ra[j as u32]) then
+					ok_iso = false
+					break
+				end
+				j = j - 1
+			else
+				break
+			end
+		end
+		if ok_iso then
+			if not ra_copy(a, &ra[(j + 1) as u32], &key) then
+				ok_iso = false
+			end
+		end
+		ra_free(a, &key)
+		if not ok_iso then
+			break
+		end
+		i = i + 1
+	end
+
+	// Deduplicate sorted roots
+	local uniq_len: u32 = 0
+	if ok_iso and (roots_len > 0) then
+		uniq_len = 1
+		i = 1
+		while i < roots_len do
+			local c, okc = ra_cmp(a, &ra[uniq_len - 1], &ra[i])
+			if not okc then
+				ok_iso = false
+				break
+			end
+			if c ~= 0 then
+				if uniq_len ~= i then
+					if not ra_copy(a, &ra[uniq_len], &ra[i]) then
+						ok_iso = false
+						break
+					end
+				end
+				uniq_len = uniq_len + 1
+			end
+			i = i + 1
+		end
+	end
+
+	if not ok_iso then
+		i = 0
+		while i < roots_len do
+			ra_free(a, &ra[i])
+			i = i + 1
+		end
+		seg.seg_free(a, roots_ptr)
+		return abi.STATUS_UNKNOWN
+	end
+
+	// Build complete 1D CAD sample points:
+	//   - If uniq_len == 0: [0]
+	//   - Else: [lo(r_0) - 1, r_0, mid(r_0, r_1), r_1, ..., r_{u-1}, hi(r_{u-1}) + 1]
+	// Note: for any two consecutive distinct roots r_k < r_{k+1}, compute an exact rational strictly between them!
+	local samps_ptr: *u8 = 0 as *u8
+	local samps_len: u32 = 0
+	local samps_cap: u32 = 0
+	local one: abi.BigRat
+	local two: abi.BigRat
+	local pt: abi.BigRat
+	bn.br_init(&one)
+	bn.br_init(&two)
+	bn.br_init(&pt)
+	local _o1 = bn.br_set_i64(a, &one, 1, 1)
+	local _o2 = bn.br_set_i64(a, &two, 2, 1)
+
+	local ok_s = true
+	if uniq_len == 0 then
+		local np, nc = _grow_bytes(a, samps_ptr, samps_cap, 1, sizeof(abi.RealAlg))
+		if (np as u64) == 0 then
+			ok_s = false
+		else
+			samps_ptr = np
+			samps_cap = nc
+			local sa = np as *abi.RealAlg
+			ra_init(&sa[0])
+			samps_len = 1
+		end
+	else
+		local total_s = (uniq_len * 2) + 1
+		local np, nc = _grow_bytes(a, samps_ptr, samps_cap, total_s, sizeof(abi.RealAlg))
+		if (np as u64) == 0 then
+			ok_s = false
+		else
+			samps_ptr = np
+			samps_cap = nc
+			local sa = np as *abi.RealAlg
+			// First open interval (-inf, r_0): pick lo(r_0) - 1
+			ra_init(&sa[0])
+			if bn.br_sub(a, &pt, ra_lo_c(&ra[0]), &one) and ra_set_rat(a, &sa[0], &pt) then
+				samps_len = 1
+			else
+				ra_free(a, &sa[0])
+				ok_s = false
+			end
+			local ri: u32 = 0
+			while ok_s and (ri < uniq_len) do
+				// Root r_ri itself
+				ra_init(&sa[samps_len])
+				if ra_copy(a, &sa[samps_len], &ra[ri]) then
+					samps_len = samps_len + 1
+				else
+					ra_free(a, &sa[samps_len])
+					ok_s = false
+					break
+				end
+				if (ri + 1) < uniq_len then
+					// Strict rational sample strictly between r_ri and r_{ri+1}!
+					// Refine r_ri and r_{ri+1} until hi(r_ri) < lo(r_{ri+1}), or hi(r_ri) == lo(r_{ri+1}) (exact rational between open endpoints!)
+					local xlo: abi.BigRat
+					local xhi: abi.BigRat
+					local ylo: abi.BigRat
+					local yhi: abi.BigRat
+					local mid_t: abi.BigRat
+					bn.br_init(&xlo)
+					bn.br_init(&xhi)
+					bn.br_init(&ylo)
+					bn.br_init(&yhi)
+					bn.br_init(&mid_t)
+					local ok_m = bn.br_copy(a, &xlo, ra_lo_c(&ra[ri])) and bn.br_copy(a, &xhi, ra_hi_c(&ra[ri])) and bn.br_copy(a, &ylo, ra_lo_c(&ra[ri + 1])) and bn.br_copy(a, &yhi, ra_hi_c(&ra[ri + 1]))
+					local x_open = ra[ri].is_rat == 0
+					local y_open = ra[ri + 1].is_rat == 0
+					while ok_m do
+						local cmp_g, ok_g = bn.br_cmp(a, &xhi, &ylo)
+						if not ok_g then
+							ok_m = false
+							break
+						end
+						if cmp_g < 0 then
+							ok_m = bn.br_add(a, &pt, &xhi, &ylo) and bn.br_div(a, &pt, &pt, &two)
+							break
+						elseif (cmp_g == 0) and x_open and y_open then
+							ok_m = bn.br_copy(a, &pt, &xhi)
+							break
+						end
+						// Refine whichever side is still an open interval
+						if x_open then
+							local px = ra_poly_c(&ra[ri])
+							local s_l, ok_l = up_sign_at_rat(a, px, &xlo)
+							ok_m = ok_l and bn.br_add(a, &mid_t, &xlo, &xhi) and bn.br_div(a, &mid_t, &mid_t, &two)
+							if ok_m then
+								local s_m, ok_sm = up_sign_at_rat(a, px, &mid_t)
+								if not ok_sm then
+									ok_m = false
+								elseif s_m == 0 then
+									ok_m = bn.br_copy(a, &xlo, &mid_t) and bn.br_copy(a, &xhi, &mid_t)
+									x_open = false
+								elseif (s_m * s_l) < 0 then
+									ok_m = bn.br_copy(a, &xhi, &mid_t)
+								else
+									ok_m = bn.br_copy(a, &xlo, &mid_t)
+								end
+							end
+						end
+						if ok_m and y_open then
+							local py = ra_poly_c(&ra[ri + 1])
+							local s_l, ok_l = up_sign_at_rat(a, py, &ylo)
+							ok_m = ok_l and bn.br_add(a, &mid_t, &ylo, &yhi) and bn.br_div(a, &mid_t, &mid_t, &two)
+							if ok_m then
+								local s_m, ok_sm = up_sign_at_rat(a, py, &mid_t)
+								if not ok_sm then
+									ok_m = false
+								elseif s_m == 0 then
+									ok_m = bn.br_copy(a, &ylo, &mid_t) and bn.br_copy(a, &yhi, &mid_t)
+									y_open = false
+								elseif (s_m * s_l) < 0 then
+									ok_m = bn.br_copy(a, &yhi, &mid_t)
+								else
+									ok_m = bn.br_copy(a, &ylo, &mid_t)
+								end
+							end
+						end
+					end
+					bn.br_free(a, &xlo)
+					bn.br_free(a, &xhi)
+					bn.br_free(a, &ylo)
+					bn.br_free(a, &yhi)
+					bn.br_free(a, &mid_t)
+					if ok_m then
+						ra_init(&sa[samps_len])
+						if ra_set_rat(a, &sa[samps_len], &pt) then
+							samps_len = samps_len + 1
+						else
+							ra_free(a, &sa[samps_len])
+							ok_s = false
+						end
+					else
+						ok_s = false
+					end
+				end
+				ri = ri + 1
+			end
+			if ok_s then
+				// Last open interval (r_{u-1}, +inf): pick hi(r_{u-1}) + 1
+				ra_init(&sa[samps_len])
+				if bn.br_add(a, &pt, ra_hi_c(&ra[uniq_len - 1]), &one) and ra_set_rat(a, &sa[samps_len], &pt) then
+					samps_len = samps_len + 1
+				else
+					ra_free(a, &sa[samps_len])
+					ok_s = false
+				end
+			end
+		end
+	end
+	bn.br_free(a, &pt)
+
+	// Free sorted roots array (samples now own copies!)
+	i = 0
+	while i < roots_len do
+		ra_free(a, &ra[i])
+		i = i + 1
+	end
+	seg.seg_free(a, roots_ptr)
+
+	// Evaluate all assertions at each 1D CAD sample point (try rational points first for cleanest models!)
+	local result: u64 = abi.STATUS_UNKNOWN
+	if ok_s then
+		local sa = samps_ptr as *const abi.RealAlg
+		result = abi.STATUS_UNSAT
+		local pass: u32 = 0
+		while (pass < 2) and (result == abi.STATUS_UNSAT) do
+			local si: u32 = 0
+			while si < samps_len do
+				local want_rat: u32 = 1 - pass
+				if sa[si].is_rat == want_rat then
+					local all_true = true
+					local ok_e = true
+					local ai: u32 = 0
+					while ai < asserts_len do
+						local bv, oke = eval_univar_bool_at(actx, asserts[ai], x_tid, &sa[si], a)
+						if not oke then
+							ok_e = false
+							break
+						end
+						if bv == 0 then
+							all_true = false
+							break
+						end
+						ai = ai + 1
+					end
+					if not ok_e then
+						result = abi.STATUS_UNKNOWN
+						break
+					end
+					if all_true then
+						out_x_tid.* = x_tid
+						if ra_copy(a, out_val, &sa[si]) then
+							result = abi.STATUS_SAT
+						else
+							result = abi.STATUS_UNKNOWN
+						end
+						break
+					end
+				end
+				si = si + 1
+			end
+			pass = pass + 1
+		end
+	end
+
+	// Free sample points
+	if (samps_ptr as u64) ~= 0 then
+		local sa_m = samps_ptr as *abi.RealAlg
+		i = 0
+		while i < samps_len do
+			ra_free(a, &sa_m[i])
+			i = i + 1
+		end
+		seg.seg_free(a, samps_ptr)
+	end
+	return result
+end
+
+end
