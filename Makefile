@@ -30,7 +30,6 @@ L2_ASM := \
 	unown/host/os_bridge.asm
 
 HYDRO_SRCS := \
-	unown/core/arena.hydro \
 	unown/core/hash.hydro \
 	unown/core/bignum.hydro \
 	unown/core/ast.hydro \
@@ -294,7 +293,6 @@ $(BUILD_DIR)/asm/unown/host/portfolio.asm: unown/host/portfolio.hydro \
 	$(HYDRO) compile --reproducible $< -o $@
 
 $(BUILD_DIR)/asm/cli/main.asm: cli/main.hydro \
-		$(BUILD_DIR)/asm/unown/core/arena.asm \
 		$(BUILD_DIR)/asm/unown/core/hash.asm \
 		$(BUILD_DIR)/asm/unown/core/ast.asm \
 		$(BUILD_DIR)/asm/unown/smt2/lexer.asm \

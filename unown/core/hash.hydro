@@ -5,34 +5,27 @@ module_version 0, 1, 0
 
 import "unown/abi/types.asm" as abi
 import "std/alloc/seg.asm" as seg
+import "std/ds/hashmap.asm" as hm
+import "std/hash/fnv.asm" as fnv
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
 
 region text
 
 // ============================================================================
-// 64-bit SplitMix64 & FNV-1a Hashing Primitives
+// 64-bit Hashing Primitives (reusing std/ds/hashmap.asm & std/hash/fnv.asm)
 // ============================================================================
 
 export function mix_u64(x_in: u64): u64
-	local x = x_in + 0x9e3779b97f4a7c15
-	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
-	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
-	return x ^ (x >> 31)
+	return hm.hash_u64(x_in)
 end
 
 export function combine(h: u64, v: u64): u64
-	return mix_u64(h ^ mix_u64(v))
+	return hm.hash_u64(h ^ hm.hash_u64(v))
 end
 
 export function bytes(ptr: *const u8, len: usize): u64
-	local h: u64 = 0xcbf29ce484222325
-	local i: usize = 0
-	while i < len do
-		h = (h ^ (ptr[i] as u64)) * 0x100000001b3
-		i = i + 1
-	end
-	return mix_u64(h ^ (len as u64))
+	return hm.hash_u64(fnv.fnv1a_64(ptr, len) ^ (len as u64))
 end
 
 export function u32_slice(ptr: *const u32, len: u32, seed: u64): u64
@@ -42,7 +35,7 @@ export function u32_slice(ptr: *const u32, len: u32, seed: u64): u64
 		h = (h ^ (ptr[i] as u64)) * 0x100000001b3
 		i = i + 1
 	end
-	return mix_u64(h ^ (len as u64))
+	return hm.hash_u64(h ^ (len as u64))
 end
 
 // ============================================================================

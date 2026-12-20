@@ -152,14 +152,6 @@ EXPR_EXISTS     = 18
 EXPR_BVAR       = 19
 assert EXPR_BVAR == ExprKind.BVAR
 
-// Caller-owned bump arena header (24 bytes)
-struct Arena, layout=c
-	base:     u64
-	cursor:   u64
-	capacity: u64
-end
-assert Arena.SIZE == 24
-
 // SMT-LIB 2.6 token span (32 bytes)
 struct Token, layout=c
 	kind:   u64

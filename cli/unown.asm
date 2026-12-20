@@ -9,11 +9,13 @@ import "std/atomic.asm" as satom
 import "std/os/sync.asm" as ossync
 import "std/os/thread.asm" as osthr
 import "std/alloc/seg.asm" as seg
+import "std/ds/hashmap.asm" as hm
+import "std/hash/fnv.asm" as fnv
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
+import "std/str.asm" as sstr
 
 import "unown/host/os_bridge.asm" as host_os
-import "build/asm/unown/core/arena.asm" as arena
 import "build/asm/unown/core/hash.asm" as hsh
 import "build/asm/unown/core/bignum.asm" as bignum
 import "build/asm/unown/core/ast.asm" as ast
@@ -64,11 +66,13 @@ emit satom.text
 emit ossync.text
 emit osthr.text
 emit seg.text
+emit hm.text
+emit fnv.text
 emit smem.text
 emit sfmt.text
+emit sstr.text
 emit host_os.text
 
-emit arena.text
 emit hsh.text
 emit hsh.rodata
 emit bignum.text

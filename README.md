@@ -140,7 +140,7 @@ Then import `unown/abi/types.asm` and the compiled Layer-1 modules (`build/asm/u
 ```text
 unown/
   abi/      L0 wire types & ABI layout assertions (types.asm)
-  core/     arena, hash-consing, inline-64b bignum/BigRat/DeltaRat, AST DAG
+  core/     hash/OutBuf (std/ds/hashmap + std/hash/fnv), inline-64b bignum/BigRat/DeltaRat, AST DAG
   sat/      2-WL CDCL core, CaDiCaL-grade DRAT inprocessing, DIMACS parser
   proof/    DRAT checker, Alethe emitter, independent model verifiers (model_check/dt/str/fp/auflia)
   smt2/     SMT-LIB 2.6/2.7 lexer, parser, incremental session driver
