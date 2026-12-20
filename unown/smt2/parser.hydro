@@ -188,7 +188,7 @@ struct PdtQueue
 	scan_len: u32
 end
 
-struct PState
+export struct PState
 	sess:      u64
 	actx:      u64
 	alloc:     u64
@@ -7291,6 +7291,74 @@ end
 // Public Entry Point
 // ============================================================================
 
+export function pstate_init(p: *PState, session: *abi.SmtSession)
+	_init_pstate(p, session, 0 as *const u8, 0)
+end
+
+export function pstate_free(p: *PState)
+	if (p as u64) == 0 then
+		return
+	end
+	local a = p.*.alloc as *seg.SegAlloc
+	if (a as u64) == 0 then
+		return
+	end
+	if p.*.env ~= 0 then
+		seg.seg_free(a, p.*.env as *u8)
+		p.*.env = 0
+	end
+	if p.*.pdt_tmpls ~= 0 then
+		seg.seg_free(a, p.*.pdt_tmpls as *u8)
+		p.*.pdt_tmpls = 0
+	end
+	if p.*.pdt_ctors ~= 0 then
+		seg.seg_free(a, p.*.pdt_ctors as *u8)
+		p.*.pdt_ctors = 0
+	end
+	if p.*.pdt_sels ~= 0 then
+		seg.seg_free(a, p.*.pdt_sels as *u8)
+		p.*.pdt_sels = 0
+	end
+	if p.*.pdt_scopes ~= 0 then
+		seg.seg_free(a, p.*.pdt_scopes as *u8)
+		p.*.pdt_scopes = 0
+	end
+end
+
+export function run_chunk(p: *PState, src: *const u8, len: usize): bool
+	if (p as u64) == 0 then
+		return false
+	end
+	local session = p.*.sess as *abi.SmtSession
+	if (session as u64) == 0 then
+		return false
+	end
+	if (len > 0) and ((src as u64) == 0) then
+		local em = "invalid source"
+		sess.emit_error(session, &em[0])
+		return false
+	end
+	p.*.src = src as u64
+	p.*.src_len = len as u64
+	p.*.has_tok = 0
+	p.*.err = 0
+	p.*.err_code = ERR_NONE
+	p.*.emitted = 0
+	p.*.env_len = 0
+	p.*.named_sym = abi.ID_NONE
+	p.*.qdepth = 0
+	p.*.pdt_parsing = 0
+	p.*.last_end = 0
+	lexer.init(&p.*.lex, src, len)
+	local ok = _execute_script(p)
+	if not ok then
+		if p.*.emitted == 0 then
+			_emit_p_error(p)
+		end
+	end
+	return ok
+end
+
 export function run_script(session: *abi.SmtSession, src: *const u8, len: usize): bool
 	if (session as u64) == 0 then
 		return false
@@ -7301,39 +7369,9 @@ export function run_script(session: *abi.SmtSession, src: *const u8, len: usize)
 		return false
 	end
 	local p: PState
-	_init_pstate(&p, session, src, len)
-	local ok = _execute_script(&p)
-	if not ok then
-		if p.emitted == 0 then
-			_emit_p_error(&p)
-		end
-	end
-	if p.env ~= 0 then
-		local a = session.*.alloc as *seg.SegAlloc
-		seg.seg_free(a, p.env as *u8)
-		p.env = 0
-	end
-	if p.pdt_tmpls ~= 0 then
-		local a = session.*.alloc as *seg.SegAlloc
-		seg.seg_free(a, p.pdt_tmpls as *u8)
-		p.pdt_tmpls = 0
-	end
-	if p.pdt_ctors ~= 0 then
-		local a = session.*.alloc as *seg.SegAlloc
-		seg.seg_free(a, p.pdt_ctors as *u8)
-		p.pdt_ctors = 0
-	end
-	if p.pdt_sels ~= 0 then
-		local a = session.*.alloc as *seg.SegAlloc
-		seg.seg_free(a, p.pdt_sels as *u8)
-		p.pdt_sels = 0
-	end
-	if p.pdt_scopes ~= 0 then
-		local a = session.*.alloc as *seg.SegAlloc
-		seg.seg_free(a, p.pdt_scopes as *u8)
-		p.pdt_scopes = 0
-	end
-	return ok
+	pstate_init(&p, session)
+	defer pstate_free(&p)
+	return run_chunk(&p, src, len)
 end
 
 end
